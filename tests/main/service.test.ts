@@ -14,19 +14,17 @@ import { MAX_CONFIG_BYTES } from '@mcp-gateway/shared/config-document';
 import { CATALOG_LOCALES, type LanguagePreference, languageState } from '@mcp-gateway/shared/i18n';
 import type {
   AppearancePreference,
-  LoginStatus,
-  QuitStatus,
-  UpdateStatus,
-} from '@mcp-gateway/shared/rpc';
-import type {
   GatewayConfig,
   GatewayController,
   GatewayOperation,
   GatewaySnapshot,
   KeyMigration,
+  LoginStatus,
   LogPage,
   LogQuery,
+  QuitStatus,
   ServerCheckResult,
+  UpdateStatus,
 } from '@mcp-gateway/shared/types';
 import { deferred, flushMicrotasks, registerTempDirLifecycle } from '../helpers/core';
 
@@ -134,7 +132,6 @@ const makeUpdateStatus = (overrides: Partial<UpdateStatus> = {}): UpdateStatus =
   progressPercent: null,
   downloadedBytes: null,
   totalBytes: null,
-  downloadProgress: null,
   error: null,
   checkedAt: null,
   ...overrides,
@@ -241,10 +238,6 @@ const createServiceHarness = (options: HarnessOpts = {}) => {
   } satisfies LoginManager;
 
   const desktop = {
-    requestQuit: mock(() => {
-      state.quitStatus = { attempt: state.quitStatus.attempt + 1, phase: 'pending', error: null };
-      return state.quitStatus;
-    }),
     quitStatus: mock(() => state.quitStatus),
     openExternal: mock((_url: string) => true),
     showItemInFolder: mock((_path: string) => {}),
@@ -359,8 +352,6 @@ describe('AppService — RPC parameter validation & error sanitization', () => {
     const noParamResults = await Promise.all([
       h.clearLogs(extra),
       h.snapshot(extra),
-      h.quit(extra),
-      h.quitStatus(extra),
       h.start(extra),
       h.stop(extra),
       h.dismissKeyReminder(extra),
@@ -369,7 +360,6 @@ describe('AppService — RPC parameter validation & error sanitization', () => {
       h.openConfigInEditor(extra),
       h.dismissWhatsNew(extra),
       h.updatesCheck(extra),
-      h.updatesDownload(extra),
       h.updatesInstall(extra),
       h.updatesRestart(extra),
     ]);
@@ -529,7 +519,6 @@ describe('AppService — assertIdle guards, gateway control, logs, and lifecycle
     expect((await pendingSave).ok).toBe(true);
 
     expect((await h.updatesCheck()).ok).toBe(true);
-    expect((await h.updatesDownload()).ok).toBe(true);
     expect((await h.updatesInstall()).ok).toBe(true);
     expect((await h.updatesSetAutomatic({ automatic: false })).ok).toBe(true);
     expect(updates.setAutomatic.mock.calls).toEqual([[false]]);
@@ -538,11 +527,6 @@ describe('AppService — assertIdle guards, gateway control, logs, and lifecycle
       ok: true,
       value: { requested: true, status: pendingQuit },
     });
-    expect(await h.quitStatus()).toEqual({
-      ok: true,
-      value: { attempt: 0, phase: 'idle', error: null },
-    });
-    expect(await h.quit()).toEqual({ ok: true, value: { requested: true, status: pendingQuit } });
   });
 });
 

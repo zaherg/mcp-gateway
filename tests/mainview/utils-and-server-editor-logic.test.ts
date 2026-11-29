@@ -15,7 +15,7 @@ import {
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
 import { jsonEditing } from '@mcp-gateway/mainview/lib/json-editing';
 import { generateToken } from '@mcp-gateway/mainview/lib/token';
-import type { AppSnapshot, MenuCommand } from '@mcp-gateway/shared/rpc';
+import type { AppSnapshot, MenuCommand } from '@mcp-gateway/shared/types';
 import { installDomEnvironment } from '../helpers/dom';
 import { makeSnapshot } from '../helpers/mainview';
 

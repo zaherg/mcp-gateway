@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   CATALOG_LOCALES,
-  type CatalogLocale,
+  type Locale,
   languageName,
   languageState,
   localeTag,
@@ -16,7 +16,7 @@ import enUS from '@mcp-gateway/shared/locales/en_US.json';
 import frFR from '@mcp-gateway/shared/locales/fr_FR.json';
 import trTR from '@mcp-gateway/shared/locales/tr_TR.json';
 
-const CATALOGS: Record<CatalogLocale, Record<string, string>> = {
+const CATALOGS: Record<Locale, Record<string, string>> = {
   en_US: enUS,
   fr_FR: frFR,
   de_DE: deDE,

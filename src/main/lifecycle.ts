@@ -1,6 +1,9 @@
-import type { QuitStatus } from '@mcp-gateway/shared/rpc';
+import type { QuitStatus } from '@mcp-gateway/shared/types';
 
 type Intent = 'quit' | 'update' | undefined;
+const QUIT_FAILED = 'Quit cleanup failed. The app has not exited. Retry Quit.';
+const UPDATE_FAILED =
+  'Update cleanup failed. The app has not exited. Use Quit, then reopen the app to retry the update.';
 
 /** Serializes terminal cleanup and keeps an update restart distinct from an ordinary quit. */
 export class QuitCoordinator {
@@ -17,18 +20,12 @@ export class QuitCoordinator {
     private readonly onFailure: (error: unknown, kind: 'quit' | 'update') => void,
   ) {}
 
-  status() {
-    return { ...this.state };
-  }
-
-  updateRestartActive() {
-    return this.intent === 'update';
-  }
+  status = () => ({ ...this.state });
+  updateRestartActive = () => this.intent === 'update';
 
   /** Runs cleanup for an update restart; false means an ordinary quit won. */
   async beginUpdateRestart() {
-    if (this.approved || this.state.phase === 'ready') return false;
-    if (this.intent === 'quit') return false;
+    if (this.approved || this.state.phase === 'ready' || this.intent === 'quit') return false;
     if (this.intent !== 'update') {
       this.intent = 'update';
       this.state = { attempt: ++this.sequence, phase: 'pending', error: null };
@@ -49,8 +46,7 @@ export class QuitCoordinator {
   updateRestartFailed(message: string) {
     this.approved = false;
     this.intent = undefined;
-    this.state = { attempt: this.state.attempt, phase: 'failed', error: message };
-    this.onFailure(new Error(message), 'update');
+    this.recordFailure(new Error(message), 'update', message);
   }
 
   /** A normal user quit must never inherit a previously selected update. */
@@ -65,22 +61,17 @@ export class QuitCoordinator {
   /** Native events are synchronous: veto now and request quit again after cleanup. */
   handle(veto: () => void, signal = false) {
     if (this.approved && !signal) return;
-    if (signal) {
-      this.approved = false;
-      if (this.intent === 'update') this.intent = undefined;
-    }
+    if (signal) this.clearUpdateRestart();
     if (this.state.phase === 'ready') return;
     veto();
-    this.ordinaryIntent();
+    if (!this.armQuit()) return;
+    if (this.cleanupDone) void this.finishAfterCleanup();
+    else void this.ensureCleanup().catch(() => undefined);
   }
 
-  private ordinaryIntent() {
-    if (!this.armQuit()) return;
-    if (this.cleanupDone) {
-      void this.finishAfterCleanup();
-      return;
-    }
-    void this.ensureCleanup().catch(() => undefined);
+  private recordFailure(error: unknown, kind: 'quit' | 'update', message: string) {
+    this.state = { attempt: this.state.attempt, phase: 'failed', error: message };
+    this.onFailure(error, kind);
   }
 
   private ensureCleanup() {
@@ -93,16 +84,9 @@ export class QuitCoordinator {
         if (this.intent === 'quit') void this.finishAfterCleanup();
       })
       .catch((error) => {
-        const wasUpdate = this.intent === 'update';
+        const kind = this.intent === 'update' ? 'update' : 'quit';
         this.intent = undefined;
-        this.state = {
-          attempt: this.state.attempt,
-          phase: 'failed',
-          error: wasUpdate
-            ? 'Update cleanup failed. The app has not exited. Use Quit, then reopen the app to retry the update.'
-            : 'Quit cleanup failed. The app has not exited. Retry Quit.',
-        };
-        this.onFailure(error, wasUpdate ? 'update' : 'quit');
+        this.recordFailure(error, kind, kind === 'update' ? UPDATE_FAILED : QUIT_FAILED);
         throw error;
       })
       .finally(() => {
@@ -119,12 +103,7 @@ export class QuitCoordinator {
       this.quitAgain();
     } catch (error) {
       this.cleanupDone = false;
-      this.state = {
-        attempt: this.state.attempt,
-        phase: 'failed',
-        error: 'Quit cleanup failed. The app has not exited. Retry Quit.',
-      };
-      this.onFailure(error, 'quit');
+      this.recordFailure(error, 'quit', QUIT_FAILED);
     }
   }
 }
@@ -142,27 +121,17 @@ export class InteractiveQuitGate {
   ) {}
 
   handle(veto: () => void) {
-    if (this.signalRequested()) {
-      // A native signal is terminal intent, including during update preflight or
-      // an unanswered draft prompt. It must never inherit install-on-quit.
-      this.lifecycle.handle(veto, true);
-      return;
-    }
-    if (this.lifecycle.status().phase !== 'idle' || this.lifecycle.updateRestartActive()) {
-      this.lifecycle.handle(veto);
-      return;
-    }
+    // A native signal is terminal intent and must never inherit install-on-quit.
+    if (this.signalRequested()) return this.lifecycle.handle(veto, true);
+    if (this.lifecycle.status().phase !== 'idle' || this.lifecycle.updateRestartActive())
+      return this.lifecycle.handle(veto);
     const unsavedCheck = this.hasUnsavedRawConfig();
-    if (unsavedCheck === undefined) {
-      this.lifecycle.handle(veto);
-      return;
-    }
+    if (unsavedCheck === undefined) return this.lifecycle.handle(veto);
     veto();
     if (this.pending) return;
     this.pending = Promise.resolve()
       .then(async () => {
-        const hasUnsaved = await unsavedCheck.catch(() => false);
-        if (!hasUnsaved || (await this.confirmDiscardQuit())) {
+        if (!(await unsavedCheck.catch(() => false)) || (await this.confirmDiscardQuit())) {
           this.lifecycle.armQuit();
           this.quit();
         }
@@ -175,7 +144,6 @@ export class InteractiveQuitGate {
 
 export const WINDOW_REVEAL_DELAY_MS = 50;
 export const WINDOW_REVEAL_FALLBACK_MS = 1_500;
-
 export interface WindowRevealTimers<T = ReturnType<typeof setTimeout>> {
   readonly setTimeout: (callback: () => void, ms: number) => T;
   readonly clearTimeout: (handle: T) => void;
@@ -191,7 +159,7 @@ export class WindowRevealCoordinator<T = ReturnType<typeof setTimeout>> {
   constructor(
     private readonly reveal: () => void,
     private readonly timers: WindowRevealTimers<T> = {
-      setTimeout: (callback, ms) => globalThis.setTimeout(callback, ms) as T,
+      setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms) as T,
       clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
     },
     private readonly delayMs = WINDOW_REVEAL_DELAY_MS,
@@ -200,13 +168,8 @@ export class WindowRevealCoordinator<T = ReturnType<typeof setTimeout>> {
     this.timer = this.timers.setTimeout(() => this.revealNow(), this.fallbackMs);
   }
 
-  isReady() {
-    return this.ready;
-  }
-
-  isVisible() {
-    return this.visible;
-  }
+  isReady = () => this.ready;
+  isVisible = () => this.visible;
 
   onSnapshotSettled() {
     if (this.disposed || this.ready) return;

@@ -13,11 +13,14 @@ import {
 import { join } from 'node:path';
 
 import { GatewayError } from '@mcp-gateway/core/errors';
-import { AppearanceStore } from '@mcp-gateway/main/appearance';
-import { KeyReminderStore } from '@mcp-gateway/main/key-reminder';
-import { LanguageStore } from '@mcp-gateway/main/language';
-import { readPrivateJson, writePrivateJsonAtomic } from '@mcp-gateway/main/preferences-store';
-import { WhatsNewStore } from '@mcp-gateway/main/whats-new';
+import {
+  AppearanceStore,
+  KeyReminderStore,
+  LanguageStore,
+  readPrivateJson,
+  WhatsNewStore,
+  writePrivateJsonAtomic,
+} from '@mcp-gateway/main/preferences-store';
 import { CATALOG_LOCALES } from '@mcp-gateway/shared/i18n';
 import { registerTempDirLifecycle } from '../helpers/core';
 

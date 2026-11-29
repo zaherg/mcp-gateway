@@ -6,9 +6,17 @@ import {
   KeyMigrationSchema,
   KeyMigrationStatusSchema,
   type KeyMigrationValue,
+  LocaleSchema,
 } from '@mcp-gateway/mainview/effect-app/schemas';
-import { buttonClasses, LocaleSchema, renderModal } from '@mcp-gateway/mainview/effect-ui';
-import { type Translate, translator } from '@mcp-gateway/shared/i18n';
+import {
+  type ButtonVariant,
+  button,
+  DIALOG_ACTIONS_CLASSES,
+  DIALOG_INTRO_CLASSES,
+  INLINE_ERROR_CLASSES,
+  renderModal,
+} from '@mcp-gateway/mainview/effect-ui';
+import { translator } from '@mcp-gateway/shared/i18n';
 
 export const KeyMigrationProps = Schema.Struct({
   locale: LocaleSchema,
@@ -43,10 +51,10 @@ export const KeyMigrationEvent = UiSchema.TaggedEnum({
   RequestedMove: { slots: KeyMigrationSchema },
 });
 
-const slotNames = (list: KeyMigrationValue, t: Translate): string[] => [
-  ...(list.gateway ? [t('keys.global')] : []),
-  ...list.servers.map((name) => t('keys.server', { name })),
-];
+const copySlots = ({ gateway, servers }: KeyMigrationValue): KeyMigrationValue => ({
+  gateway,
+  servers: [...servers],
+});
 
 export const KeyMigrationView = Html.component({
   name: 'KeyMigrationView',
@@ -55,18 +63,13 @@ export const KeyMigrationView = Html.component({
   message: KeyMigrationMessage,
   events: KeyMigrationEvent,
 }).make({
-  init: ($) =>
-    $.set({
-      step: 'what',
-      reviewed: { gateway: $.props.slots.gateway, servers: [...$.props.slots.servers] },
-      dismissedResult: false,
-    }),
+  init: ($) => $.set({ step: 'what', reviewed: copySlots($.props.slots), dismissedResult: false }),
   update: {
     ClickedKeep: ($) => $.emit(KeyMigrationEvent.RequestedKeep()),
     ClickedContinue: ($) =>
       $.evolve({
         step: 'confirm' as const,
-        reviewed: { gateway: $.props.slots.gateway, servers: [...$.props.slots.servers] },
+        reviewed: copySlots($.props.slots),
         dismissedResult: true,
       }),
     ClickedBack: ($) => $.evolve({ step: 'what' as const, dismissedResult: true }),
@@ -81,33 +84,34 @@ export const KeyMigrationView = Html.component({
   view: (h, model) => {
     const t = translator(h.props.locale);
     const { slots, dirty, busy, status, error, filename } = h.props;
-    const effectiveStep: 'what' | 'confirm' | 'done' | 'failed' =
-      !model.dismissedResult && status === 'done'
-        ? 'done'
-        : !model.dismissedResult && status === 'failed'
-          ? 'failed'
-          : model.step;
-    const shown = slotNames(effectiveStep === 'what' ? slots : model.reviewed, t);
+    const step =
+      !model.dismissedResult && (status === 'done' || status === 'failed') ? status : model.step;
+    const list = step === 'what' ? slots : model.reviewed;
+    const shown = [
+      ...(list.gateway ? [t('keys.global')] : []),
+      ...list.servers.map((name) => t('keys.server', { name })),
+    ];
+    const actions = (
+      ...items: Array<[string, () => typeof KeyMigrationMessage.Type, ButtonVariant?, boolean?]>
+    ) =>
+      h.div.class(DIALOG_ACTIONS_CLASSES).children(
+        ...items.map(([label, msg, variant = 'secondary', disabled = false]) =>
+          button(h, variant, 'xl')
+            .disabled(busy || disabled)
+            .on('click', msg)
+            .children(label),
+        ),
+      );
 
     const body =
-      dirty && effectiveStep !== 'done'
+      dirty && step !== 'done'
         ? [
-            h.p.class('dialog-intro').children(t('keys.saveFirst')),
-            h.div.class('dialog-actions').children(
-              h.button
-                .attr('type', 'button')
-                .attr('data-slot', 'button')
-                .attr('data-variant', 'secondary')
-                .attr('data-size', 'xl')
-                .class(buttonClasses('secondary', 'xl'))
-                .disabled(busy)
-                .on('click', () => KeyMigrationMessage.ClickedClose())
-                .children(t('common.cancel')),
-            ),
+            h.p.class(DIALOG_INTRO_CLASSES).children(t('keys.saveFirst')),
+            actions([t('common.cancel'), KeyMigrationMessage.ClickedClose]),
           ]
-        : effectiveStep === 'what'
+        : step === 'what'
           ? [
-              h.p.class('dialog-intro').children(t('keys.step1')),
+              h.p.class(DIALOG_INTRO_CLASSES).children(t('keys.step1')),
               h.p.children(t('keys.intro', { filename })),
               h.p.children(t('keys.downgrade')),
               h.h3.children(t('keys.list')),
@@ -118,100 +122,46 @@ export const KeyMigrationView = Html.component({
                     .children(
                       h.span.children(name),
                       ' ',
-                      h.code
-                        .class('masked-secret')
-                        .attr('aria-hidden', 'true')
-                        .children('••••••••'),
+                      h.code.attr('aria-hidden', 'true').children('••••••••'),
                     ),
                 ),
               ),
-              h.div.class('dialog-actions').children(
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'secondary')
-                  .attr('data-size', 'xl')
-                  .class(buttonClasses('secondary', 'xl'))
-                  .disabled(busy)
-                  .on('click', () => KeyMigrationMessage.ClickedKeep())
-                  .children(t('keys.keep')),
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'default')
-                  .attr('data-size', 'xl')
-                  .class(buttonClasses('default', 'xl'))
-                  .disabled(busy || shown.length === 0)
-                  .on('click', () => KeyMigrationMessage.ClickedContinue())
-                  .children(t('keys.continue')),
+              actions(
+                [t('keys.keep'), KeyMigrationMessage.ClickedKeep],
+                [
+                  t('keys.continue'),
+                  KeyMigrationMessage.ClickedContinue,
+                  'default',
+                  shown.length === 0,
+                ],
               ),
             ]
-          : effectiveStep === 'confirm'
+          : step === 'confirm'
             ? [
-                h.p.class('dialog-intro').children(t('keys.step2')),
+                h.p.class(DIALOG_INTRO_CLASSES).children(t('keys.step2')),
                 h.p.children(t('keys.oneWay')),
-                h.div.class('dialog-actions').children(
-                  h.button
-                    .attr('type', 'button')
-                    .attr('data-slot', 'button')
-                    .attr('data-variant', 'secondary')
-                    .attr('data-size', 'xl')
-                    .class(buttonClasses('secondary', 'xl'))
-                    .disabled(busy)
-                    .on('click', () => KeyMigrationMessage.ClickedBack())
-                    .children(t('keys.back')),
-                  h.button
-                    .attr('type', 'button')
-                    .attr('data-slot', 'button')
-                    .attr('data-variant', 'default')
-                    .attr('data-size', 'xl')
-                    .class(buttonClasses('default', 'xl'))
-                    .disabled(busy)
-                    .on('click', () => KeyMigrationMessage.ClickedMove())
-                    .children(
-                      shown.length === 1
-                        ? t('keys.moveOne')
-                        : t('keys.moveMany', { count: shown.length }),
-                    ),
+                actions(
+                  [t('keys.back'), KeyMigrationMessage.ClickedBack],
+                  [
+                    shown.length === 1
+                      ? t('keys.moveOne')
+                      : t('keys.moveMany', { count: shown.length }),
+                    KeyMigrationMessage.ClickedMove,
+                    'default',
+                  ],
                 ),
               ]
-            : effectiveStep === 'done'
+            : step === 'done'
               ? [
                   h.p.attr('role', 'status').children(t('keys.moved')),
-                  h.div.class('dialog-actions').children(
-                    h.button
-                      .attr('type', 'button')
-                      .attr('data-slot', 'button')
-                      .attr('data-variant', 'default')
-                      .attr('data-size', 'xl')
-                      .class(buttonClasses('default', 'xl'))
-                      .disabled(busy)
-                      .on('click', () => KeyMigrationMessage.ClickedClose())
-                      .children(t('keys.done')),
-                  ),
+                  actions([t('keys.done'), KeyMigrationMessage.ClickedClose, 'default']),
                 ]
               : [
                   h.p.attr('role', 'alert').children(t('keys.failed')),
-                  error ? h.p.class('inline-error').children(error) : null,
-                  h.div.class('dialog-actions').children(
-                    h.button
-                      .attr('type', 'button')
-                      .attr('data-slot', 'button')
-                      .attr('data-variant', 'secondary')
-                      .attr('data-size', 'xl')
-                      .class(buttonClasses('secondary', 'xl'))
-                      .disabled(busy)
-                      .on('click', () => KeyMigrationMessage.ClickedClose())
-                      .children(t('common.cancel')),
-                    h.button
-                      .attr('type', 'button')
-                      .attr('data-slot', 'button')
-                      .attr('data-variant', 'default')
-                      .attr('data-size', 'xl')
-                      .class(buttonClasses('default', 'xl'))
-                      .disabled(busy)
-                      .on('click', () => KeyMigrationMessage.ClickedTryAgain())
-                      .children(t('keys.tryAgain')),
+                  error ? h.p.class(INLINE_ERROR_CLASSES).children(error) : null,
+                  actions(
+                    [t('common.cancel'), KeyMigrationMessage.ClickedClose],
+                    [t('keys.tryAgain'), KeyMigrationMessage.ClickedTryAgain, 'default'],
                   ),
                 ];
 

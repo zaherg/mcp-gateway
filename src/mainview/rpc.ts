@@ -1,6 +1,6 @@
 import { Electroview } from 'electrobun/view';
 
-import type { AppClient, AppRPC, AppSnapshot, MenuCommand } from '@mcp-gateway/shared/rpc';
+import type { AppClient, AppRPC, AppSnapshot, MenuCommand } from '@mcp-gateway/shared/types';
 
 let checkUnsavedRawConfig = () => false;
 const snapshotListeners = new Set<(snapshot: AppSnapshot) => void>();
@@ -9,12 +9,10 @@ const menuCommandListeners = new Set<(command: MenuCommand) => void>();
 export const setUnsavedRawConfigChecker = (checker: () => boolean) => {
   checkUnsavedRawConfig = checker;
 };
-
 export const onSnapshotChanged = (listener: (snapshot: AppSnapshot) => void) => {
   snapshotListeners.add(listener);
   return () => snapshotListeners.delete(listener);
 };
-
 export const onMenuCommand = (listener: (command: MenuCommand) => void) => {
   menuCommandListeners.add(listener);
   return () => menuCommandListeners.delete(listener);
@@ -24,9 +22,7 @@ export const onMenuCommand = (listener: (command: MenuCommand) => void) => {
 const rpc = Electroview.defineRPC<AppRPC>({
   maxRequestTime: 120_000,
   handlers: {
-    requests: {
-      hasUnsavedRawConfig: () => checkUnsavedRawConfig(),
-    },
+    requests: { hasUnsavedRawConfig: () => checkUnsavedRawConfig() },
     messages: {
       snapshotChanged: (snapshot) => {
         for (const listener of snapshotListeners) listener(snapshot);
@@ -39,28 +35,13 @@ const rpc = Electroview.defineRPC<AppRPC>({
 });
 new Electroview({ rpc });
 
-export const startWindowDrag = () => {
-  rpc.send.startWindowDrag();
-};
+export const startWindowDrag = () => rpc.send.startWindowDrag();
 
-const scrubElectrobunWindowSecrets = () => {
-  const globalWindow = window as unknown as Record<string, unknown>;
-  const rawKeyBytes = globalWindow.__electrobunSecretKeyBytes;
-  if (Array.isArray(rawKeyBytes)) {
-    queueMicrotask(() => {
-      rawKeyBytes.fill(0);
-    });
-  } else if (rawKeyBytes instanceof Uint8Array) {
-    queueMicrotask(() => {
-      rawKeyBytes.fill(0);
-    });
-  }
-  Reflect.deleteProperty(window, '__electrobunSecretKeyBytes');
-  Reflect.deleteProperty(window, '__electrobunRpcSocketPort');
-};
-scrubElectrobunWindowSecrets();
+const rawKeyBytes = (window as unknown as Record<string, unknown>).__electrobunSecretKeyBytes;
+if (Array.isArray(rawKeyBytes) || rawKeyBytes instanceof Uint8Array) {
+  queueMicrotask(() => rawKeyBytes.fill(0));
+}
+Reflect.deleteProperty(window, '__electrobunSecretKeyBytes');
+Reflect.deleteProperty(window, '__electrobunRpcSocketPort');
 
-export const client: AppClient = Object.assign(rpc.request, {
-  onSnapshotChanged,
-  onMenuCommand,
-});
+export const client: AppClient = Object.assign(rpc.request, { onSnapshotChanged, onMenuCommand });

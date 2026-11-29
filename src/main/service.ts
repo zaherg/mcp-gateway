@@ -6,6 +6,8 @@ import { dirname, isAbsolute, join } from 'node:path';
 import * as z from 'zod/v4';
 
 import {
+  BLOCKED_UPSTREAM_HEADER,
+  ENV_KEY_PATTERN,
   effectiveServerToken,
   isDisallowedUpstreamUrl,
   parseConfig,
@@ -31,49 +33,23 @@ import {
   APPEARANCE_PREFERENCES,
   type AppearancePreference,
   type AppResult,
+  type GatewayController,
+  type GatewayOperation,
   type LoginStatus,
   needsLoginRetry,
   type QuitStatus,
   SOCIAL_LINK_TARGETS,
   type SocialLinkTarget,
-} from '@mcp-gateway/shared/rpc';
-import type { GatewayController } from '@mcp-gateway/shared/types';
+} from '@mcp-gateway/shared/types';
 
 export interface LoginManager {
   status(): LoginStatus;
   setEnabled(enabled: boolean): LoginStatus;
 }
 
-interface ReplySuccess<T> {
-  ok: true;
-  value: T;
-}
-
-interface ReplyFailure {
-  ok: false;
-  error: unknown;
-}
-
 let requestSequence = 0;
-const LogRequest = z.strictObject({ after: anyNumber });
-const NameRequest = z.strictObject({ name: z.string() });
-const CopyClientConfigRequest = z.strictObject({
-  name: z.string(),
-  redact: z.boolean().exactOptional(),
-});
-const TestRequest = z.strictObject({ name: z.string(), expectedRevision: z.string() });
-const SaveRequest = z.strictObject({ text: z.string(), expectedRevision: z.string() });
-const ImportExternalRequest = z.strictObject({ expectedRevision: z.string() });
-const MigrateRequest = z.strictObject({
-  gateway: z.boolean(),
-  servers: z.array(z.string()).max(64),
-  expectedRevision: z.string(),
-});
-const PreviewRequest = z.strictObject({ text: z.string() });
-const AutomaticRequest = z.strictObject({ automatic: z.boolean() });
-const SocialLinkRequest = z.strictObject({ target: z.enum(SOCIAL_LINK_TARGETS) });
-const LanguageRequest = z.strictObject({ preference: z.string() });
-const AppearanceRequest = z.strictObject({ preference: z.enum(APPEARANCE_PREFERENCES) });
+const REVISION = /^[a-f0-9]{64}$/;
+const [str, bool, req] = [z.string(), z.boolean(), z.strictObject];
 
 const decode = <A>(schema: z.ZodType<A>, input: unknown) => {
   const result = schema.safeParse(input);
@@ -87,22 +63,12 @@ const empty = (input: unknown) => {
 };
 
 const serverName = (input: unknown) => {
-  const { name } = decode(NameRequest, input);
+  const { name } = decode(req({ name: str }), input);
   if (!SAFE_NAME.test(name)) throw new RequestError('Select a configured server.');
   return name;
 };
 
-const missingFile = (error: unknown) =>
-  error instanceof Error && 'code' in error && error.code === 'ENOENT';
-
 const readSafeClientFile = async (filePath: string) => {
-  try {
-    const stat = await lstat(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CONFIG_BYTES) return null;
-  } catch (error) {
-    if (missingFile(error)) return null;
-    return null;
-  }
   let handle: Awaited<ReturnType<typeof open>>;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -113,8 +79,9 @@ const readSafeClientFile = async (filePath: string) => {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) return null;
     const bytes = await handle.readFile();
-    if (bytes.byteLength > MAX_CONFIG_BYTES) return null;
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return bytes.byteLength > MAX_CONFIG_BYTES
+      ? null
+      : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
     return null;
   } finally {
@@ -122,93 +89,67 @@ const readSafeClientFile = async (filePath: string) => {
   }
 };
 
+const cleanStringMap = (value: unknown, allowKey: (key: string) => boolean) => {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) return null;
+  const out: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item !== 'string' || !allowKey(key)) return null;
+    out[key] = item;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
 const parseExternalServerEntry = (entry: unknown, gatewayHost: string, gatewayPort: number) => {
   if (!isRecord(entry)) return null;
   const hasUrl = Object.hasOwn(entry, 'url');
-  const hasCommand = Object.hasOwn(entry, 'command');
-  if (hasUrl === hasCommand) return null;
+  if (hasUrl === Object.hasOwn(entry, 'command')) return null;
+  const disabled = typeof entry.disabled === 'boolean' ? { disabled: entry.disabled } : {};
 
   if (hasUrl) {
     if (typeof entry.url !== 'string' || !entry.url.trim()) return null;
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(entry.url);
-    } catch {
-      return null;
-    }
+    const u = URL.parse(entry.url);
     if (
-      !['http:', 'https:'].includes(parsedUrl.protocol) ||
-      parsedUrl.username ||
-      parsedUrl.password ||
-      parsedUrl.hash ||
-      isDisallowedUpstreamUrl(parsedUrl)
-    ) {
+      !u ||
+      !['http:', 'https:'].includes(u.protocol) ||
+      u.username ||
+      u.password ||
+      u.hash ||
+      isDisallowedUpstreamUrl(u)
+    )
       return null;
-    }
-    const urlPort = parsedUrl.port
-      ? Number(parsedUrl.port)
-      : parsedUrl.protocol === 'https:'
-        ? 443
-        : 80;
-    const isSelfHost =
-      parsedUrl.hostname === gatewayHost ||
-      parsedUrl.hostname === '127.0.0.1' ||
-      parsedUrl.hostname === 'localhost';
-    if (isSelfHost && urlPort === gatewayPort && parsedUrl.pathname.startsWith('/mcp/')) {
+    const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    if (
+      [gatewayHost, '127.0.0.1', 'localhost'].includes(u.hostname) &&
+      port === gatewayPort &&
+      u.pathname.startsWith('/mcp/')
+    )
       return null;
-    }
-    let headers: Record<string, string> | undefined;
-    if (entry.headers !== undefined) {
-      if (!isRecord(entry.headers)) return null;
-      const cleanHeaders: Record<string, string> = {};
-      for (const [key, val] of Object.entries(entry.headers)) {
-        if (typeof val !== 'string') return null;
-        if (
-          /^(host|connection|content-length|transfer-encoding|upgrade|proxy-.*|mcp-session-id)$/i.test(
-            key,
-          )
-        )
-          return null;
-        cleanHeaders[key] = val;
-      }
-      if (Object.keys(cleanHeaders).length > 0) headers = cleanHeaders;
-    }
-    return {
-      url: entry.url,
-      ...(headers ? { headers } : {}),
-      ...(typeof entry.disabled === 'boolean' ? { disabled: entry.disabled } : {}),
-    };
+    const headers = cleanStringMap(entry.headers, (k) => !BLOCKED_UPSTREAM_HEADER.test(k));
+    return headers === null
+      ? null
+      : { url: entry.url, ...(headers ? { headers } : {}), ...disabled };
   }
 
   if (typeof entry.command !== 'string' || !entry.command.trim()) return null;
-  let args: string[] | undefined;
-  if (entry.args !== undefined) {
-    if (!Array.isArray(entry.args) || !entry.args.every((item) => typeof item === 'string'))
-      return null;
-    args = [...entry.args];
-  }
-  let env: Record<string, string> | undefined;
-  if (entry.env !== undefined) {
-    if (!isRecord(entry.env)) return null;
-    const cleanEnv: Record<string, string> = {};
-    for (const [key, val] of Object.entries(entry.env)) {
-      if (typeof val !== 'string') return null;
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || isBlockedEnvironmentKey(key)) return null;
-      cleanEnv[key] = val;
-    }
-    if (Object.keys(cleanEnv).length > 0) env = cleanEnv;
-  }
-  let cwd: string | undefined;
-  if (entry.cwd !== undefined) {
-    if (typeof entry.cwd !== 'string' || !isAbsolute(entry.cwd)) return null;
-    cwd = entry.cwd;
-  }
+  if (
+    entry.args !== undefined &&
+    (!Array.isArray(entry.args) || !entry.args.every((item) => typeof item === 'string'))
+  )
+    return null;
+  const env = cleanStringMap(
+    entry.env,
+    (k) => ENV_KEY_PATTERN.test(k) && !isBlockedEnvironmentKey(k),
+  );
+  if (env === null) return null;
+  if (entry.cwd !== undefined && (typeof entry.cwd !== 'string' || !isAbsolute(entry.cwd)))
+    return null;
   return {
     command: entry.command,
-    ...(args ? { args } : {}),
+    ...(entry.args ? { args: [...entry.args] } : {}),
     ...(env ? { env } : {}),
-    ...(cwd ? { cwd } : {}),
-    ...(typeof entry.disabled === 'boolean' ? { disabled: entry.disabled } : {}),
+    ...(entry.cwd ? { cwd: entry.cwd } : {}),
+    ...disabled,
   };
 };
 
@@ -220,7 +161,6 @@ const SOCIAL_LINKS: Record<SocialLinkTarget, string> = {
 };
 
 interface DesktopActions {
-  requestQuit: () => QuitStatus;
   quitStatus: () => QuitStatus;
   openExternal: (url: string) => boolean;
   showItemInFolder: (path: string) => void;
@@ -256,12 +196,9 @@ export class AppService {
       throw new RequestError(`Quit cleanup has started. ${consequence}`);
   }
 
-  currentSnapshot() {
-    return this.snapshot();
-  }
+  currentSnapshot = () => this.snapshot();
 
   private snapshot() {
-    // A later cleanup step can fail after the login library has been released.
     if (this.desktop.quitStatus().phase === 'idle') this.loginStatus = this.login.status();
     const gateway = this.controller.snapshot();
     return {
@@ -278,17 +215,15 @@ export class AppService {
   }
 
   /** Map any failure to a sanitized local RPC result, never to a raw request. */
-  private reply<A>(result: ReplySuccess<A> | ReplyFailure): AppResult<A> {
-    if (result.ok) return { ok: true, value: result.value };
-    const error = result.error;
-    if (!(error instanceof GatewayError) && !(error instanceof RequestError))
-      this.controller.recordLocalError(error);
+  private fail(error: unknown): AppResult<never> {
+    const known = error instanceof GatewayError || error instanceof RequestError;
+    if (!known) this.controller.recordLocalError(error);
     return {
       ok: false,
       error: {
         occurrenceId:
           error instanceof GatewayError ? error.occurrenceId : `request-${++requestSequence}`,
-        ...(error instanceof GatewayError || error instanceof RequestError
+        ...(known
           ? { code: error.code, message: error.message }
           : {
               code: 'OperationFailed',
@@ -301,73 +236,50 @@ export class AppService {
   private settle<A>(work: () => Promise<A> | A, serialized: boolean): Promise<AppResult<A>> {
     const attempt = async () => work();
     return (serialized ? this.queue(attempt) : attempt()).then(
-      (value) => this.reply({ ok: true, value }),
-      (error) => this.reply({ ok: false, error }),
+      (value): AppResult<A> => ({ ok: true, value }),
+      (error) => this.fail(error),
     );
   }
 
-  private run<A>(work: () => Promise<A> | A) {
-    return this.settle(work, true);
-  }
-
-  // Stop, Quit and lifecycle status must not wait behind a configuration
-  // operation whose validation a Stop or Quit is meant to cancel. Each still
-  // validates its own parameters before it can cancel anything.
-  private lifecycle<A>(work: () => Promise<A> | A) {
-    return this.settle(work, false);
-  }
+  private run = <A>(work: () => Promise<A> | A) => this.settle(work, true);
+  private lifecycle = <A>(work: () => Promise<A> | A) => this.settle(work, false);
+  // Capture cancellation ownership before waiting for the queue so Stop cancels it.
+  private withOp = <A>(work: (operation: GatewayOperation) => Promise<A>) => {
+    const operation = this.controller.operation();
+    return this.run(() => work(operation));
+  };
+  private noArg =
+    <A>(work: () => Promise<A> | A, serialized = false) =>
+    (input?: unknown) =>
+      this.settle(() => {
+        empty(input);
+        return work();
+      }, serialized);
 
   readonly handlers = {
     readLogs: (input: unknown) =>
       this.run(() => {
-        const query = decode(LogRequest, input);
-        if (!Number.isSafeInteger(query.after) || query.after < 0)
+        const { after } = decode(req({ after: anyNumber }), input);
+        if (!Number.isSafeInteger(after) || after < 0)
           throw new RequestError('The log query is invalid.');
-        return this.controller.readLogs({ after: query.after });
+        return this.controller.readLogs({ after });
       }),
-    clearLogs: (input?: unknown) =>
-      this.run(() => {
+    clearLogs: this.noArg(() => this.controller.clearLogs(), true),
+    snapshot: this.noArg(() => this.snapshot()),
+    start: (input?: unknown) =>
+      this.withOp(async (op) => {
         empty(input);
-        return this.controller.clearLogs();
-      }),
-    snapshot: (input?: unknown) =>
-      this.lifecycle(() => {
-        empty(input);
+        await this.controller.start(op);
         return this.snapshot();
       }),
-    quit: (input?: unknown) =>
-      this.lifecycle(() => {
-        empty(input);
-        const status = this.desktop.requestQuit();
-        // The accepted attempt identifies later failures, not completed cleanup.
-        return { requested: true as const, status };
-      }),
-    quitStatus: (input?: unknown) =>
-      this.lifecycle(() => {
-        empty(input);
-        return this.desktop.quitStatus();
-      }),
-    start: (input?: unknown) => {
-      // Capture cancellation ownership before this request waits for the
-      // service queue; a Stop that arrives meanwhile must cancel it.
-      const operation = this.controller.operation();
-      return this.run(async () => {
-        empty(input);
-        await this.controller.start(operation);
-        return this.snapshot();
-      });
-    },
-    stop: (input?: unknown) =>
-      this.lifecycle(async () => {
-        empty(input);
-        await this.controller.stop();
-        return this.snapshot();
-      }),
+    stop: this.noArg(async () => {
+      await this.controller.stop();
+      return this.snapshot();
+    }),
     testServer: (input: unknown) =>
-      // Not queued: Stop and Quit must not wait behind a slow backend; Stop aborts the test.
       this.lifecycle(async () => {
-        const { name, expectedRevision } = decode(TestRequest, input);
-        if (!SAFE_NAME.test(name) || !/^[a-f0-9]{64}$/.test(expectedRevision))
+        const { name, expectedRevision } = decode(req({ name: str, expectedRevision: str }), input);
+        if (!SAFE_NAME.test(name) || !REVISION.test(expectedRevision))
           throw new RequestError('Select a configured server.');
         this.assertIdle('The server was not tested.');
         if (this.controller.snapshot().revision !== expectedRevision)
@@ -377,107 +289,83 @@ export class AppService {
           );
         return this.controller.testServer(name, expectedRevision);
       }),
-    saveConfig: (input: unknown) => {
-      const operation = this.controller.operation();
-      return this.run(async () => {
+    saveConfig: (input: unknown) =>
+      this.withOp(async (operation) => {
         this.assertIdle('Retry Quit to close the app.');
-        const { text, expectedRevision } = decode(SaveRequest, input);
-        if (Buffer.byteLength(text) > MAX_CONFIG_BYTES || !/^[a-f0-9]{64}$/.test(expectedRevision))
+        const { text, expectedRevision } = decode(req({ text: str, expectedRevision: str }), input);
+        if (Buffer.byteLength(text) > MAX_CONFIG_BYTES || !REVISION.test(expectedRevision))
           throw new RequestError('The configuration request is invalid.');
-        const previousLogin = this.controller.activeConfig()?.gateway.launchAtLogin ?? false;
-        // Persist first: a stale/invalid save must never mutate macOS registration.
-        // OS registration is a separate, observable result, not an atomic file operation.
+        const prevLogin = this.controller.activeConfig()?.gateway.launchAtLogin ?? false;
         await this.controller.saveConfig(text, expectedRevision, operation);
         if (this.desktop.quitStatus().phase !== 'idle') return this.snapshot();
         const wanted = this.controller.activeConfig()?.gateway.launchAtLogin ?? false;
         const actual = this.login.status();
         if (
-          (actual.supported || (wanted && !previousLogin)) &&
-          (wanted !== previousLogin || needsLoginRetry(actual, wanted))
+          (actual.supported || (wanted && !prevLogin)) &&
+          (wanted !== prevLogin || needsLoginRetry(actual, wanted))
         )
           this.login.setEnabled(wanted);
         return this.snapshot();
-      });
-    },
-    migrateKeys: (input: unknown) => {
-      const operation = this.controller.operation();
-      return this.run(async () => {
+      }),
+    migrateKeys: (input: unknown) =>
+      this.withOp(async (operation) => {
         this.assertIdle('The keys were not moved.');
-        const { gateway, servers, expectedRevision } = decode(MigrateRequest, input);
+        const { gateway, servers, expectedRevision } = decode(
+          req({ gateway: bool, servers: z.array(str).max(64), expectedRevision: str }),
+          input,
+        );
         if (
           (!gateway && servers.length === 0) ||
-          !/^[a-f0-9]{64}$/.test(expectedRevision) ||
+          !REVISION.test(expectedRevision) ||
           servers.some((name) => !SAFE_NAME.test(name)) ||
           new Set(servers).size !== servers.length
         )
           throw new RequestError('The key migration request is invalid.');
-        // Starting a move retires the reminder for good, whatever the outcome.
-        await this.desktop
-          .retireKeyReminder()
-          .catch((error) => this.controller.recordLocalError(error));
+        await this.desktop.retireKeyReminder().catch((e) => this.controller.recordLocalError(e));
         await this.controller.migrateKeys({ gateway, servers }, expectedRevision, operation);
         return this.snapshot();
-      });
-    },
-    dismissKeyReminder: (input?: unknown) =>
-      // Like the release notes, closing the reminder must not wait behind a configuration operation.
-      this.lifecycle(async () => {
-        empty(input);
-        await this.desktop.retireKeyReminder();
-        return this.snapshot();
       }),
+    dismissKeyReminder: this.noArg(async () => {
+      await this.desktop.retireKeyReminder();
+      return this.snapshot();
+    }),
     validateConfig: (input: unknown) =>
-      // Read-only: never wait behind a configuration operation that a later edit supersedes.
-      this.settle(() => {
+      this.lifecycle(() => {
         this.assertIdle('The configuration was not checked.');
-        const { text } = decode(PreviewRequest, input);
+        const { text } = decode(req({ text: str }), input);
         if (Buffer.byteLength(text) > MAX_CONFIG_BYTES)
           throw new RequestError('The configuration request is invalid.');
         return { issue: previewConfig(text, process.env, this.controller.snapshot().configFormat) };
-      }, false),
-    confirmDiscard: (input?: unknown) =>
-      // The dialog can stay open; it must not hold the configuration queue.
-      this.lifecycle(async () => {
-        empty(input);
-        return this.desktop.confirmDiscard();
       }),
+    confirmDiscard: this.noArg(() => this.desktop.confirmDiscard()),
     confirmDeleteServer: (input: unknown) =>
-      this.lifecycle(async () => this.desktop.confirmDeleteServer(serverName(input))),
+      this.lifecycle(() => this.desktop.confirmDeleteServer(serverName(input))),
     copyEndpoint: (input: unknown) =>
       this.run(() => {
         const name = serverName(input);
-        const server = this.controller.snapshot().servers.find((entry) => entry.name === name);
+        const server = this.controller.snapshot().servers.find((e) => e.name === name);
         if (!server) throw new RequestError('Select a configured server.');
         this.copyText(server.endpoint);
         return null;
       }),
     copyClientConfig: (input: unknown) =>
       this.run(() => {
-        const { name, redact } = decode(CopyClientConfigRequest, input);
+        const { name, redact } = decode(req({ name: str, redact: bool.exactOptional() }), input);
         if (!SAFE_NAME.test(name)) throw new RequestError('Select a configured server.');
         const snapshot = this.controller.snapshot();
-        if (snapshot.configError)
-          throw new RequestError('Correct the configuration before copying it.');
-        const server = snapshot.servers.find((entry) => entry.name === name);
-        if (!server) throw new RequestError('Select a configured server.');
-        // The accepted configuration, with keys already resolved: copying never reads Keychain.
-        const config = this.controller.activeConfig();
+        const config = snapshot.configError ? undefined : this.controller.activeConfig();
         if (!config) throw new RequestError('Correct the configuration before copying it.');
+        const server = snapshot.servers.find((entry) => entry.name === name);
         const configured = Object.hasOwn(config.mcpServers, name)
           ? config.mcpServers[name]
           : undefined;
-        if (!configured) throw new RequestError('Select a configured server.');
+        if (!server || !configured) throw new RequestError('Select a configured server.');
         const token = redact ? '[REDACTED]' : effectiveServerToken(config.gateway, configured);
-        // Only the gateway client endpoint and bearer token are copied; backend server
-        // env, headers, args, and upstream URLs never leave main.
         this.copyText(
           JSON.stringify(
             {
               mcpServers: {
-                [name]: {
-                  url: server.endpoint,
-                  headers: { Authorization: `Bearer ${token}` },
-                },
+                [name]: { url: server.endpoint, headers: { Authorization: `Bearer ${token}` } },
               },
             },
             null,
@@ -488,72 +376,55 @@ export class AppService {
       }),
     openSocialLink: (input: unknown) =>
       this.run(() => {
-        const { target } = decode(SocialLinkRequest, input);
+        const { target } = decode(req({ target: z.enum(SOCIAL_LINK_TARGETS) }), input);
         this.assertIdle('The link was not opened.');
         if (!this.desktop.openExternal(SOCIAL_LINKS[target]))
           throw new RequestError('The link could not be opened in your default browser.');
         return null;
       }),
-    revealConfig: (input?: unknown) =>
-      // Read-only and needed during repair: never wait behind a configuration operation.
-      this.lifecycle(async () => {
-        empty(input);
-        this.assertIdle('Finder was not opened.');
-        // The path is owned by main; the renderer never supplies one.
-        const path = this.controller.snapshot().configPath;
-        try {
-          await lstat(path);
-        } catch (error) {
-          if (!missingFile(error)) throw error;
-          // A renamed or deleted file: show its folder instead of doing nothing.
-          if (!this.desktop.openPath(dirname(path)))
-            throw new RequestError('The configuration folder could not be opened in Finder.');
-          return null;
-        }
+    revealConfig: this.noArg(async () => {
+      this.assertIdle('Finder was not opened.');
+      const path = this.controller.snapshot().configPath;
+      try {
+        await lstat(path);
         this.desktop.showItemInFolder(path);
-        return null;
-      }),
-    openConfigInEditor: (input?: unknown) =>
-      this.lifecycle(async () => {
-        empty(input);
-        this.assertIdle('The configuration file was not opened.');
-        const path = this.controller.snapshot().configPath;
-        const stat = await lstat(path);
-        if (!stat.isFile() || stat.isSymbolicLink())
-          throw failure('UnsafeFile', 'Symlinked configuration files are refused.');
-        if (!this.desktop.openPath(path))
-          throw new RequestError('The configuration file could not be opened.');
-        return null;
-      }),
-    importExternalServers: (input: unknown) => {
-      const operation = this.controller.operation();
-      return this.run(async () => {
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+        if (!this.desktop.openPath(dirname(path)))
+          throw new RequestError('The configuration folder could not be opened in Finder.');
+      }
+      return null;
+    }),
+    openConfigInEditor: this.noArg(async () => {
+      this.assertIdle('The configuration file was not opened.');
+      const path = this.controller.snapshot().configPath;
+      const stat = await lstat(path);
+      if (!stat.isFile() || stat.isSymbolicLink())
+        throw failure('UnsafeFile', 'Symlinked configuration files are refused.');
+      if (!this.desktop.openPath(path))
+        throw new RequestError('The configuration file could not be opened.');
+      return null;
+    }),
+    importExternalServers: (input: unknown) =>
+      this.withOp(async (operation) => {
         this.assertIdle('Servers were not imported.');
-        const { expectedRevision } = decode(ImportExternalRequest, input);
-        if (!/^[a-f0-9]{64}$/.test(expectedRevision))
+        const { expectedRevision } = decode(req({ expectedRevision: str }), input);
+        if (!REVISION.test(expectedRevision))
           throw new RequestError('The configuration request is invalid.');
-        const currentSnapshot = this.controller.snapshot();
-        if (currentSnapshot.revision !== expectedRevision)
+        const snap = this.controller.snapshot();
+        if (snap.revision !== expectedRevision)
           throw failure(
             'StaleRevision',
             'Save or discard configuration changes before importing servers.',
           );
-        const currentConfig = parseConfig(
-          currentSnapshot.configText,
-          process.env,
-          currentSnapshot.configFormat,
-        );
+        const currentConfig = parseConfig(snap.configText, process.env, snap.configFormat);
         const home = homedir();
-        const candidatePaths = [
+        const nextServers = { ...currentConfig.mcpServers };
+        let importedCount = 0;
+        for (const candidatePath of [
           join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
           join(home, '.cursor', 'mcp.json'),
-        ];
-        const nextServers = {
-          ...currentConfig.mcpServers,
-        };
-        let importedCount = 0;
-
-        for (const candidatePath of candidatePaths) {
+        ]) {
           const text = await readSafeClientFile(candidatePath);
           if (!text) continue;
           let parsedJson: unknown;
@@ -563,65 +434,41 @@ export class AppService {
             continue;
           }
           if (!isRecord(parsedJson) || !isRecord(parsedJson.mcpServers)) continue;
-          for (const [name, rawEntry] of Object.entries(parsedJson.mcpServers)) {
+          for (const [name, raw] of Object.entries(parsedJson.mcpServers)) {
             if (!SAFE_NAME.test(name) || Object.hasOwn(nextServers, name)) continue;
             if (Object.keys(nextServers).length >= 64) break;
-            const validated = parseExternalServerEntry(
-              rawEntry,
+            const valid = parseExternalServerEntry(
+              raw,
               currentConfig.gateway.host,
               currentConfig.gateway.port,
             );
-            if (!validated) continue;
-            nextServers[name] = validated;
+            if (!valid) continue;
+            nextServers[name] = valid;
             importedCount += 1;
           }
         }
-
         if (importedCount > 0) {
-          const nextConfig = { ...currentConfig, mcpServers: nextServers };
           const nextText = editConfigDocument(
-            currentSnapshot.configText,
-            nextConfig,
-            currentSnapshot.configFormat,
+            snap.configText,
+            { ...currentConfig, mcpServers: nextServers },
+            snap.configFormat,
           );
           await this.controller.saveConfig(nextText, expectedRevision, operation);
         }
-
         return { snapshot: this.snapshot(), importedCount };
-      });
-    },
-    dismissWhatsNew: (input?: unknown) =>
-      // Closing the notes must not wait behind a configuration operation.
-      this.lifecycle(async () => {
-        empty(input);
-        await this.desktop.dismissWhatsNew();
-        return null;
       }),
-    updatesCheck: (input?: unknown) =>
-      this.lifecycle(async () => {
-        empty(input);
-        return this.updates.check();
-      }),
-    updatesDownload: (input?: unknown) =>
-      this.lifecycle(async () => {
-        empty(input);
-        return this.updates.download();
-      }),
-    updatesInstall: (input?: unknown) =>
-      this.lifecycle(async () => {
-        empty(input);
-        return this.updates.installUpdate();
-      }),
+    dismissWhatsNew: this.noArg(async () => {
+      await this.desktop.dismissWhatsNew();
+      return null;
+    }),
+    updatesCheck: this.noArg(() => this.updates.check()),
+    updatesInstall: this.noArg(() => this.updates.installUpdate()),
     updatesSetAutomatic: (input: unknown) =>
-      this.run(async () => {
-        const { automatic } = decode(AutomaticRequest, input);
-        return this.updates.setAutomatic(automatic);
-      }),
+      this.run(() => this.updates.setAutomatic(decode(req({ automatic: bool }), input).automatic)),
     setLanguage: (input: unknown) =>
       this.run(async () => {
-        const { preference: requested } = decode(LanguageRequest, input);
+        const { preference: requested } = decode(req({ preference: str }), input);
         this.assertIdle('The language was not changed.');
-        // Only the locales this build offers.
         const preference = parseLanguagePreference(requested, this.desktop.language().available);
         if (!preference) throw new RequestError('The selected language is not available.');
         await this.desktop.setLanguage(preference);
@@ -629,16 +476,14 @@ export class AppService {
       }),
     setAppearance: (input: unknown) =>
       this.run(async () => {
-        const { preference } = decode(AppearanceRequest, input);
+        const { preference } = decode(req({ preference: z.enum(APPEARANCE_PREFERENCES) }), input);
         this.assertIdle('The appearance was not changed.');
         await this.desktop.setAppearance(preference);
         return this.snapshot();
       }),
-    updatesRestart: (input?: unknown) =>
-      this.run(async () => {
-        empty(input);
-        const status = await this.updates.restart();
-        return { requested: true as const, status };
-      }),
+    updatesRestart: this.noArg(
+      async () => ({ requested: true as const, status: await this.updates.restart() }),
+      true,
+    ),
   };
 }

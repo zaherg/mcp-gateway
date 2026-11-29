@@ -10,7 +10,7 @@ import { GatewayRpc, WindowEnv } from '@mcp-gateway/mainview/effect-app/services
 import { alertClasses } from '@mcp-gateway/mainview/effect-ui';
 import { CONFIG_TOO_LARGE, MAX_CONFIG_BYTES } from '@mcp-gateway/shared/config-document';
 import { translator } from '@mcp-gateway/shared/i18n';
-import type { AppClient, AppResult, AppSnapshot } from '@mcp-gateway/shared/rpc';
+import type { AppClient, AppResult, AppSnapshot } from '@mcp-gateway/shared/types';
 import {
   cleanupDom,
   fireEvent,

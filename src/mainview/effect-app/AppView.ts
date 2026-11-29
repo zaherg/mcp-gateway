@@ -1,6 +1,6 @@
-import { Command, Component, Subscription, UiSchema } from '@effect/ui';
+import { Command, type Component, Subscription, UiSchema } from '@effect/ui';
 import { Html } from '@effect/ui/html';
-import { Effect, Layer, Redacted, Schema, Stream } from 'effect';
+import { Effect, Layer, Redacted, Schema as S, Stream } from 'effect';
 
 import {
   renderConfigBlockerBar,
@@ -24,11 +24,18 @@ import {
   type AppModelValue,
   AppSnapshotRedactedSchema,
   KeyMigrationSchema,
+  LocaleSchema,
   MenuCommandSchema,
+  type Tab,
   TabSchema,
   UpdateStatusSchema,
 } from '@mcp-gateway/mainview/effect-app/schemas';
-import { GatewayRpc, WindowEnv } from '@mcp-gateway/mainview/effect-app/services';
+import {
+  formatRpcError,
+  GatewayRpc,
+  type RpcOutcome,
+  WindowEnv,
+} from '@mcp-gateway/mainview/effect-app/services';
 import { KeyMigrationView } from '@mcp-gateway/mainview/effect-dialogs/KeyMigrationView';
 import { ServerEditorView } from '@mcp-gateway/mainview/effect-dialogs/ServerEditorView';
 import {
@@ -40,7 +47,7 @@ import {
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
 import { WhatsNewView } from '@mcp-gateway/mainview/effect-dialogs/WhatsNewView';
 import { LogsCommandLayers, LogsView } from '@mcp-gateway/mainview/effect-logs/LogsView';
-import { LogsDom, LogsRpc } from '@mcp-gateway/mainview/effect-logs/services';
+import { LogsDom } from '@mcp-gateway/mainview/effect-logs/services';
 import {
   OverviewCommandLayers,
   OverviewView,
@@ -56,112 +63,99 @@ import {
 } from '@mcp-gateway/mainview/effect-settings/services';
 import {
   alertClasses,
-  buttonClasses,
-  iconActivity,
-  LocaleSchema,
+  button,
+  icon,
+  PANEL_CLASSES,
   renderModal,
 } from '@mcp-gateway/mainview/effect-ui';
 import { UpdatesView } from '@mcp-gateway/mainview/effect-updates/UpdatesView';
 import {
   CATALOG_LOCALES,
-  type Locale,
   localeTag,
+  type MessageKey,
   parseLanguagePreference,
   resolveLocale,
   translator,
 } from '@mcp-gateway/shared/i18n';
-import { needsLoginRetry, parseAppearancePreference } from '@mcp-gateway/shared/rpc';
+import {
+  type AppearancePreference,
+  type ConfigFile,
+  needsLoginRetry,
+  parseAppearancePreference,
+} from '@mcp-gateway/shared/types';
 import changelog from '../../../CHANGELOG.md?raw';
+
+const RedactedStr = S.Redacted(S.String);
+const OptSnap = S.NullOr(AppSnapshotRedactedSchema);
+const RpcFailureSchema = S.NullOr(
+  S.Struct({ kind: S.Literals(['rpc', 'bridge']), message: S.String }),
+);
+type RpcFailure = typeof RpcFailureSchema.Type;
+type RedactedSnapshot = typeof AppSnapshotRedactedSchema.Type;
 
 export const GatewayOpActionSchema = UiSchema.TaggedEnum({
   Start: {},
   Stop: {},
-  SaveConfig: {
-    text: Schema.Redacted(Schema.String),
-    expectedRevision: Schema.String,
-    closeEditorOnSuccess: Schema.Boolean,
-  },
+  SaveConfig: { text: RedactedStr, expectedRevision: S.String, closeEditorOnSuccess: S.Boolean },
   RevealConfig: {},
   OpenConfigInEditor: {},
-  ImportExternalServers: {
-    expectedRevision: Schema.String,
-  },
+  ImportExternalServers: { expectedRevision: S.String },
   DismissKeyReminder: {},
-  MigrateKeys: {
-    gateway: Schema.Boolean,
-    servers: Schema.Array(Schema.String),
-    expectedRevision: Schema.String,
-  },
-  SetLanguage: {
-    preference: Schema.String,
-  },
-  SetAppearance: {
-    preference: AppearancePreferenceSchema,
-  },
+  MigrateKeys: { gateway: S.Boolean, servers: S.Array(S.String), expectedRevision: S.String },
+  SetLanguage: { preference: S.String },
+  SetAppearance: { preference: AppearancePreferenceSchema },
   UpdatesRestart: {},
 });
 
 export const UpdateOpActionSchema = UiSchema.TaggedEnum({
   Check: {},
   Install: {},
-  SetAutomatic: { automatic: Schema.Boolean },
+  SetAutomatic: { automatic: S.Boolean },
 });
 
-export const DiscardPurposeSchema = Schema.Literals(['discardRaw', 'reloadMenu', 'updateRestart']);
+export const DiscardPurposeSchema = S.Literals(['discardRaw', 'reloadMenu', 'updateRestart']);
+
+export const RpcQuerySchema = UiSchema.TaggedEnum({
+  LoadInitialSnapshot: { startedGeneration: S.Number, startedEditSeq: S.Number },
+  ReloadFromMenu: {},
+  ConfirmDiscard: { purpose: DiscardPurposeSchema },
+  ConfirmDeleteServer: { name: S.String },
+});
 
 export const AppMessage = UiSchema.TaggedEnum({
-  Bootstrapped: { locale: LocaleSchema, title: Schema.String },
+  Bootstrapped: { locale: LocaleSchema, title: S.String },
   InitialSnapshotLoaded: {
-    startedGeneration: Schema.Number,
-    startedEditSeq: Schema.Number,
-    ok: Schema.Boolean,
-    snapshot: Schema.NullOr(AppSnapshotRedactedSchema),
-    errorKind: Schema.NullOr(Schema.Literals(['rpc', 'bridge'])),
-    errorMessage: Schema.NullOr(Schema.String),
+    startedGeneration: S.Number,
+    startedEditSeq: S.Number,
+    snapshot: OptSnap,
+    error: RpcFailureSchema,
   },
   SnapshotReceived: { snapshot: AppSnapshotRedactedSchema },
   MenuCommandReceived: { command: MenuCommandSchema },
-  SystemAppearanceChanged: { scheme: Schema.Literals(['light', 'dark']) },
+  SystemAppearanceChanged: { scheme: S.Literals(['light', 'dark']) },
   GatewayOpFinished: {
-    ok: Schema.Boolean,
-    saved: Schema.Boolean,
-    draft: Schema.Boolean,
-    startedEditSeq: Schema.Number,
-    submittedText: Schema.NullOr(Schema.Redacted(Schema.String)),
-    snapshot: Schema.NullOr(AppSnapshotRedactedSchema),
-    importedCount: Schema.NullOr(Schema.Number),
-    closeEditorOnSuccess: Schema.Boolean,
-    keyMigrationOp: Schema.Boolean,
-    errorKind: Schema.NullOr(Schema.Literals(['rpc', 'bridge'])),
-    errorMessage: Schema.NullOr(Schema.String),
+    saved: S.Boolean,
+    draft: S.Boolean,
+    startedEditSeq: S.Number,
+    submittedText: S.NullOr(RedactedStr),
+    snapshot: OptSnap,
+    importedCount: S.NullOr(S.Number),
+    closeEditorOnSuccess: S.Boolean,
+    keyMigrationOp: S.Boolean,
+    error: RpcFailureSchema,
   },
-  UpdateOpFinished: {
-    ok: Schema.Boolean,
-    update: Schema.NullOr(UpdateStatusSchema),
-    errorKind: Schema.NullOr(Schema.Literals(['rpc', 'bridge'])),
-    errorMessage: Schema.NullOr(Schema.String),
-  },
+  UpdateOpFinished: { update: S.NullOr(UpdateStatusSchema), error: RpcFailureSchema },
   DiscardConfirmed: {
     purpose: DiscardPurposeSchema,
-    ok: Schema.Boolean,
-    confirmed: Schema.Boolean,
-    errorKind: Schema.NullOr(Schema.Literals(['rpc', 'bridge'])),
-    errorMessage: Schema.NullOr(Schema.String),
+    confirmed: S.Boolean,
+    error: RpcFailureSchema,
   },
-  ReloadFromMenuFinished: {
-    ok: Schema.Boolean,
-    snapshot: Schema.NullOr(AppSnapshotRedactedSchema),
-  },
-  DeleteServerConfirmed: {
-    name: Schema.String,
-    ok: Schema.Boolean,
-    confirmed: Schema.Boolean,
-  },
-  // User / child-component actions
+  ReloadFromMenuFinished: { snapshot: OptSnap },
+  DeleteServerConfirmed: { name: S.String, confirmed: S.Boolean },
   SelectedTab: { tab: TabSchema },
   OpenedRawConfigFromBlocker: {},
-  ToggledRawOpen: { open: Schema.Boolean },
-  ToggledShowToken: { show: Schema.Boolean },
+  ToggledRawOpen: { open: S.Boolean },
+  ToggledShowToken: { show: S.Boolean },
   ChangedDoc: { doc: DocumentSchema },
   ReloadedFromDisk: {},
   RequestedDiscardRawConfig: {},
@@ -169,11 +163,11 @@ export const AppMessage = UiSchema.TaggedEnum({
   DismissedError: {},
   DismissedOperationalError: {},
   DismissedEditorError: {},
-  ReportedError: { message: Schema.String },
+  ReportedError: { message: S.String },
   RequestedStartGateway: {},
   RequestedStopGateway: {},
   CommittedGatewayMutation: { mutation: GatewayMutation },
-  OpenedServerEditor: { name: Schema.NullOr(Schema.String), bearPreset: Schema.Boolean },
+  OpenedServerEditor: { name: S.NullOr(S.String), bearPreset: S.Boolean },
   ChangedServerEditor: { editor: ServerEditorStateSchema },
   SubmittedServerEditor: {},
   ClosedModal: {},
@@ -181,77 +175,39 @@ export const AppMessage = UiSchema.TaggedEnum({
   SubmittedKeyMigration: { slots: KeyMigrationSchema },
   KeptKeysInFile: {},
   OpenedUpdatesModal: {},
-  RequestedUpdateCheck: {},
-  RequestedUpdateInstall: {},
-  RequestedToggleAutomaticUpdates: { automatic: Schema.Boolean },
+  RequestedUpdateOp: { action: UpdateOpActionSchema },
   RequestedUpdateRestart: {},
   ClosedWhatsNew: {},
-  ToggledServer: { name: Schema.String, disabled: Schema.Boolean },
-  RequestedDeleteServer: { name: Schema.String },
-  ChangedLanguage: { preference: Schema.String },
-  ChangedAppearance: { preference: Schema.String },
+  ToggledServer: { name: S.String, disabled: S.Boolean },
+  RequestedDeleteServer: { name: S.String },
+  ChangedLanguage: { preference: S.String },
+  ChangedAppearance: { preference: S.String },
   RequestedRevealConfig: {},
   RequestedOpenConfigInEditor: {},
   RequestedImportExternalServers: {},
   RequestedDismissKeyReminder: {},
 });
 
+const omitTag = <T extends { readonly _tag: string }>({ _tag: _, ...rest }: T) => rest;
+const failureOf = (outcome: RpcOutcome<unknown>): RpcFailure =>
+  outcome.ok ? null : { kind: outcome.error.kind, message: formatRpcError(outcome.error) };
+
 export class BootstrapWindow extends Command.Service<BootstrapWindow>()(
   'mcp-gateway/app/BootstrapWindow',
   { args: {}, success: AppMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const env = yield* WindowEnv;
-      return () =>
+    Effect.map(
+      WindowEnv,
+      (env) => () =>
         Effect.gen(function* () {
-          const languages = yield* env.initialLanguages();
+          const locale = resolveLocale(yield* env.initialLanguages());
           const title = yield* env.appTitle();
-          const locale = resolveLocale(languages);
           yield* env.syncLang(localeTag(locale));
           yield* env.syncAppearance('system');
           return AppMessage.Bootstrapped({ locale, title });
-        });
-    }),
-  );
-}
-
-export class LoadInitialSnapshot extends Command.Service<LoadInitialSnapshot>()(
-  'mcp-gateway/app/LoadInitialSnapshot',
-  {
-    args: { startedGeneration: Schema.Number, startedEditSeq: Schema.Number },
-    success: AppMessage,
-  },
-) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ startedGeneration, startedEditSeq }) =>
-        rpc.snapshot().pipe(
-          Effect.map((outcome) =>
-            outcome.ok
-              ? AppMessage.InitialSnapshotLoaded({
-                  startedGeneration,
-                  startedEditSeq,
-                  ok: true,
-                  snapshot: outcome.value,
-                  errorKind: null,
-                  errorMessage: null,
-                })
-              : AppMessage.InitialSnapshotLoaded({
-                  startedGeneration,
-                  startedEditSeq,
-                  ok: false,
-                  snapshot: null,
-                  errorKind: outcome.error.kind,
-                  errorMessage:
-                    outcome.error.kind === 'rpc'
-                      ? `${outcome.error.code}: ${outcome.error.message}`
-                      : outcome.error.message,
-                }),
-          ),
-        );
-    }),
+        }),
+    ),
   );
 }
 
@@ -260,308 +216,178 @@ export class RunGatewayOperation extends Command.Service<RunGatewayOperation>()(
   {
     args: {
       action: GatewayOpActionSchema,
-      saved: Schema.Boolean,
-      draft: Schema.Boolean,
-      startedEditSeq: Schema.Number,
-      submittedText: Schema.NullOr(Schema.Redacted(Schema.String)),
+      saved: S.Boolean,
+      draft: S.Boolean,
+      startedEditSeq: S.Number,
+      submittedText: S.NullOr(RedactedStr),
     },
     success: AppMessage,
   },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ action, saved, draft, startedEditSeq, submittedText }) => {
-        const closeEditorOnSuccess =
-          action._tag === 'SaveConfig' ? action.closeEditorOnSuccess : false;
-        const keyMigrationOp = action._tag === 'MigrateKeys';
-        const fail = (kind: 'rpc' | 'bridge', message: string) =>
-          AppMessage.GatewayOpFinished({
-            ok: false,
-            saved,
-            draft,
-            startedEditSeq,
-            submittedText,
-            snapshot: null,
-            importedCount: null,
-            closeEditorOnSuccess,
-            keyMigrationOp,
-            errorKind: kind,
-            errorMessage: message,
-          });
-        const succeed = (
-          snapshot: typeof AppSnapshotRedactedSchema.Type | null,
-          importedCount: number | null = null,
-        ) =>
-          AppMessage.GatewayOpFinished({
-            ok: true,
-            saved,
-            draft,
-            startedEditSeq,
-            submittedText,
-            snapshot,
-            importedCount,
-            closeEditorOnSuccess,
-            keyMigrationOp,
-            errorKind: null,
-            errorMessage: null,
-          });
-        const fromOutcome = <T>(
-          effect: Effect.Effect<
-            | { readonly ok: true; readonly value: T }
-            | {
-                readonly ok: false;
-                readonly error: {
-                  readonly kind: 'rpc' | 'bridge';
-                  readonly code: string;
-                  readonly message: string;
-                };
-              }
-          >,
-          onOk: (value: T) => typeof AppMessage.Type,
-        ) =>
-          effect.pipe(
-            Effect.map((outcome) =>
-              outcome.ok
-                ? onOk(outcome.value)
-                : fail(
-                    outcome.error.kind,
-                    outcome.error.kind === 'rpc'
-                      ? `${outcome.error.code}: ${outcome.error.message}`
-                      : outcome.error.message,
-                  ),
-            ),
-          );
-
-        switch (action._tag) {
-          case 'Start':
-            return fromOutcome(rpc.start(), (snapshot) => succeed(snapshot));
-          case 'Stop':
-            return fromOutcome(rpc.stop(), (snapshot) => succeed(snapshot));
-          case 'SaveConfig':
-            return fromOutcome(
-              rpc.saveConfig({
-                text: action.text,
-                expectedRevision: action.expectedRevision,
-              }),
-              (snapshot) => succeed(snapshot),
-            );
-          case 'RevealConfig':
-            return fromOutcome(rpc.revealConfig(), () => succeed(null));
-          case 'OpenConfigInEditor':
-            return fromOutcome(rpc.openConfigInEditor(), () => succeed(null));
-          case 'ImportExternalServers':
-            return fromOutcome(
-              rpc.importExternalServers({ expectedRevision: action.expectedRevision }),
-              ({ snapshot, importedCount }) => succeed(snapshot, importedCount),
-            );
-          case 'DismissKeyReminder':
-            return fromOutcome(rpc.dismissKeyReminder(), (snapshot) => succeed(snapshot));
-          case 'MigrateKeys':
-            return fromOutcome(
-              rpc.migrateKeys({
-                gateway: action.gateway,
-                servers: action.servers,
-                expectedRevision: action.expectedRevision,
-              }),
-              (snapshot) => succeed(snapshot),
-            );
-          case 'SetLanguage': {
-            const pref = parseLanguagePreference(action.preference, CATALOG_LOCALES);
-            if (!pref) return Effect.succeed(succeed(null));
-            return fromOutcome(rpc.setLanguage({ preference: pref }), (snapshot) =>
-              succeed(snapshot),
-            );
-          }
-          case 'SetAppearance':
-            return fromOutcome(rpc.setAppearance({ preference: action.preference }), (snapshot) =>
-              succeed(snapshot),
-            );
-          case 'UpdatesRestart':
-            return fromOutcome(rpc.updatesRestart(), () => succeed(null));
-        }
+    Effect.map(GatewayRpc, (rpc) => ({ action, saved, draft, startedEditSeq, submittedText }) => {
+      const base = {
+        saved,
+        draft,
+        startedEditSeq,
+        submittedText,
+        closeEditorOnSuccess: action._tag === 'SaveConfig' && action.closeEditorOnSuccess,
+        keyMigrationOp: action._tag === 'MigrateKeys',
       };
+      const finish = (
+        snapshot: RedactedSnapshot | null,
+        importedCount: number | null,
+        error: RpcFailure,
+      ) => AppMessage.GatewayOpFinished({ ...base, snapshot, importedCount, error });
+      const map = <T>(
+        effect: Effect.Effect<RpcOutcome<T>>,
+        onOk: (value: T) => { snapshot: RedactedSnapshot | null; importedCount?: number | null },
+      ) =>
+        Effect.map(effect, (o) => {
+          if (!o.ok) return finish(null, null, failureOf(o));
+          const { snapshot, importedCount = null } = onOk(o.value);
+          return finish(snapshot, importedCount, null);
+        });
+      const snap = (e: Effect.Effect<RpcOutcome<RedactedSnapshot>>) =>
+        map(e, (snapshot) => ({ snapshot }));
+      const unit = (e: Effect.Effect<RpcOutcome<unknown>>) => map(e, () => ({ snapshot: null }));
+      switch (action._tag) {
+        case 'SaveConfig': {
+          const { text, expectedRevision } = action;
+          return snap(rpc.saveConfig({ text, expectedRevision }));
+        }
+        case 'ImportExternalServers':
+          return map(rpc.importExternalServers(omitTag(action)), (v) => v);
+        case 'MigrateKeys':
+          return snap(rpc.migrateKeys(omitTag(action)));
+        case 'SetLanguage': {
+          const pref = parseLanguagePreference(action.preference, CATALOG_LOCALES);
+          return pref
+            ? snap(rpc.setLanguage({ preference: pref }))
+            : Effect.succeed(finish(null, null, null));
+        }
+        case 'SetAppearance':
+          return snap(rpc.setAppearance(omitTag(action)));
+        case 'Start':
+          return snap(rpc.start());
+        case 'Stop':
+          return snap(rpc.stop());
+        case 'DismissKeyReminder':
+          return snap(rpc.dismissKeyReminder());
+        case 'RevealConfig':
+          return unit(rpc.revealConfig());
+        case 'OpenConfigInEditor':
+          return unit(rpc.openConfigInEditor());
+        case 'UpdatesRestart':
+          return unit(rpc.updatesRestart());
+      }
     }),
   );
 }
 
 export class RunUpdateOperation extends Command.Service<RunUpdateOperation>()(
   'mcp-gateway/app/RunUpdateOperation',
-  {
-    args: { action: UpdateOpActionSchema },
-    success: AppMessage,
-  },
+  { args: { action: UpdateOpActionSchema }, success: AppMessage },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ action }) => {
-        const call =
-          action._tag === 'Check'
-            ? rpc.updatesCheck()
-            : action._tag === 'Install'
-              ? rpc.updatesInstall()
-              : rpc.updatesSetAutomatic({ automatic: action.automatic });
-        return call.pipe(
-          Effect.map((outcome) =>
-            outcome.ok
-              ? AppMessage.UpdateOpFinished({
-                  ok: true,
-                  update: outcome.value,
-                  errorKind: null,
-                  errorMessage: null,
-                })
-              : AppMessage.UpdateOpFinished({
-                  ok: false,
-                  update: null,
-                  errorKind: outcome.error.kind,
-                  errorMessage:
-                    outcome.error.kind === 'rpc'
-                      ? `${outcome.error.code}: ${outcome.error.message}`
-                      : outcome.error.message,
-                }),
+    Effect.map(
+      GatewayRpc,
+      (rpc) =>
+        ({ action }) =>
+          Effect.map(
+            action._tag === 'Check'
+              ? rpc.updatesCheck()
+              : action._tag === 'Install'
+                ? rpc.updatesInstall()
+                : rpc.updatesSetAutomatic(omitTag(action)),
+            (o) =>
+              AppMessage.UpdateOpFinished({ update: o.ok ? o.value : null, error: failureOf(o) }),
           ),
-        );
-      };
-    }),
+    ),
   );
 }
 
-export class ConfirmDiscard extends Command.Service<ConfirmDiscard>()(
-  'mcp-gateway/app/ConfirmDiscard',
-  { args: { purpose: DiscardPurposeSchema }, success: AppMessage },
-) {
+export class RunRpcQuery extends Command.Service<RunRpcQuery>()('mcp-gateway/app/RunRpcQuery', {
+  args: { query: RpcQuerySchema },
+  success: AppMessage,
+}) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ purpose }) =>
-        rpc.confirmDiscard().pipe(
-          Effect.map((outcome) =>
-            outcome.ok
-              ? AppMessage.DiscardConfirmed({
-                  purpose,
-                  ok: true,
-                  confirmed: outcome.value,
-                  errorKind: null,
-                  errorMessage: null,
-                })
-              : AppMessage.DiscardConfirmed({
-                  purpose,
-                  ok: false,
-                  confirmed: false,
-                  errorKind: outcome.error.kind,
-                  errorMessage:
-                    outcome.error.kind === 'rpc'
-                      ? `${outcome.error.code}: ${outcome.error.message}`
-                      : outcome.error.message,
-                }),
-          ),
-        );
-    }),
-  );
-}
-
-export class ReloadSnapshotFromMenu extends Command.Service<ReloadSnapshotFromMenu>()(
-  'mcp-gateway/app/ReloadSnapshotFromMenu',
-  { args: {}, success: AppMessage },
-) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return () =>
-        rpc
-          .snapshot()
-          .pipe(
-            Effect.map((outcome) =>
-              outcome.ok
-                ? AppMessage.ReloadFromMenuFinished({ ok: true, snapshot: outcome.value })
-                : AppMessage.ReloadFromMenuFinished({ ok: false, snapshot: null }),
-            ),
-          );
-    }),
-  );
-}
-
-export class ConfirmDeleteServer extends Command.Service<ConfirmDeleteServer>()(
-  'mcp-gateway/app/ConfirmDeleteServer',
-  { args: { name: Schema.String }, success: AppMessage },
-) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ name }) =>
-        rpc.confirmDeleteServer({ name }).pipe(
-          Effect.map((outcome) =>
-            AppMessage.DeleteServerConfirmed({
-              name,
-              ok: outcome.ok,
-              confirmed: outcome.ok && outcome.value,
+    Effect.map(GatewayRpc, (rpc) => ({ query }) => {
+      switch (query._tag) {
+        case 'LoadInitialSnapshot':
+          return Effect.map(rpc.snapshot(), (o) =>
+            AppMessage.InitialSnapshotLoaded({
+              startedGeneration: query.startedGeneration,
+              startedEditSeq: query.startedEditSeq,
+              snapshot: o.ok ? o.value : null,
+              error: failureOf(o),
             }),
-          ),
-        );
+          );
+        case 'ReloadFromMenu':
+          return Effect.map(rpc.snapshot(), (o) =>
+            AppMessage.ReloadFromMenuFinished({ snapshot: o.ok ? o.value : null }),
+          );
+        case 'ConfirmDiscard':
+          return Effect.map(rpc.confirmDiscard(), (o) =>
+            AppMessage.DiscardConfirmed({
+              purpose: query.purpose,
+              confirmed: o.ok && o.value,
+              error: failureOf(o),
+            }),
+          );
+        case 'ConfirmDeleteServer':
+          return Effect.map(rpc.confirmDeleteServer(omitTag(query)), (o) =>
+            AppMessage.DeleteServerConfirmed({ name: query.name, confirmed: o.ok && o.value }),
+          );
+      }
     }),
   );
 }
 
-export class DismissWhatsNew extends Command.Service<DismissWhatsNew>()(
-  'mcp-gateway/app/DismissWhatsNew',
-  { args: {} },
-) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return () => rpc.dismissWhatsNew().pipe(Effect.as(Component.noop));
-    }),
-  );
-}
-
-export class SyncUnsavedChecker extends Command.Service<SyncUnsavedChecker>()(
-  'mcp-gateway/app/SyncUnsavedChecker',
-  { args: { dirty: Schema.Boolean } },
-) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ dirty }) =>
-        rpc.setUnsavedRawConfigChecker(() => dirty).pipe(Effect.as(Component.noop));
-    }),
-  );
-}
-
-export class SyncWindowDom extends Command.Service<SyncWindowDom>()(
-  'mcp-gateway/app/SyncWindowDom',
+export class SyncSideEffect extends Command.Service<SyncSideEffect>()(
+  'mcp-gateway/app/SyncSideEffect',
   {
     args: {
-      langTag: Schema.NullOr(Schema.String),
-      appearance: Schema.NullOr(AppearancePreferenceSchema),
-      scrollTop: Schema.Boolean,
+      unsavedDirty: S.NullOr(S.Boolean),
+      langTag: S.NullOr(S.String),
+      appearance: S.NullOr(AppearancePreferenceSchema),
+      scrollTop: S.Boolean,
+      dismissWhatsNew: S.Boolean,
     },
   },
 ) {
   static readonly layer = this.toLayer(
     Effect.gen(function* () {
+      const rpc = yield* GatewayRpc;
       const env = yield* WindowEnv;
-      return ({ langTag, appearance, scrollTop }) =>
+      return ({ unsavedDirty, langTag, appearance, scrollTop, dismissWhatsNew }) =>
         Effect.gen(function* () {
+          if (unsavedDirty !== null) yield* rpc.setUnsavedRawConfigChecker(() => unsavedDirty);
           if (langTag !== null) yield* env.syncLang(langTag);
           if (appearance !== null) yield* env.syncAppearance(appearance);
           if (scrollTop) yield* env.scrollMainTop();
-        }).pipe(Effect.as(Component.noop));
+          if (dismissWhatsNew) yield* rpc.dismissWhatsNew();
+        });
     }),
   );
 }
 
+const EMPTY_SYNC = {
+  unsavedDirty: null as boolean | null,
+  langTag: null as string | null,
+  appearance: null as AppearancePreference | null,
+  scrollTop: false,
+  dismissWhatsNew: false,
+};
+const syncEffect = (opts: Partial<typeof EMPTY_SYNC>) =>
+  SyncSideEffect.make({ ...EMPTY_SYNC, ...opts });
+
 export const AppCommandLayers = Layer.mergeAll(
   BootstrapWindow.layer,
-  LoadInitialSnapshot.layer,
   RunGatewayOperation.layer,
   RunUpdateOperation.layer,
-  ConfirmDiscard.layer,
-  ReloadSnapshotFromMenu.layer,
-  ConfirmDeleteServer.layer,
-  DismissWhatsNew.layer,
-  SyncUnsavedChecker.layer,
-  SyncWindowDom.layer,
+  RunRpcQuery.layer,
+  SyncSideEffect.layer,
 );
 
 /** All command and leaf service layers required by `AppView` and its children (requires `GatewayRpc | WindowEnv`). */
@@ -569,75 +395,185 @@ export const AppLiveLayers = Layer.mergeAll(
   AppCommandLayers,
   OverviewCommandLayers,
   RawConfigCommandLayers,
-  LogsCommandLayers.pipe(
-    Layer.provide(Layer.mergeAll(LogsRpc.fromGatewayRpc, LogsDom.fromDocument)),
-  ),
+  LogsCommandLayers.pipe(Layer.provide(LogsDom.fromDocument)),
 );
-
-const resolveTranslator = (locale: Locale) => translator(locale);
 
 const finishTransition = (
   prev: AppModelValue,
   nextModel: AppModelValue,
-  options: { readonly scrollTop?: boolean } = {},
+  options: { scrollTop?: boolean; dismissWhatsNew?: boolean } = {},
 ) => {
-  const resolved = resolveUpdatesRequest(nextModel, changelog);
-  const commands: Array<
-    Command.Command<typeof AppMessage.Type | Component.Noop, SyncUnsavedChecker | SyncWindowDom>
-  > = [];
-  const prevDirty = prev.doc?.dirty ?? false;
-  const nextDirty = resolved.doc?.dirty ?? false;
-  if (prevDirty !== nextDirty) {
-    commands.push(SyncUnsavedChecker.make({ dirty: nextDirty }));
-  }
-  const langTag = prev.locale !== resolved.locale ? localeTag(resolved.locale) : null;
-  const prevAppearance = prev.snapshot?.appearance ?? 'system';
-  const nextAppearance = resolved.snapshot?.appearance ?? 'system';
-  const appearance = prevAppearance !== nextAppearance ? nextAppearance : null;
-  const scrollTop = Boolean(options.scrollTop);
-  if (langTag !== null || appearance !== null || scrollTop) {
-    commands.push(
-      SyncWindowDom.make({
-        langTag,
-        appearance,
-        scrollTop,
-      }),
-    );
-  }
-  return { model: resolved, commands };
+  const model = resolveUpdatesRequest(nextModel, changelog);
+  const nextDirty = model.doc?.dirty ?? false;
+  const unsavedDirty = (prev.doc?.dirty ?? false) !== nextDirty ? nextDirty : null;
+  const langTag = prev.locale !== model.locale ? localeTag(model.locale) : null;
+  const nextApp = model.snapshot?.appearance ?? 'system';
+  const appearance = (prev.snapshot?.appearance ?? 'system') !== nextApp ? nextApp : null;
+  const { scrollTop = false, dismissWhatsNew = false } = options;
+  const sideEffect =
+    unsavedDirty !== null || langTag !== null || appearance !== null || scrollTop || dismissWhatsNew
+      ? syncEffect({ unsavedDirty, langTag, appearance, scrollTop, dismissWhatsNew })
+      : null;
+  return { model, sideEffect };
 };
 
-const launchGatewayOp = (
-  prev: AppModelValue,
+type AppUpdate = Component.Step<AppModelValue, typeof AppMessage.Type, never, never>;
+type Derived = ReturnType<typeof computeDerivedState>;
+type DocValue = NonNullable<AppModelValue['doc']>;
+
+const on =
+  <M>(fn: () => M) =>
+  () =>
+    fn();
+const derivedOf = ($: AppUpdate) => computeDerivedState($.model, changelog);
+const runQuery = ($: AppUpdate, query: typeof RpcQuerySchema.Type) =>
+  $.run(RunRpcQuery.make({ query }));
+const rpcErrorText = ($: AppUpdate, error: RpcFailure, fallbackKey: MessageKey) =>
+  error?.kind === 'rpc' ? error.message : translator($.model.locale)(fallbackKey);
+
+const commit = (
+  $: AppUpdate,
+  nextModel: AppModelValue,
+  options?: { scrollTop?: boolean; dismissWhatsNew?: boolean },
+) => {
+  const { model, sideEffect } = finishTransition($.model, nextModel, options);
+  return sideEffect ? $.set(model).run(sideEffect) : $.set(model);
+};
+
+const switchTab = ($: AppUpdate, tab: Tab, extra?: Partial<AppModelValue>) =>
+  commit($, { ...$.model, ...extra, tab }, { scrollTop: $.model.tab !== tab });
+
+const launchOp = (
+  $: AppUpdate,
   nextBase: AppModelValue,
   action: typeof GatewayOpActionSchema.Type,
   options: {
-    readonly saved?: boolean;
-    readonly draft?: boolean;
-    readonly submittedText?: Redacted.Redacted<string> | null;
+    saved?: boolean;
+    draft?: boolean;
+    submittedText?: Redacted.Redacted<string> | null;
   } = {},
 ) => {
   const saved = options.saved ?? false;
-  const draft = options.draft ?? saved;
-  const submittedText = options.submittedText ?? null;
-  const nextModel: AppModelValue = {
+  const { model, sideEffect } = finishTransition($.model, {
     ...nextBase,
     busy: true,
     error: null,
     generation: nextBase.generation + 1,
-  };
-  const { model, commands } = finishTransition(prev, nextModel);
-  const opCmd = RunGatewayOperation.make({
+  });
+  const op = RunGatewayOperation.make({
     action,
     saved,
-    draft,
+    draft: options.draft ?? saved,
     startedEditSeq: nextBase.editSequence,
-    submittedText,
+    submittedText: options.submittedText ?? null,
   });
-  return { model, commands: [...commands, opCmd] };
+  return sideEffect ? $.set(model).run(sideEffect, op) : $.set(model).run(op);
 };
 
-export const AppProps = Schema.Struct({});
+const saveConfigOp = (
+  $: AppUpdate,
+  text: Redacted.Redacted<string>,
+  expectedRevision: string,
+  submittedText: Redacted.Redacted<string> | null,
+  closeEditorOnSuccess = false,
+) =>
+  launchOp(
+    $,
+    $.model,
+    GatewayOpActionSchema.SaveConfig({ text, expectedRevision, closeEditorOnSuccess }),
+    { saved: true, draft: true, submittedText },
+  );
+
+const commitConfigEdit = (
+  $: AppUpdate,
+  nextConfig: ConfigFile,
+  opts: {
+    rename?: { from: string; to: string };
+    closeEditor?: boolean;
+    errorField?: 'error' | 'editorError';
+  } = {},
+) => {
+  const payload = buildCommitPayload($.model, nextConfig, opts.rename);
+  if (!payload) return $.model;
+  if (!payload.ok) return $.evolve({ [opts.errorField ?? 'error']: payload.error });
+  return saveConfigOp(
+    $,
+    payload.text,
+    payload.expectedRevision,
+    $.model.doc?.text ?? null,
+    opts.closeEditor,
+  );
+};
+
+const resetCleanDoc = ($: AppUpdate, snapshot: RedactedSnapshot) =>
+  commit($, {
+    ...$.model,
+    locale: snapshot.language.locale,
+    snapshot,
+    editSequence: $.model.editSequence + 1,
+    doc: cleanDocFromSnapshot(snapshot),
+    error: null,
+  });
+
+const canRestartUpdate = ($: AppUpdate) =>
+  !$.model.busy && !derivedOf($).updateRestarting && $.model.snapshot?.update.phase === 'ready';
+
+const startUpdateRestart = ($: AppUpdate) => {
+  if (!canRestartUpdate($)) return $.model;
+  const activeModal = $.model.activeModal?.kind === 'updates' ? null : $.model.activeModal;
+  return launchOp($, { ...$.model, activeModal }, GatewayOpActionSchema.UpdatesRestart());
+};
+
+const launchUnlockedOp = ($: AppUpdate, action: typeof GatewayOpActionSchema.Type) =>
+  $.model.busy || derivedOf($).configurationLocked ? $.model : launchOp($, $.model, action);
+
+const editable = <R>($: AppUpdate, fn: (d: Derived, config: ConfigFile) => R) => {
+  const d = derivedOf($);
+  return $.model.busy || d.configurationLocked || !d.config ? $.model : fn(d, d.config);
+};
+
+const cleanDocOp = (
+  $: AppUpdate,
+  action: (d: Derived, doc: DocValue) => typeof GatewayOpActionSchema.Type,
+  extra?: Partial<AppModelValue>,
+) => {
+  const d = derivedOf($);
+  const doc = $.model.doc;
+  if ($.model.busy || d.configurationLocked || !doc || d.dirty) return $.model;
+  return launchOp($, extra ? { ...$.model, ...extra } : $.model, action(d, doc), {
+    saved: true,
+    draft: false,
+    submittedText: doc.text,
+  });
+};
+
+const openEditorModal = (
+  $: AppUpdate,
+  editor: ReturnType<typeof emptyEditor>,
+  tab: Tab = $.model.tab,
+) =>
+  switchTab($, tab, {
+    serverEditorOpenSeq: $.model.serverEditorOpenSeq + 1,
+    editorError: null,
+    activeModal: { kind: 'serverEditor', editor },
+  });
+
+const subFrom = <A, R>(
+  id: string,
+  streamEffect: Effect.Effect<Stream.Stream<A>, never, R>,
+  toMsg: (value: A) => typeof AppMessage.Type,
+) => Subscription.make(id, Stream.unwrap(Effect.map(streamEffect, Stream.map(toMsg))));
+
+const MENU_TAB_MAP: Partial<
+  Record<typeof MenuCommandSchema.Type, { tab: Tab; rawOpen?: boolean }>
+> = {
+  'tab:overview': { tab: 'overview' },
+  'tab:logs': { tab: 'logs' },
+  'tab:settings': { tab: 'settings' },
+  'tab:raw-config': { tab: 'settings', rawOpen: true },
+};
+
+export const AppProps = S.Struct({});
 
 export const AppView = Html.component({
   name: 'AppView',
@@ -645,983 +581,528 @@ export const AppView = Html.component({
   model: AppModel,
   message: AppMessage,
 }).make({
-  init: ($) => {
-    const model = initialAppModel();
-    return $.set(model).run(
+  init: ($) =>
+    $.set(initialAppModel()).run(
       BootstrapWindow.make(),
-      LoadInitialSnapshot.make({ startedGeneration: 0, startedEditSeq: 0 }),
-      SyncUnsavedChecker.make({ dirty: false }),
-    );
-  },
-  subscriptions: ({ model }) => {
-    const appearance = model.snapshot?.appearance ?? 'system';
-    return [
-      Subscription.make(
-        'snapshot-changed',
-        Stream.unwrap(
-          Effect.gen(function* () {
-            const rpc = yield* GatewayRpc;
-            return rpc.subscribeSnapshot.pipe(
-              Stream.map((snapshot) => AppMessage.SnapshotReceived({ snapshot })),
-            );
-          }),
-        ),
+      RunRpcQuery.make({
+        query: RpcQuerySchema.LoadInitialSnapshot({ startedGeneration: 0, startedEditSeq: 0 }),
+      }),
+      syncEffect({ unsavedDirty: false }),
+    ),
+  subscriptions: ({ model }) => [
+    subFrom(
+      'snapshot-changed',
+      Effect.map(GatewayRpc, (r) => r.subscribeSnapshot),
+      (snapshot) => AppMessage.SnapshotReceived({ snapshot }),
+    ),
+    subFrom(
+      'menu-command',
+      Effect.map(GatewayRpc, (r) => r.subscribeMenuCommand),
+      (command) => AppMessage.MenuCommandReceived({ command }),
+    ),
+    (model.snapshot?.appearance ?? 'system') === 'system' &&
+      subFrom(
+        'system-appearance',
+        Effect.map(WindowEnv, (e) => e.subscribeColorScheme),
+        (scheme) => AppMessage.SystemAppearanceChanged({ scheme }),
       ),
-      Subscription.make(
-        'menu-command',
-        Stream.unwrap(
-          Effect.gen(function* () {
-            const rpc = yield* GatewayRpc;
-            return rpc.subscribeMenuCommand.pipe(
-              Stream.map((command) => AppMessage.MenuCommandReceived({ command })),
-            );
-          }),
-        ),
-      ),
-      appearance === 'system' &&
-        Subscription.make(
-          'system-appearance',
-          Stream.unwrap(
-            Effect.gen(function* () {
-              const env = yield* WindowEnv;
-              return env.subscribeColorScheme.pipe(
-                Stream.map((scheme) => AppMessage.SystemAppearanceChanged({ scheme })),
-              );
-            }),
-          ),
-        ),
-    ];
-  },
+  ],
   update: {
     Bootstrapped: ($, { locale, title }) =>
-      $.evolve({
-        title,
-        locale: $.model.snapshot ? $.model.locale : locale,
-      }),
-    InitialSnapshotLoaded: (
-      $,
-      { startedGeneration, startedEditSeq, ok, snapshot, errorKind, errorMessage },
-    ) => {
-      if (startedGeneration !== $.model.generation) return $.model;
-      if (!ok || !snapshot) {
-        const t = resolveTranslator($.model.locale);
-        return $.evolve({
-          error:
-            errorKind === 'rpc' && errorMessage !== null
-              ? errorMessage
-              : t('app.statusUnavailable'),
-        });
-      }
-      const applied = applyIncomingSnapshot($.model, snapshot, startedEditSeq);
-      const { model, commands } = finishTransition($.model, applied);
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    SnapshotReceived: ($, { snapshot }) => {
-      const applied = applyIncomingSnapshot($.model, snapshot);
-      const { model, commands } = finishTransition($.model, applied);
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    SystemAppearanceChanged: ($) =>
-      $.run(
-        SyncWindowDom.make({
-          langTag: null,
-          appearance: 'system',
-          scrollTop: false,
-        }),
-      ),
+      $.evolve({ title, locale: $.model.snapshot ? $.model.locale : locale }),
+    InitialSnapshotLoaded: ($, { startedGeneration, startedEditSeq, snapshot, error }) =>
+      startedGeneration !== $.model.generation
+        ? $.model
+        : error || !snapshot
+          ? $.evolve({ error: rpcErrorText($, error, 'app.statusUnavailable') })
+          : commit($, applyIncomingSnapshot($.model, snapshot, startedEditSeq)),
+    SnapshotReceived: ($, { snapshot }) => commit($, applyIncomingSnapshot($.model, snapshot)),
+    SystemAppearanceChanged: ($) => $.run(syncEffect({ appearance: 'system' })),
     MenuCommandReceived: ($, { command }) => {
-      const derived = computeDerivedState($.model, changelog);
-      switch (command) {
-        case 'tab:overview': {
-          const { model, commands } = finishTransition(
-            $.model,
-            { ...$.model, tab: 'overview' },
-            { scrollTop: $.model.tab !== 'overview' },
-          );
-          return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-        }
-        case 'tab:logs': {
-          const { model, commands } = finishTransition(
-            $.model,
-            { ...$.model, tab: 'logs' },
-            { scrollTop: $.model.tab !== 'logs' },
-          );
-          return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-        }
-        case 'tab:settings': {
-          const { model, commands } = finishTransition(
-            $.model,
-            { ...$.model, tab: 'settings' },
-            { scrollTop: $.model.tab !== 'settings' },
-          );
-          return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-        }
-        case 'tab:raw-config': {
-          const { model, commands } = finishTransition(
-            $.model,
-            { ...$.model, tab: 'settings', rawOpen: true },
-            { scrollTop: $.model.tab !== 'settings' },
-          );
-          return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-        }
-        case 'server:add': {
-          if (!derived.config || derived.configurationLocked) return $.model;
-          const nextBase: AppModelValue = {
-            ...$.model,
-            tab: 'overview',
-            serverEditorOpenSeq: $.model.serverEditorOpenSeq + 1,
-            editorError: null,
-            activeModal: { kind: 'serverEditor', editor: emptyEditor() },
-          };
-          const { model, commands } = finishTransition($.model, nextBase, {
-            scrollTop: $.model.tab !== 'overview',
-          });
-          return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-        }
-        case 'updates:open': {
-          const { model, commands } = finishTransition($.model, {
-            ...$.model,
-            updatesRequested: true,
-          });
-          return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-        }
-        case 'gateway:reload': {
-          if ($.model.doc?.dirty) {
-            return $.run(ConfirmDiscard.make({ purpose: 'reloadMenu' }));
-          }
-          return $.run(ReloadSnapshotFromMenu.make());
-        }
+      const tabTarget = MENU_TAB_MAP[command];
+      if (tabTarget) return switchTab($, tabTarget.tab, tabTarget);
+      if (command === 'server:add') {
+        const d = derivedOf($);
+        return !d.config || d.configurationLocked
+          ? $.model
+          : openEditorModal($, emptyEditor(), 'overview');
       }
+      if (command === 'updates:open') return commit($, { ...$.model, updatesRequested: true });
+      return runQuery(
+        $,
+        $.model.doc?.dirty
+          ? RpcQuerySchema.ConfirmDiscard({ purpose: 'reloadMenu' })
+          : RpcQuerySchema.ReloadFromMenu(),
+      );
     },
-    GatewayOpFinished: (
-      $,
-      {
-        ok,
-        saved,
-        draft,
-        startedEditSeq,
-        submittedText,
-        snapshot,
-        importedCount,
-        closeEditorOnSuccess,
-        keyMigrationOp,
-        errorKind,
-        errorMessage,
-      },
-    ) => {
-      const t = resolveTranslator($.model.locale);
-      if (!ok) {
-        const failure =
-          errorKind === 'rpc' && errorMessage !== null
-            ? draft
-              ? t('operations.saveFailed', { error: errorMessage })
-              : errorMessage
+    GatewayOpFinished: ($, msg) => {
+      const t = translator($.model.locale);
+      if (msg.error) {
+        const error =
+          msg.error.kind === 'rpc'
+            ? msg.draft
+              ? t('operations.saveFailed', { error: msg.error.message })
+              : msg.error.message
             : t('operations.nativeFailed');
-        const nextBase: AppModelValue = {
+        return commit($, {
           ...$.model,
           busy: false,
           generation: $.model.generation + 1,
-          error: failure,
-          keyMigrationStatus: keyMigrationOp ? 'failed' : $.model.keyMigrationStatus,
-        };
-        const { model, commands } = finishTransition($.model, nextBase);
-        return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-      }
-      let nextBase: AppModelValue = snapshot
-        ? applyOperationSuccess($.model, snapshot, { saved, startedEditSeq, submittedText })
-        : $.model;
-      nextBase = {
-        ...nextBase,
-        busy: false,
-        generation: nextBase.generation + 1,
-        activeModal:
-          closeEditorOnSuccess && nextBase.activeModal?.kind === 'serverEditor'
-            ? null
-            : nextBase.activeModal,
-        keyMigrationStatus: keyMigrationOp ? 'done' : nextBase.keyMigrationStatus,
-        lastImport:
-          importedCount !== null
-            ? { seq: (nextBase.lastImport?.seq ?? 0) + 1, count: importedCount }
-            : nextBase.lastImport,
-      };
-      const { model, commands } = finishTransition($.model, nextBase);
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    UpdateOpFinished: ($, { ok, update, errorKind, errorMessage }) => {
-      const t = resolveTranslator($.model.locale);
-      if (!ok || !update) {
-        const nextBase: AppModelValue = {
-          ...$.model,
-          updateBusy: false,
-          error:
-            errorKind === 'rpc' && errorMessage !== null
-              ? errorMessage
-              : t('operations.updateFailed'),
-        };
-        const { model, commands } = finishTransition($.model, nextBase);
-        return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-      }
-      const nextBase: AppModelValue = {
-        ...$.model,
-        updateBusy: false,
-        snapshot: $.model.snapshot ? { ...$.model.snapshot, update } : $.model.snapshot,
-      };
-      const { model, commands } = finishTransition($.model, nextBase);
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    DiscardConfirmed: ($, { purpose, ok, confirmed, errorKind, errorMessage }) => {
-      if (!ok) {
-        const t = resolveTranslator($.model.locale);
-        return $.evolve({
-          error:
-            errorKind === 'rpc' && errorMessage !== null
-              ? errorMessage
-              : t('app.confirmUnavailable'),
+          error,
+          keyMigrationStatus: msg.keyMigrationOp ? 'failed' : $.model.keyMigrationStatus,
         });
       }
-      if (!confirmed) return $.model;
-      const derived = computeDerivedState($.model, changelog);
-      if (purpose === 'discardRaw') {
-        if (derived.configurationLocked || !$.model.snapshot) return $.model;
-        const nextBase: AppModelValue = {
-          ...$.model,
-          editSequence: $.model.editSequence + 1,
-          doc: cleanDocFromSnapshot($.model.snapshot),
-          error: null,
-        };
-        const { model, commands } = finishTransition($.model, nextBase);
-        return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-      }
-      if (purpose === 'reloadMenu') {
-        return $.run(ReloadSnapshotFromMenu.make());
-      }
-      // purpose === 'updateRestart'
-      if ($.model.busy || derived.updateRestarting || $.model.snapshot?.update.phase !== 'ready') {
-        return $.model;
-      }
-      const nextBase: AppModelValue = {
-        ...$.model,
-        activeModal: $.model.activeModal?.kind === 'updates' ? null : $.model.activeModal,
-      };
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        nextBase,
-        GatewayOpActionSchema.UpdatesRestart(),
-      );
-      return $.set(model).run(...commands);
-    },
-    ReloadFromMenuFinished: ($, { ok, snapshot }) => {
-      if (!ok || !snapshot) return $.model;
-      const nextBase: AppModelValue = {
-        ...$.model,
-        locale: snapshot.language.locale,
-        snapshot,
-        editSequence: $.model.editSequence + 1,
-        doc: cleanDocFromSnapshot(snapshot),
-        error: null,
-      };
-      const { model, commands } = finishTransition($.model, nextBase);
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    DeleteServerConfirmed: ($, { name, ok, confirmed }) => {
-      if (!ok || !confirmed) return $.model;
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked || !derived.config) return $.model;
-      const servers = { ...derived.config.mcpServers };
-      delete servers[name];
-      const payload = buildCommitPayload($.model, { ...derived.config, mcpServers: servers });
-      if (!payload) return $.model;
-      if (!payload.ok) return $.evolve({ error: payload.error });
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.SaveConfig({
-          text: payload.text,
-          expectedRevision: payload.expectedRevision,
-          closeEditorOnSuccess: false,
-        }),
-        { saved: true, draft: true, submittedText: $.model.doc?.text ?? null },
-      );
-      return $.set(model).run(...commands);
-    },
-    SelectedTab: ($, { tab }) => {
-      const { model, commands } = finishTransition(
-        $.model,
-        { ...$.model, tab },
-        { scrollTop: $.model.tab !== tab },
-      );
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    OpenedRawConfigFromBlocker: ($) => {
-      const { model, commands } = finishTransition(
-        $.model,
-        { ...$.model, tab: 'settings', rawOpen: true },
-        { scrollTop: $.model.tab !== 'settings' },
-      );
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    ToggledRawOpen: ($, { open }) => $.evolve({ rawOpen: open }),
-    ToggledShowToken: ($, { show }) => $.evolve({ showToken: show }),
-    ChangedDoc: ($, { doc }) => {
-      const nextBase: AppModelValue = {
-        ...$.model,
-        editSequence: $.model.editSequence + 1,
-        doc,
-      };
-      const { model, commands } = finishTransition($.model, nextBase);
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    ReloadedFromDisk: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if (derived.configurationLocked || !$.model.snapshot) return $.model;
-      const nextBase: AppModelValue = {
-        ...$.model,
-        editSequence: $.model.editSequence + 1,
-        doc: cleanDocFromSnapshot($.model.snapshot),
-        error: null,
-      };
-      const { model, commands } = finishTransition($.model, nextBase);
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    RequestedDiscardRawConfig: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked || !derived.gateway) return $.model;
-      return $.run(ConfirmDiscard.make({ purpose: 'discardRaw' }));
-    },
-    RequestedSaveRawConfig: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked || !$.model.doc) return $.model;
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.SaveConfig({
-          text: $.model.doc.text,
-          expectedRevision: $.model.doc.revision,
-          closeEditorOnSuccess: false,
-        }),
-        { saved: true, draft: true, submittedText: $.model.doc.text },
-      );
-      return $.set(model).run(...commands);
-    },
-    DismissedError: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      return $.evolve({
-        error: null,
-        dismissedOpErrorId: derived.rawOperationalError
-          ? derived.rawOperationalError.occurrenceId
-          : $.model.dismissedOpErrorId,
+      const next = msg.snapshot ? applyOperationSuccess($.model, msg.snapshot, msg) : $.model;
+      return commit($, {
+        ...next,
+        busy: false,
+        generation: next.generation + 1,
+        activeModal:
+          msg.closeEditorOnSuccess && next.activeModal?.kind === 'serverEditor'
+            ? null
+            : next.activeModal,
+        keyMigrationStatus: msg.keyMigrationOp ? 'done' : next.keyMigrationStatus,
+        lastImport:
+          msg.importedCount !== null
+            ? { seq: (next.lastImport?.seq ?? 0) + 1, count: msg.importedCount }
+            : next.lastImport,
       });
     },
+    UpdateOpFinished: ($, { update, error }) =>
+      commit($, {
+        ...$.model,
+        updateBusy: false,
+        ...(error || !update
+          ? { error: rpcErrorText($, error, 'operations.updateFailed') }
+          : { snapshot: $.model.snapshot ? { ...$.model.snapshot, update } : $.model.snapshot }),
+      }),
+    DiscardConfirmed: ($, { purpose, confirmed, error }) => {
+      if (error) return $.evolve({ error: rpcErrorText($, error, 'app.confirmUnavailable') });
+      if (!confirmed) return $.model;
+      if (purpose === 'discardRaw')
+        return derivedOf($).configurationLocked || !$.model.snapshot
+          ? $.model
+          : resetCleanDoc($, $.model.snapshot);
+      return purpose === 'reloadMenu'
+        ? runQuery($, RpcQuerySchema.ReloadFromMenu())
+        : startUpdateRestart($);
+    },
+    ReloadFromMenuFinished: ($, { snapshot }) => (snapshot ? resetCleanDoc($, snapshot) : $.model),
+    DeleteServerConfirmed: ($, { name, confirmed }) =>
+      !confirmed
+        ? $.model
+        : editable($, (_d, config) => {
+            const { [name]: _, ...mcpServers } = config.mcpServers;
+            return commitConfigEdit($, { ...config, mcpServers });
+          }),
+    SelectedTab: ($, { tab }) => switchTab($, tab),
+    OpenedRawConfigFromBlocker: ($) => switchTab($, 'settings', { rawOpen: true }),
+    ToggledRawOpen: ($, { open }) => $.evolve({ rawOpen: open }),
+    ToggledShowToken: ($, { show }) => $.evolve({ showToken: show }),
+    ChangedDoc: ($, { doc }) =>
+      commit($, { ...$.model, editSequence: $.model.editSequence + 1, doc }),
+    ReloadedFromDisk: ($) =>
+      derivedOf($).configurationLocked || !$.model.snapshot
+        ? $.model
+        : resetCleanDoc($, $.model.snapshot),
+    RequestedDiscardRawConfig: ($) => {
+      const d = derivedOf($);
+      return $.model.busy || d.configurationLocked || !d.gateway
+        ? $.model
+        : runQuery($, RpcQuerySchema.ConfirmDiscard({ purpose: 'discardRaw' }));
+    },
+    RequestedSaveRawConfig: ($) =>
+      $.model.busy || derivedOf($).configurationLocked || !$.model.doc
+        ? $.model
+        : saveConfigOp($, $.model.doc.text, $.model.doc.revision, $.model.doc.text),
+    DismissedError: ($) =>
+      $.evolve({
+        error: null,
+        dismissedOpErrorId:
+          derivedOf($).rawOperationalError?.occurrenceId ?? $.model.dismissedOpErrorId,
+      }),
     DismissedOperationalError: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if (!derived.rawOperationalError) return $.model;
-      return $.evolve({ dismissedOpErrorId: derived.rawOperationalError.occurrenceId });
+      const id = derivedOf($).rawOperationalError?.occurrenceId;
+      return id ? $.evolve({ dismissedOpErrorId: id }) : $.model;
     },
     DismissedEditorError: ($) => $.evolve({ editorError: null }),
     ReportedError: ($, { message }) => $.evolve({ error: message }),
-    RequestedStartGateway: ($) => {
-      if ($.model.busy) return $.model;
-      const { model, commands } = launchGatewayOp($.model, $.model, GatewayOpActionSchema.Start());
-      return $.set(model).run(...commands);
-    },
-    RequestedStopGateway: ($) => {
-      if ($.model.busy) return $.model;
-      const { model, commands } = launchGatewayOp($.model, $.model, GatewayOpActionSchema.Stop());
-      return $.set(model).run(...commands);
-    },
-    CommittedGatewayMutation: ($, { mutation }) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked || !derived.config) return $.model;
-      const nextConfig = {
-        ...derived.config,
-        gateway: applyGatewayMutation(derived.config.gateway, mutation),
-      };
-      const payload = buildCommitPayload($.model, nextConfig);
-      if (!payload) return $.model;
-      if (!payload.ok) return $.evolve({ error: payload.error });
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.SaveConfig({
-          text: payload.text,
-          expectedRevision: payload.expectedRevision,
-          closeEditorOnSuccess: false,
-        }),
-        { saved: true, draft: true, submittedText: $.model.doc?.text ?? null },
-      );
-      return $.set(model).run(...commands);
-    },
+    RequestedStartGateway: ($) =>
+      $.model.busy ? $.model : launchOp($, $.model, GatewayOpActionSchema.Start()),
+    RequestedStopGateway: ($) =>
+      $.model.busy ? $.model : launchOp($, $.model, GatewayOpActionSchema.Stop()),
+    CommittedGatewayMutation: ($, { mutation }) =>
+      editable($, (_d, config) =>
+        commitConfigEdit($, { ...config, gateway: applyGatewayMutation(config.gateway, mutation) }),
+      ),
     OpenedServerEditor: ($, { name, bearPreset: useBearPreset }) => {
-      const derived = computeDerivedState($.model, changelog);
-      if (derived.configurationLocked) return $.model;
-      let nextEditor = emptyEditor();
-      if (name && derived.config) {
-        const server = derived.config.mcpServers[name];
+      const d = derivedOf($);
+      if (d.configurationLocked) return $.model;
+      let editor = emptyEditor();
+      if (name && d.config) {
+        const server = d.config.mcpServers[name];
         if (!server) return $.model;
-        nextEditor = editorFromServer(name, server);
-      } else if (useBearPreset) {
-        nextEditor = { ...nextEditor, ...bearPreset() };
-      }
-      const { model, commands } = finishTransition($.model, {
-        ...$.model,
-        serverEditorOpenSeq: $.model.serverEditorOpenSeq + 1,
-        editorError: null,
-        activeModal: { kind: 'serverEditor', editor: nextEditor },
-      });
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
+        editor = editorFromServer(name, server);
+      } else if (useBearPreset) editor = { ...editor, ...bearPreset() };
+      return openEditorModal($, editor);
     },
-    ChangedServerEditor: ($, { editor }) => {
-      const derived = computeDerivedState($.model, changelog);
-      if (derived.configurationLocked || $.model.activeModal?.kind !== 'serverEditor') {
-        return $.model;
-      }
-      return $.evolve({ activeModal: { kind: 'serverEditor', editor } });
-    },
-    SubmittedServerEditor: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if (
-        $.model.busy ||
-        derived.configurationLocked ||
-        !derived.config ||
-        $.model.activeModal?.kind !== 'serverEditor'
-      ) {
-        return $.model;
-      }
-      const t = resolveTranslator($.model.locale);
-      const plan = planServerApply($.model.activeModal.editor, derived.config, t);
-      if (!plan.ok) {
-        return $.evolve({ editorError: plan.error });
-      }
-      const payload = buildCommitPayload($.model, plan.nextConfig, plan.rename);
-      if (!payload) return $.model;
-      if (!payload.ok) return $.evolve({ editorError: payload.error });
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.SaveConfig({
-          text: payload.text,
-          expectedRevision: payload.expectedRevision,
-          closeEditorOnSuccess: true,
-        }),
-        { saved: true, draft: true, submittedText: $.model.doc?.text ?? null },
-      );
-      return $.set(model).run(...commands);
-    },
-    ClosedModal: ($) => {
-      const { model, commands } = finishTransition($.model, {
-        ...$.model,
-        activeModal: null,
-        keyMigrationStatus: 'idle',
-      });
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    OpenedKeyMigration: ($) => {
-      const { model, commands } = finishTransition($.model, {
-        ...$.model,
-        keyMigrationStatus: 'idle',
-        activeModal: { kind: 'keyMigration' },
-      });
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    SubmittedKeyMigration: ($, { slots }) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked || !$.model.doc || derived.dirty) {
-        return $.model;
-      }
-      const nextBase: AppModelValue = { ...$.model, keyMigrationStatus: 'moving' };
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        nextBase,
-        GatewayOpActionSchema.MigrateKeys({
-          gateway: slots.gateway,
-          servers: [...slots.servers],
-          expectedRevision: $.model.doc.revision,
-        }),
-        { saved: true, draft: false, submittedText: $.model.doc.text },
-      );
-      return $.set(model).run(...commands);
-    },
+    ChangedServerEditor: ($, { editor }) =>
+      derivedOf($).configurationLocked || $.model.activeModal?.kind !== 'serverEditor'
+        ? $.model
+        : $.evolve({ activeModal: { kind: 'serverEditor', editor } }),
+    SubmittedServerEditor: ($) =>
+      editable($, (_d, config) => {
+        if ($.model.activeModal?.kind !== 'serverEditor') return $.model;
+        const plan = planServerApply(
+          $.model.activeModal.editor,
+          config,
+          translator($.model.locale),
+        );
+        return plan.ok
+          ? commitConfigEdit($, plan.nextConfig, {
+              rename: plan.rename,
+              closeEditor: true,
+              errorField: 'editorError',
+            })
+          : $.evolve({ editorError: plan.error });
+      }),
+    ClosedModal: ($) => commit($, { ...$.model, activeModal: null, keyMigrationStatus: 'idle' }),
+    OpenedKeyMigration: ($) =>
+      commit($, { ...$.model, keyMigrationStatus: 'idle', activeModal: { kind: 'keyMigration' } }),
+    SubmittedKeyMigration: ($, { slots }) =>
+      cleanDocOp(
+        $,
+        (_d, doc) =>
+          GatewayOpActionSchema.MigrateKeys({
+            gateway: slots.gateway,
+            servers: [...slots.servers],
+            expectedRevision: doc.revision,
+          }),
+        { keyMigrationStatus: 'moving' },
+      ),
     KeptKeysInFile: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      const closedBase: AppModelValue = {
-        ...$.model,
-        activeModal: null,
-        keyMigrationStatus: 'idle',
-      };
-      if ($.model.busy || derived.configurationLocked) {
-        const { model, commands } = finishTransition($.model, closedBase);
-        return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-      }
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        closedBase,
-        GatewayOpActionSchema.DismissKeyReminder(),
-      );
-      return $.set(model).run(...commands);
+      const closed = { ...$.model, activeModal: null, keyMigrationStatus: 'idle' as const };
+      return $.model.busy || derivedOf($).configurationLocked
+        ? commit($, closed)
+        : launchOp($, closed, GatewayOpActionSchema.DismissKeyReminder());
     },
-    OpenedUpdatesModal: ($) => {
-      const { model, commands } = finishTransition($.model, {
-        ...$.model,
-        updatesRequested: true,
-      });
-      return commands.length > 0 ? $.set(model).run(...commands) : $.set(model);
-    },
-    RequestedUpdateCheck: ($) => {
-      if ($.model.updateBusy) return $.model;
-      return $.evolve({ updateBusy: true, error: null }).run(
-        RunUpdateOperation.make({ action: UpdateOpActionSchema.Check() }),
-      );
-    },
-    RequestedUpdateInstall: ($) => {
-      if ($.model.updateBusy) return $.model;
-      return $.evolve({ updateBusy: true, error: null }).run(
-        RunUpdateOperation.make({ action: UpdateOpActionSchema.Install() }),
-      );
-    },
-    RequestedToggleAutomaticUpdates: ($, { automatic }) => {
-      if ($.model.updateBusy) return $.model;
-      return $.evolve({ updateBusy: true, error: null }).run(
-        RunUpdateOperation.make({ action: UpdateOpActionSchema.SetAutomatic({ automatic }) }),
-      );
-    },
-    RequestedUpdateRestart: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.updateRestarting || $.model.snapshot?.update.phase !== 'ready') {
-        return $.model;
-      }
-      if ($.model.doc?.dirty) {
-        return $.run(ConfirmDiscard.make({ purpose: 'updateRestart' }));
-      }
-      const nextBase: AppModelValue = {
-        ...$.model,
-        activeModal: $.model.activeModal?.kind === 'updates' ? null : $.model.activeModal,
-      };
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        nextBase,
-        GatewayOpActionSchema.UpdatesRestart(),
-      );
-      return $.set(model).run(...commands);
-    },
-    ClosedWhatsNew: ($) => {
-      const { model, commands } = finishTransition($.model, {
-        ...$.model,
-        whatsNewClosed: true,
-      });
-      return $.set(model).run(...commands, DismissWhatsNew.make());
-    },
-    ToggledServer: ($, { name, disabled }) => {
-      const derived = computeDerivedState($.model, changelog);
-      if (
-        $.model.busy ||
-        derived.configurationLocked ||
-        !derived.config ||
-        !$.model.doc ||
-        derived.dirty
-      ) {
-        return $.model;
-      }
-      const server = derived.config.mcpServers[name];
-      if (!server) return $.model;
-      const nextConfig = {
-        ...derived.config,
-        mcpServers: {
-          ...derived.config.mcpServers,
-          [name]: { ...server, disabled },
-        },
-      };
-      const payload = buildCommitPayload($.model, nextConfig);
-      if (!payload) return $.model;
-      if (!payload.ok) return $.evolve({ error: payload.error });
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.SaveConfig({
-          text: payload.text,
-          expectedRevision: payload.expectedRevision,
-          closeEditorOnSuccess: false,
-        }),
-        { saved: true, draft: true, submittedText: $.model.doc.text },
-      );
-      return $.set(model).run(...commands);
-    },
-    RequestedDeleteServer: ($, { name }) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked || !derived.config) return $.model;
-      return $.run(ConfirmDeleteServer.make({ name }));
-    },
-    ChangedLanguage: ($, { preference }) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked) return $.model;
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.SetLanguage({ preference }),
-      );
-      return $.set(model).run(...commands);
-    },
+    OpenedUpdatesModal: ($) => commit($, { ...$.model, updatesRequested: true }),
+    RequestedUpdateOp: ($, { action }) =>
+      $.model.updateBusy
+        ? $.model
+        : $.evolve({ updateBusy: true, error: null }).run(RunUpdateOperation.make({ action })),
+    RequestedUpdateRestart: ($) =>
+      !canRestartUpdate($)
+        ? $.model
+        : $.model.doc?.dirty
+          ? runQuery($, RpcQuerySchema.ConfirmDiscard({ purpose: 'updateRestart' }))
+          : startUpdateRestart($),
+    ClosedWhatsNew: ($) =>
+      commit($, { ...$.model, whatsNewClosed: true }, { dismissWhatsNew: true }),
+    ToggledServer: ($, { name, disabled }) =>
+      editable($, (d, config) => {
+        const server = config.mcpServers[name];
+        return !$.model.doc || d.dirty || !server
+          ? $.model
+          : commitConfigEdit($, {
+              ...config,
+              mcpServers: { ...config.mcpServers, [name]: { ...server, disabled } },
+            });
+      }),
+    RequestedDeleteServer: ($, { name }) =>
+      editable($, () => runQuery($, RpcQuerySchema.ConfirmDeleteServer({ name }))),
+    ChangedLanguage: ($, { preference }) =>
+      launchUnlockedOp($, GatewayOpActionSchema.SetLanguage({ preference })),
     ChangedAppearance: ($, { preference }) => {
-      const derived = computeDerivedState($.model, changelog);
       const parsed = parseAppearancePreference(preference);
-      if ($.model.busy || derived.configurationLocked || !parsed) return $.model;
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.SetAppearance({ preference: parsed }),
-      );
-      return $.set(model).run(...commands);
+      return parsed
+        ? launchUnlockedOp($, GatewayOpActionSchema.SetAppearance({ preference: parsed }))
+        : $.model;
     },
-    RequestedRevealConfig: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked) return $.model;
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.RevealConfig(),
-      );
-      return $.set(model).run(...commands);
-    },
-    RequestedOpenConfigInEditor: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked) return $.model;
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.OpenConfigInEditor(),
-      );
-      return $.set(model).run(...commands);
-    },
-    RequestedImportExternalServers: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked || !$.model.doc || $.model.doc.dirty) {
-        return $.model;
-      }
-      const expectedRevision = derived.gateway?.revision ?? $.model.doc.revision;
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.ImportExternalServers({ expectedRevision }),
-        { saved: true, draft: false, submittedText: $.model.doc.text },
-      );
-      return $.set(model).run(...commands);
-    },
-    RequestedDismissKeyReminder: ($) => {
-      const derived = computeDerivedState($.model, changelog);
-      if ($.model.busy || derived.configurationLocked) return $.model;
-      const { model, commands } = launchGatewayOp(
-        $.model,
-        $.model,
-        GatewayOpActionSchema.DismissKeyReminder(),
-      );
-      return $.set(model).run(...commands);
-    },
+    RequestedRevealConfig: ($) => launchUnlockedOp($, GatewayOpActionSchema.RevealConfig()),
+    RequestedOpenConfigInEditor: ($) =>
+      launchUnlockedOp($, GatewayOpActionSchema.OpenConfigInEditor()),
+    RequestedDismissKeyReminder: ($) =>
+      launchUnlockedOp($, GatewayOpActionSchema.DismissKeyReminder()),
+    RequestedImportExternalServers: ($) =>
+      cleanDocOp($, (d, doc) =>
+        GatewayOpActionSchema.ImportExternalServers({
+          expectedRevision: d.gateway?.revision ?? doc.revision,
+        }),
+      ),
   },
   view: (h, model) => {
-    const t = resolveTranslator(model.locale);
-    const derived = computeDerivedState(model, changelog);
-    const {
-      gateway,
-      config,
-      dirty,
-      stale,
-      filename,
-      existingNames,
-      operationalError,
-      configurationLocked,
-      updateState,
-      updateRestarting,
-      whatsNewPending,
-      updatesTriggerDisabled,
-    } = derived;
-    const movable = gateway?.keyMigration;
-    const hasMovableKeys = Boolean(movable && (movable.gateway || movable.servers.length > 0));
-    const retryLogin = Boolean(
-      model.snapshot &&
-        config &&
-        !gateway?.configError &&
-        needsLoginRetry(model.snapshot.login, config.gateway.launchAtLogin ?? false),
-    );
+    const { locale, busy, error, doc, snapshot, tab, rawOpen, showToken, lastImport } = model;
+    const t = translator(locale);
+    const d = computeDerivedState(model, changelog);
+    const { gateway, config, dirty, configurationLocked, updateState, updateRestarting } = d;
+    const opErrorProp = d.operationalError
+      ? { code: d.operationalError.code, message: d.operationalError.message }
+      : null;
+    const onUpdateOp = (action: typeof UpdateOpActionSchema.Type) =>
+      AppMessage.RequestedUpdateOp({ action });
+    const sharedAlertEmits = {
+      DismissedError: on(AppMessage.DismissedError),
+      DismissedOperationalError: on(AppMessage.DismissedOperationalError),
+      RequestedOpenKeyMigration: on(AppMessage.OpenedKeyMigration),
+    };
+    const sharedConfigEmits = {
+      RequestedRevealConfig: on(AppMessage.RequestedRevealConfig),
+      RequestedOpenConfigInEditor: on(AppMessage.RequestedOpenConfigInEditor),
+    };
 
-    const activeDialog = (() => {
-      switch (model.activeModal?.kind) {
-        case 'serverEditor':
-          return ServerEditorView(h, {
+    const modal = model.activeModal;
+    const activeDialog =
+      modal?.kind === 'serverEditor'
+        ? ServerEditorView(h, {
             key: `server-editor-${model.serverEditorOpenSeq}`,
             props: {
-              locale: model.locale,
-              editor: model.activeModal.editor,
-              existingNames: [...existingNames],
+              locale,
+              editor: modal.editor,
+              existingNames: [...d.existingNames],
               editorError: model.editorError,
               configurationLocked,
             },
             onEmit: {
-              ChangedEditor: ({ editor }) => AppMessage.ChangedServerEditor({ editor }),
-              Submitted: () => AppMessage.SubmittedServerEditor(),
-              Closed: () => AppMessage.ClosedModal(),
-              DismissedError: () => AppMessage.DismissedEditorError(),
+              ChangedEditor: AppMessage.ChangedServerEditor,
+              Submitted: on(AppMessage.SubmittedServerEditor),
+              Closed: on(AppMessage.ClosedModal),
+              DismissedError: on(AppMessage.DismissedEditorError),
             },
-          });
-        case 'keyMigration':
-          return model.snapshot
-            ? KeyMigrationView(h, {
-                key: 'key-migration',
-                props: {
-                  locale: model.locale,
-                  slots: model.snapshot.gateway.keyMigration,
-                  dirty,
-                  busy: model.busy || configurationLocked,
-                  status: model.keyMigrationStatus,
-                  error: model.error,
-                  filename,
-                },
-                onEmit: {
-                  RequestedMove: ({ slots }) => AppMessage.SubmittedKeyMigration({ slots }),
-                  RequestedKeep: () => AppMessage.KeptKeysInFile(),
-                  RequestedClose: () => AppMessage.ClosedModal(),
-                },
-              })
-            : null;
-        case 'updates':
-          return updateState?.supported && !updateRestarting
-            ? renderModal(h, {
+          })
+        : modal?.kind === 'keyMigration'
+          ? snapshot &&
+            KeyMigrationView(h, {
+              key: 'key-migration',
+              props: {
+                locale,
+                slots: snapshot.gateway.keyMigration,
+                dirty,
+                busy: busy || configurationLocked,
+                status: model.keyMigrationStatus,
+                error,
+                filename: d.filename,
+              },
+              onEmit: {
+                RequestedMove: AppMessage.SubmittedKeyMigration,
+                RequestedKeep: on(AppMessage.KeptKeysInFile),
+                RequestedClose: on(AppMessage.ClosedModal),
+              },
+            })
+          : modal?.kind === 'updates'
+            ? updateState?.supported &&
+              !updateRestarting &&
+              renderModal(h, {
                 titleId: 'updates-modal-title',
                 title: t('common.updates'),
                 closeLabel: t('common.closeDialog'),
-                busy: model.busy || model.updateBusy,
+                busy: busy || model.updateBusy,
                 restoreFocusSelector: '[data-sidebar-updates-trigger]',
                 onClose: AppMessage.ClosedModal(),
                 body: [
                   UpdatesView(h, {
                     key: 'updates',
                     props: {
-                      locale: model.locale,
+                      locale,
                       updateState,
-                      busy: model.busy,
+                      busy,
                       updateBusy: model.updateBusy,
                       configurationLocked,
-                      error: model.error,
+                      error,
                     },
                     onEmit: {
-                      RequestedDismissError: () => AppMessage.DismissedError(),
-                      RequestedCheck: () => AppMessage.RequestedUpdateCheck(),
-                      RequestedInstall: () => AppMessage.RequestedUpdateInstall(),
-                      RequestedRestart: () => AppMessage.RequestedUpdateRestart(),
+                      RequestedDismissError: on(AppMessage.DismissedError),
+                      RequestedCheck: () => onUpdateOp(UpdateOpActionSchema.Check()),
+                      RequestedInstall: () => onUpdateOp(UpdateOpActionSchema.Install()),
+                      RequestedRestart: on(AppMessage.RequestedUpdateRestart),
                       RequestedToggleAutomatic: ({ automatic }) =>
-                        AppMessage.RequestedToggleAutomaticUpdates({ automatic }),
+                        onUpdateOp(UpdateOpActionSchema.SetAutomatic({ automatic })),
                     },
                   }),
                 ],
               })
-            : null;
-        default:
-          return whatsNewPending && model.snapshot?.whatsNew
-            ? WhatsNewView(h, {
-                key: 'whats-new',
-                props: {
-                  locale: model.locale,
-                  version: model.snapshot.whatsNew,
-                },
-                onEmit: {
-                  Closed: () => AppMessage.ClosedWhatsNew(),
-                },
-              })
-            : null;
-      }
-    })();
+            : d.whatsNewPending && snapshot?.whatsNew
+              ? WhatsNewView(h, {
+                  key: 'whats-new',
+                  props: { locale, version: snapshot.whatsNew },
+                  onEmit: { Closed: on(AppMessage.ClosedWhatsNew) },
+                })
+              : null;
 
-    const overviewServers = config
-      ? Object.entries(config.mcpServers).map(([name, server]) => {
-          const live = gateway?.servers.find((item) => item.name === name);
-          const status = live?.status ?? (server.disabled ? 'disabled' : 'stopped');
-          const http = 'url' in server;
-          return {
-            name,
-            transport: http ? ('http' as const) : ('stdio' as const),
-            target: http ? server.url : server.command,
-            disabled: Boolean(server.disabled),
-            status,
-            hasLive: live !== undefined,
-            liveError: live?.error?.message ?? null,
-          };
-        })
-      : [];
-
-    const savedSettingsConfig = config
-      ? {
-          host: config.gateway.host,
-          port: config.gateway.port,
-          allowedPeers: config.gateway.allowedPeers ? [...config.gateway.allowedPeers] : null,
-          token: config.gateway.token !== undefined ? Redacted.make(config.gateway.token) : null,
-          tokenRef: config.gateway.tokenRef ?? null,
-          launchAtLogin: Boolean(config.gateway.launchAtLogin),
-          autoStart: Boolean(config.gateway.autoStart),
-          keepAwake: Boolean(config.gateway.keepAwake),
-        }
-      : null;
-
-    const mainBody =
-      (!model.snapshot || !model.doc) && model.tab === 'logs'
+    const gw = config?.gateway;
+    const activeTab =
+      tab === 'logs'
         ? LogsView(h, {
             key: 'logs',
-            props: { servers: [], locale: model.locale },
+            props: { servers: gateway?.servers.map((s) => s.name) ?? [], locale },
           })
-        : !model.snapshot || !model.doc
-          ? h.section
-              .class('panel loading')
+        : tab === 'overview'
+          ? OverviewView(h, {
+              key: 'overview',
+              props: {
+                locale,
+                hasConfig: config !== null,
+                dirty,
+                running: Boolean(gateway?.running),
+                revision: gateway?.revision ?? null,
+                listenerAddress: gw ? `${gw.host}:${gw.port}` : null,
+                configurationLocked,
+                hasConfigError: Boolean(gateway?.configError),
+                configErrorCode: gateway?.configError?.code ?? null,
+                error,
+                operationalError: opErrorProp,
+                keyReminder: Boolean(snapshot?.keyReminder),
+                servers: config
+                  ? Object.entries(config.mcpServers).map(([name, server]) => {
+                      const live = gateway?.servers.find((item) => item.name === name);
+                      const http = 'url' in server;
+                      return {
+                        name,
+                        transport: http ? ('http' as const) : ('stdio' as const),
+                        target: http ? server.url : server.command,
+                        disabled: Boolean(server.disabled),
+                        status: live?.status ?? (server.disabled ? 'disabled' : 'stopped'),
+                        hasLive: live !== undefined,
+                        liveError: live?.error?.message ?? null,
+                      };
+                    })
+                  : [],
+              },
+              onEmit: {
+                ...sharedAlertEmits,
+                DismissedKeyReminder: on(AppMessage.RequestedDismissKeyReminder),
+                RequestedOpenServerEditor: ({ name }) =>
+                  AppMessage.OpenedServerEditor({ name, bearPreset: false }),
+                RequestedOpenBearPreset: () =>
+                  AppMessage.OpenedServerEditor({ name: null, bearPreset: true }),
+                RequestedToggleServer: AppMessage.ToggledServer,
+                RequestedDeleteServer: AppMessage.RequestedDeleteServer,
+                ReportedError: AppMessage.ReportedError,
+              },
+            })
+          : snapshot &&
+            SettingsView(h, {
+              key: 'settings',
+              props: {
+                locale,
+                filename: d.filename,
+                hasSnapshot: true,
+                dirty,
+                busy,
+                configurationLocked,
+                showToken,
+                error,
+                operationalError: opErrorProp,
+                revision: gateway?.revision ?? null,
+                appearance: snapshot.appearance,
+                languagePreference: snapshot.language.preference,
+                availableLanguages: [...snapshot.language.available],
+                login: snapshot.login,
+                retryLogin: Boolean(
+                  gw &&
+                    !gateway?.configError &&
+                    needsLoginRetry(snapshot.login, gw.launchAtLogin ?? false),
+                ),
+                interfaces: gateway
+                  ? gateway.interfaces.map(({ name, address, kind }) => ({ name, address, kind }))
+                  : [],
+                hasMovableKeys: Boolean(
+                  gateway?.keyMigration &&
+                    (gateway.keyMigration.gateway || gateway.keyMigration.servers.length > 0),
+                ),
+                savedConfig: gw
+                  ? {
+                      host: gw.host,
+                      port: gw.port,
+                      allowedPeers: gw.allowedPeers ? [...gw.allowedPeers] : null,
+                      token: gw.token !== undefined ? Redacted.make(gw.token) : null,
+                      tokenRef: gw.tokenRef ?? null,
+                      launchAtLogin: Boolean(gw.launchAtLogin),
+                      autoStart: Boolean(gw.autoStart),
+                      keepAwake: Boolean(gw.keepAwake),
+                    }
+                  : null,
+                lastImport,
+              },
+              onEmit: {
+                ...sharedAlertEmits,
+                ...sharedConfigEmits,
+                CommittedGatewayMutation: AppMessage.CommittedGatewayMutation,
+                ToggledShowToken: AppMessage.ToggledShowToken,
+                ChangedAppearance: AppMessage.ChangedAppearance,
+                ChangedLanguage: AppMessage.ChangedLanguage,
+                RequestedImportExternalServers: on(AppMessage.RequestedImportExternalServers),
+              },
+            });
+
+    const mainBody =
+      !snapshot || !doc
+        ? tab === 'logs'
+          ? LogsView(h, { key: 'logs', props: { servers: [], locale } })
+          : h.section
+              .class(`${PANEL_CLASSES} p-12 text-center text-mac-label-secondary`)
               .attr('aria-busy', 'true')
               .children(
-                iconActivity(h, 'size-[22px]'),
+                icon(h, 'activity', 'mx-auto mb-4'),
                 h.h2.children(t('app.connecting')),
-                h.p.children(t('app.waiting')),
+                h.p.class('mt-2 text-[13px]').children(t('app.waiting')),
               )
-          : h.fieldset
-              .class('workspace')
-              .disabled(model.busy)
-              .children(
-                model.tab === 'logs'
-                  ? LogsView(h, {
-                      key: 'logs',
-                      props: {
-                        servers: gateway?.servers.map((server) => server.name) ?? [],
-                        locale: model.locale,
-                      },
-                    })
-                  : model.tab === 'overview'
-                    ? OverviewView(h, {
-                        key: 'overview',
-                        props: {
-                          locale: model.locale,
-                          hasConfig: config !== null,
-                          dirty,
-                          running: Boolean(gateway?.running),
-                          revision: gateway?.revision ?? null,
-                          listenerAddress: config
-                            ? `${config.gateway.host}:${config.gateway.port}`
-                            : null,
-                          configurationLocked,
-                          hasConfigError: Boolean(gateway?.configError),
-                          configErrorCode: gateway?.configError?.code ?? null,
-                          error: model.error,
-                          operationalError: operationalError
-                            ? { code: operationalError.code, message: operationalError.message }
-                            : null,
-                          keyReminder: Boolean(model.snapshot.keyReminder),
-                          servers: overviewServers,
-                        },
-                        onEmit: {
-                          DismissedError: () => AppMessage.DismissedError(),
-                          DismissedOperationalError: () => AppMessage.DismissedOperationalError(),
-                          DismissedKeyReminder: () => AppMessage.RequestedDismissKeyReminder(),
-                          RequestedOpenKeyMigration: () => AppMessage.OpenedKeyMigration(),
-                          RequestedOpenServerEditor: ({ name }) =>
-                            AppMessage.OpenedServerEditor({ name, bearPreset: false }),
-                          RequestedOpenBearPreset: () =>
-                            AppMessage.OpenedServerEditor({ name: null, bearPreset: true }),
-                          RequestedToggleServer: ({ name, disabled }) =>
-                            AppMessage.ToggledServer({ name, disabled }),
-                          RequestedDeleteServer: ({ name }) =>
-                            AppMessage.RequestedDeleteServer({ name }),
-                          ReportedError: ({ message }) => AppMessage.ReportedError({ message }),
-                        },
-                      })
-                    : SettingsView(h, {
-                        key: 'settings',
-                        props: {
-                          locale: model.locale,
-                          filename,
-                          hasSnapshot: true,
-                          dirty,
-                          busy: model.busy,
-                          configurationLocked,
-                          showToken: model.showToken,
-                          error: model.error,
-                          operationalError: operationalError
-                            ? { code: operationalError.code, message: operationalError.message }
-                            : null,
-                          revision: gateway?.revision ?? null,
-                          appearance: model.snapshot.appearance,
-                          languagePreference: model.snapshot.language.preference,
-                          availableLanguages: [...model.snapshot.language.available],
-                          login: model.snapshot.login,
-                          retryLogin,
-                          interfaces: gateway
-                            ? gateway.interfaces.map(({ name, address, kind }) => ({
-                                name,
-                                address,
-                                kind,
-                              }))
-                            : [],
-                          hasMovableKeys,
-                          savedConfig: savedSettingsConfig,
-                          lastImport: model.lastImport,
-                        },
-                        onEmit: {
-                          DismissedError: () => AppMessage.DismissedError(),
-                          DismissedOperationalError: () => AppMessage.DismissedOperationalError(),
-                          CommittedGatewayMutation: ({ mutation }) =>
-                            AppMessage.CommittedGatewayMutation({ mutation }),
-                          ToggledShowToken: ({ show }) => AppMessage.ToggledShowToken({ show }),
-                          RequestedOpenKeyMigration: () => AppMessage.OpenedKeyMigration(),
-                          ChangedAppearance: ({ preference }) =>
-                            AppMessage.ChangedAppearance({ preference }),
-                          ChangedLanguage: ({ preference }) =>
-                            AppMessage.ChangedLanguage({ preference }),
-                          RequestedRevealConfig: () => AppMessage.RequestedRevealConfig(),
-                          RequestedOpenConfigInEditor: () =>
-                            AppMessage.RequestedOpenConfigInEditor(),
-                          RequestedImportExternalServers: () =>
-                            AppMessage.RequestedImportExternalServers(),
-                        },
-                      }),
-                gateway
-                  ? RawConfigView(h, {
-                      key: 'raw-config',
-                      props: {
-                        locale: model.locale,
-                        visible: model.tab === 'settings',
-                        rawOpen: model.rawOpen,
-                        locked: configurationLocked || model.busy,
-                        format: gateway.configFormat,
-                        filename,
-                        configPath: gateway.configPath,
-                        savedConfigText: gateway.configText,
-                        doc: model.doc,
-                        editSequence: model.editSequence,
-                        lastImport: model.lastImport,
-                      },
-                      onEmit: {
-                        ToggledRawOpen: ({ open }) => AppMessage.ToggledRawOpen({ open }),
-                        ChangedDoc: ({ doc }) => AppMessage.ChangedDoc({ doc }),
-                        RequestedRevealConfig: () => AppMessage.RequestedRevealConfig(),
-                        RequestedOpenConfigInEditor: () => AppMessage.RequestedOpenConfigInEditor(),
-                        RequestedImportExternal: () => AppMessage.RequestedImportExternalServers(),
-                        RequestedDiscardRawConfig: () => AppMessage.RequestedDiscardRawConfig(),
-                        RequestedSaveRawConfig: () => AppMessage.RequestedSaveRawConfig(),
-                      },
-                    })
-                  : null,
-              );
+        : h.fieldset
+            .class(
+              tab === 'logs'
+                ? 'flex min-w-0 flex-1 flex-col gap-5 border-0 p-0 [&>[data-slot=alert]]:mb-0'
+                : 'grid min-w-0 gap-5 border-0 p-0 [&>[data-slot=alert]]:mb-0',
+            )
+            .disabled(busy)
+            .children(
+              activeTab,
+              gateway &&
+                RawConfigView(h, {
+                  key: 'raw-config',
+                  props: {
+                    locale,
+                    visible: tab === 'settings',
+                    rawOpen,
+                    locked: configurationLocked || busy,
+                    format: gateway.configFormat,
+                    filename: d.filename,
+                    configPath: gateway.configPath,
+                    savedConfigText: gateway.configText,
+                    doc,
+                    editSequence: model.editSequence,
+                    lastImport,
+                  },
+                  onEmit: {
+                    ...sharedConfigEmits,
+                    ToggledRawOpen: AppMessage.ToggledRawOpen,
+                    ChangedDoc: AppMessage.ChangedDoc,
+                    RequestedImportExternal: on(AppMessage.RequestedImportExternalServers),
+                    RequestedDiscardRawConfig: on(AppMessage.RequestedDiscardRawConfig),
+                    RequestedSaveRawConfig: on(AppMessage.RequestedSaveRawConfig),
+                  },
+                }),
+            );
 
     return renderShell(h, {
-      tab: model.tab,
+      tab,
       title: model.title,
-      snapshot: model.snapshot,
-      locale: model.locale,
-      onSelectTab: (tab) => AppMessage.SelectedTab({ tab }),
+      snapshot,
+      locale,
+      onSelectTab: (next) => AppMessage.SelectedTab({ tab: next }),
       sidebarUpdates: renderSidebarUpdates(h, {
         updateState,
-        disabled: updatesTriggerDisabled,
-        locale: model.locale,
+        disabled: d.updatesTriggerDisabled,
+        locale,
         onOpen: AppMessage.OpenedUpdatesModal(),
         onRestart: AppMessage.RequestedUpdateRestart(),
       }),
       gatewayToggle:
-        model.snapshot && model.doc
+        snapshot && doc
           ? renderGatewayToggle(h, {
               gateway,
               dirty,
-              configurationLocked: configurationLocked || model.busy,
-              locale: model.locale,
+              configurationLocked: configurationLocked || busy,
+              locale,
               onStart: AppMessage.RequestedStartGateway(),
               onStop: AppMessage.RequestedStopGateway(),
             })
@@ -1630,9 +1111,9 @@ export const AppView = Html.component({
       children: [
         renderConfigBlockerBar(h, {
           configError: gateway?.configError,
-          stale,
-          disabled: configurationLocked || model.busy,
-          locale: model.locale,
+          stale: d.stale,
+          disabled: configurationLocked || busy,
+          locale,
           onOpenRawConfig: AppMessage.OpenedRawConfigFromBlocker(),
           onReloadFromDisk: AppMessage.ReloadedFromDisk(),
         }),
@@ -1642,24 +1123,16 @@ export const AppView = Html.component({
   },
 });
 
-const AppRootModel = Schema.Struct({
-  attempt: Schema.Number,
-});
-
-const AppRootMessage = UiSchema.TaggedEnum({
-  Reload: {},
-});
+const AppRootMessage = UiSchema.TaggedEnum({ Reload: {} });
 
 export const AppRoot = Html.component({
   name: 'AppRoot',
   props: AppProps,
-  model: AppRootModel,
+  model: S.Struct({ attempt: S.Number }),
   message: AppRootMessage,
 }).make({
   init: ($) => $.set({ attempt: 0 }),
-  update: {
-    Reload: ($) => $.evolve({ attempt: $.model.attempt + 1 }),
-  },
+  update: { Reload: ($) => $.evolve({ attempt: $.model.attempt + 1 }) },
   view: (h, model) =>
     AppView(h, {
       key: `app-${model.attempt}`,
@@ -1671,9 +1144,7 @@ export const AppRoot = Html.component({
             .class(alertClasses('error', 'max-w-md flex-col items-start gap-3'))
             .children(
               h.p.class('font-medium').children('Something went wrong rendering MCP Gateway.'),
-              h.button
-                .attr('type', 'button')
-                .class(buttonClasses('secondary', 'lg'))
+              button(h, 'secondary', 'lg')
                 .on('click', () => AppRootMessage.Reload())
                 .children('Retry'),
             ),

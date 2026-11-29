@@ -7,15 +7,11 @@ import {
   AppMessage,
   AppView,
   BootstrapWindow,
-  ConfirmDeleteServer,
-  ConfirmDiscard,
-  DismissWhatsNew,
-  LoadInitialSnapshot,
-  ReloadSnapshotFromMenu,
   RunGatewayOperation,
+  RunRpcQuery,
   RunUpdateOperation,
-  SyncUnsavedChecker,
-  SyncWindowDom,
+  SyncSideEffect,
+  UpdateOpActionSchema,
 } from '@mcp-gateway/mainview/effect-app/AppView';
 import {
   type AppSnapshotRedacted,
@@ -43,9 +39,7 @@ const makeSnapshot = (
         overrides.configText ??
         JSON.stringify({
           gateway: { host: '127.0.0.1', port: 8787, token: 'a'.repeat(32) },
-          mcpServers: {
-            bear: { command: '/usr/bin/bear', args: ['mcp'] },
-          },
+          mcpServers: { bear: { command: '/usr/bin/bear', args: ['mcp'] } },
         }),
       revision: overrides.revision ?? 'rev-1',
       running: overrides.running ?? false,
@@ -72,27 +66,28 @@ const makeSnapshot = (
     appearance: 'system',
   });
 
+const startLoadedStory = (snap: AppSnapshotRedacted) => {
+  const story = Story.start(AppView, {});
+  story.resolve(
+    BootstrapWindow,
+    AppMessage.Bootstrapped({ locale: 'en_US', title: 'MCP Gateway' }),
+  );
+  story.resolve(SyncSideEffect, Component.noop);
+  story.resolve(
+    RunRpcQuery,
+    AppMessage.InitialSnapshotLoaded({
+      startedGeneration: 0,
+      startedEditSeq: 0,
+      snapshot: snap,
+      error: null,
+    }),
+  );
+  return story;
+};
+
 describe('AppView Story tests', () => {
   it('loads initial snapshot, handles menu commands, and syncs unsaved checker on dirty edits', () => {
-    const story = Story.start(AppView, {});
-    const snap1 = makeSnapshot({ revision: 'rev-1' });
-
-    story.resolve(
-      BootstrapWindow,
-      AppMessage.Bootstrapped({ locale: 'en_US', title: 'MCP Gateway' }),
-    );
-    story.resolve(SyncUnsavedChecker, Component.noop);
-    story.resolve(
-      LoadInitialSnapshot,
-      AppMessage.InitialSnapshotLoaded({
-        startedGeneration: 0,
-        startedEditSeq: 0,
-        ok: true,
-        snapshot: snap1,
-        errorKind: null,
-        errorMessage: null,
-      }),
-    );
+    const story = startLoadedStory(makeSnapshot({ revision: 'rev-1' }));
 
     assert.strictEqual(story.model.snapshot?.gateway.revision, 'rev-1');
     assert.strictEqual(story.model.doc?.revision, 'rev-1');
@@ -102,7 +97,7 @@ describe('AppView Story tests', () => {
     story.send(AppMessage.MenuCommandReceived({ command: 'tab:raw-config' }));
     assert.strictEqual(story.model.tab, 'settings');
     assert.isTrue(story.model.rawOpen);
-    story.resolve(SyncWindowDom, Component.noop);
+    story.resolve(SyncSideEffect, Component.noop);
 
     // Editing doc marks dirty and updates unsaved checker
     story.send(
@@ -111,51 +106,26 @@ describe('AppView Story tests', () => {
       }),
     );
     assert.isTrue(story.model.doc?.dirty);
-    story.resolve(SyncUnsavedChecker, Component.noop);
+    story.resolve(SyncSideEffect, Component.noop);
 
     // Menu gateway:reload prompts confirmDiscard when dirty
     story.send(AppMessage.MenuCommandReceived({ command: 'gateway:reload' }));
     story.resolve(
-      ConfirmDiscard,
-      AppMessage.DiscardConfirmed({
-        purpose: 'reloadMenu',
-        ok: true,
-        confirmed: true,
-        errorKind: null,
-        errorMessage: null,
-      }),
+      RunRpcQuery,
+      AppMessage.DiscardConfirmed({ purpose: 'reloadMenu', confirmed: true, error: null }),
     );
     const snap2 = makeSnapshot({ revision: 'rev-2' });
-    story.resolve(
-      ReloadSnapshotFromMenu,
-      AppMessage.ReloadFromMenuFinished({ ok: true, snapshot: snap2 }),
-    );
-    story.resolve(SyncUnsavedChecker, Component.noop);
+    story.resolve(RunRpcQuery, AppMessage.ReloadFromMenuFinished({ snapshot: snap2 }));
+    story.resolve(SyncSideEffect, Component.noop);
     assert.strictEqual(story.model.doc?.revision, 'rev-2');
     assert.isFalse(story.model.doc?.dirty);
   });
 
   it('handles server delete confirmation, operational error dismissal, updates, and WhatsNew dismissal', () => {
-    const story = Story.start(AppView, {});
     const snap = makeSnapshot({
       operationalError: { occurrenceId: 'op-42', code: 'BackendFailure', message: 'Failed' },
     });
-    story.resolve(
-      BootstrapWindow,
-      AppMessage.Bootstrapped({ locale: 'en_US', title: 'MCP Gateway' }),
-    );
-    story.resolve(SyncUnsavedChecker, Component.noop);
-    story.resolve(
-      LoadInitialSnapshot,
-      AppMessage.InitialSnapshotLoaded({
-        startedGeneration: 0,
-        startedEditSeq: 0,
-        ok: true,
-        snapshot: snap,
-        errorKind: null,
-        errorMessage: null,
-      }),
-    );
+    const story = startLoadedStory(snap);
 
     // Dismiss operational error remembers occurrenceId
     story.send(AppMessage.DismissedOperationalError());
@@ -163,15 +133,11 @@ describe('AppView Story tests', () => {
 
     // Request delete server -> confirm -> saveConfig
     story.send(AppMessage.RequestedDeleteServer({ name: 'bear' }));
-    story.resolve(
-      ConfirmDeleteServer,
-      AppMessage.DeleteServerConfirmed({ name: 'bear', ok: true, confirmed: true }),
-    );
+    story.resolve(RunRpcQuery, AppMessage.DeleteServerConfirmed({ name: 'bear', confirmed: true }));
     assert.isTrue(story.model.busy);
     story.resolve(
       RunGatewayOperation,
       AppMessage.GatewayOpFinished({
-        ok: true,
         saved: true,
         draft: true,
         startedEditSeq: 0,
@@ -180,8 +146,7 @@ describe('AppView Story tests', () => {
         importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
-        errorKind: null,
-        errorMessage: null,
+        error: null,
       }),
     );
     assert.isFalse(story.model.busy);
@@ -191,62 +156,42 @@ describe('AppView Story tests', () => {
     story.send(AppMessage.OpenedUpdatesModal());
     assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
 
-    story.send(AppMessage.RequestedUpdateCheck());
+    story.send(AppMessage.RequestedUpdateOp({ action: UpdateOpActionSchema.Check() }));
     assert.isTrue(story.model.updateBusy);
     story.resolve(
       RunUpdateOperation,
       AppMessage.UpdateOpFinished({
-        ok: true,
         update: { ...snap.update, phase: 'restarting' },
-        errorKind: null,
-        errorMessage: null,
+        error: null,
       }),
     );
     // Restarting phase automatically closes the updates modal and locks configuration
     assert.isFalse(story.model.updateBusy);
     assert.isNull(story.model.activeModal);
 
-    // Closing WhatsNew dispatches DismissWhatsNew command
+    // Closing WhatsNew dispatches SyncSideEffect (dismissWhatsNew)
     story.send(AppMessage.ClosedWhatsNew());
     assert.isTrue(story.model.whatsNewClosed);
-    story.resolve(DismissWhatsNew, Component.noop);
+    story.resolve(SyncSideEffect, Component.noop);
   });
 
   it('surfaces commit payload errors without throwing across CommittedGatewayMutation, DeleteServerConfirmed, and SubmittedServerEditor', () => {
-    const story = Story.start(AppView, {});
     const invalidDiskSnap = makeSnapshot({
       configText: '{ invalid json',
       configError: { occurrenceId: 'cfg-1', code: 'InvalidConfig', message: 'Syntax error' },
     });
-    story.resolve(
-      BootstrapWindow,
-      AppMessage.Bootstrapped({ locale: 'en_US', title: 'MCP Gateway' }),
-    );
-    story.resolve(SyncUnsavedChecker, Component.noop);
-    story.resolve(
-      LoadInitialSnapshot,
-      AppMessage.InitialSnapshotLoaded({
-        startedGeneration: 0,
-        startedEditSeq: 0,
-        ok: true,
-        snapshot: invalidDiskSnap,
-        errorKind: null,
-        errorMessage: null,
-      }),
-    );
+    const story = startLoadedStory(invalidDiskSnap);
 
     const validDraft = JSON.stringify({
       gateway: { host: '127.0.0.1', port: 8787, token: 'a'.repeat(32) },
-      mcpServers: {
-        bear: { command: '/usr/bin/bear', args: ['mcp'] },
-      },
+      mcpServers: { bear: { command: '/usr/bin/bear', args: ['mcp'] } },
     });
     story.send(
       AppMessage.ChangedDoc({
         doc: { text: Redacted.make(validDraft), revision: 'rev-1', dirty: true },
       }),
     );
-    story.resolve(SyncUnsavedChecker, Component.noop);
+    story.resolve(SyncSideEffect, Component.noop);
 
     // 1. CommittedGatewayMutation surfaces model.error instead of throwing
     story.send(
@@ -260,7 +205,7 @@ describe('AppView Story tests', () => {
     // Clear error then check DeleteServerConfirmed
     story.send(AppMessage.DismissedError());
     assert.isNull(story.model.error);
-    story.send(AppMessage.DeleteServerConfirmed({ name: 'bear', ok: true, confirmed: true }));
+    story.send(AppMessage.DeleteServerConfirmed({ name: 'bear', confirmed: true }));
     assert.isFalse(story.model.busy);
     assert.isNotNull(story.model.error);
 
@@ -274,24 +219,7 @@ describe('AppView Story tests', () => {
   });
 
   it('ignores concurrent gateway mutations while busy (single-flight guard)', () => {
-    const story = Story.start(AppView, {});
-    const snap = makeSnapshot({ revision: 'rev-1' });
-    story.resolve(
-      BootstrapWindow,
-      AppMessage.Bootstrapped({ locale: 'en_US', title: 'MCP Gateway' }),
-    );
-    story.resolve(SyncUnsavedChecker, Component.noop);
-    story.resolve(
-      LoadInitialSnapshot,
-      AppMessage.InitialSnapshotLoaded({
-        startedGeneration: 0,
-        startedEditSeq: 0,
-        ok: true,
-        snapshot: snap,
-        errorKind: null,
-        errorMessage: null,
-      }),
-    );
+    const story = startLoadedStory(makeSnapshot({ revision: 'rev-1' }));
 
     story.send(AppMessage.OpenedServerEditor({ name: 'bear', bearPreset: false }));
     story.send(AppMessage.RequestedStartGateway());
@@ -317,24 +245,7 @@ describe('AppView Story tests', () => {
   });
 
   it('increments serverEditorOpenSeq, clears editorError, and resets activeModal.editor on server:add', () => {
-    const story = Story.start(AppView, {});
-    const snap = makeSnapshot({ revision: 'rev-1' });
-    story.resolve(
-      BootstrapWindow,
-      AppMessage.Bootstrapped({ locale: 'en_US', title: 'MCP Gateway' }),
-    );
-    story.resolve(SyncUnsavedChecker, Component.noop);
-    story.resolve(
-      LoadInitialSnapshot,
-      AppMessage.InitialSnapshotLoaded({
-        startedGeneration: 0,
-        startedEditSeq: 0,
-        ok: true,
-        snapshot: snap,
-        errorKind: null,
-        errorMessage: null,
-      }),
-    );
+    const story = startLoadedStory(makeSnapshot({ revision: 'rev-1' }));
 
     assert.strictEqual(story.model.serverEditorOpenSeq, 0);
     story.send(AppMessage.OpenedServerEditor({ name: 'bear', bearPreset: false }));
@@ -364,24 +275,7 @@ describe('AppView Story tests', () => {
   });
 
   it('prompts ConfirmDiscard on RequestedUpdateRestart when doc is dirty and handles cancel, confirm, and failure', () => {
-    const story = Story.start(AppView, {});
-    const snap = makeSnapshot({ revision: 'rev-1', updatePhase: 'ready' });
-    story.resolve(
-      BootstrapWindow,
-      AppMessage.Bootstrapped({ locale: 'en_US', title: 'MCP Gateway' }),
-    );
-    story.resolve(SyncUnsavedChecker, Component.noop);
-    story.resolve(
-      LoadInitialSnapshot,
-      AppMessage.InitialSnapshotLoaded({
-        startedGeneration: 0,
-        startedEditSeq: 0,
-        ok: true,
-        snapshot: snap,
-        errorKind: null,
-        errorMessage: null,
-      }),
-    );
+    const story = startLoadedStory(makeSnapshot({ revision: 'rev-1', updatePhase: 'ready' }));
 
     // Open updates modal and make doc dirty
     story.send(AppMessage.OpenedUpdatesModal());
@@ -392,19 +286,13 @@ describe('AppView Story tests', () => {
         doc: { text: Redacted.make('{"dirty":true}'), revision: 'rev-1', dirty: true },
       }),
     );
-    story.resolve(SyncUnsavedChecker, Component.noop);
+    story.resolve(SyncSideEffect, Component.noop);
 
     // 1. Cancel discard keeps modal open and does not start restart
     story.send(AppMessage.RequestedUpdateRestart());
     story.resolve(
-      ConfirmDiscard,
-      AppMessage.DiscardConfirmed({
-        purpose: 'updateRestart',
-        ok: true,
-        confirmed: false,
-        errorKind: null,
-        errorMessage: null,
-      }),
+      RunRpcQuery,
+      AppMessage.DiscardConfirmed({ purpose: 'updateRestart', confirmed: false, error: null }),
     );
     assert.isFalse(story.model.busy);
     assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
@@ -413,13 +301,11 @@ describe('AppView Story tests', () => {
     // 2. Failure sets model.error
     story.send(AppMessage.RequestedUpdateRestart());
     story.resolve(
-      ConfirmDiscard,
+      RunRpcQuery,
       AppMessage.DiscardConfirmed({
         purpose: 'updateRestart',
-        ok: false,
         confirmed: false,
-        errorKind: 'rpc',
-        errorMessage: 'Confirm dialog unavailable',
+        error: { kind: 'rpc', message: 'Confirm dialog unavailable' },
       }),
     );
     assert.isFalse(story.model.busy);
@@ -428,21 +314,14 @@ describe('AppView Story tests', () => {
     // 3. Confirm closes updates modal and launches UpdatesRestart
     story.send(AppMessage.RequestedUpdateRestart());
     story.resolve(
-      ConfirmDiscard,
-      AppMessage.DiscardConfirmed({
-        purpose: 'updateRestart',
-        ok: true,
-        confirmed: true,
-        errorKind: null,
-        errorMessage: null,
-      }),
+      RunRpcQuery,
+      AppMessage.DiscardConfirmed({ purpose: 'updateRestart', confirmed: true, error: null }),
     );
     assert.isTrue(story.model.busy);
     assert.isNull(story.model.activeModal);
     story.resolve(
       RunGatewayOperation,
       AppMessage.GatewayOpFinished({
-        ok: true,
         saved: false,
         draft: false,
         startedEditSeq: 1,
@@ -451,8 +330,7 @@ describe('AppView Story tests', () => {
         importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
-        errorKind: null,
-        errorMessage: null,
+        error: null,
       }),
     );
     assert.isFalse(story.model.busy);

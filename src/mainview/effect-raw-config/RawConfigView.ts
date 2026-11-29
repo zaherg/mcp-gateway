@@ -1,47 +1,138 @@
 import { Compartment, EditorState } from '@codemirror/state';
 import { EditorView, lineNumbers } from '@codemirror/view';
-import { Command, Mount, Subscription, UiSchema } from '@effect/ui';
+import { Command, type Component, Mount, Subscription, UiSchema } from '@effect/ui';
 import { Html } from '@effect/ui/html';
 import { Effect, Layer, Option, Queue, Redacted, Schema, Stream } from 'effect';
 
-import { ConfigFormatSchema, ImportOutcomeSchema } from '@mcp-gateway/mainview/effect-app/schemas';
+import { formatImportNotice } from '@mcp-gateway/mainview/effect-app/logic';
+import {
+  ConfigFormatSchema,
+  ImportOutcomeSchema,
+  LocaleSchema,
+} from '@mcp-gateway/mainview/effect-app/schemas';
 import { GatewayRpc } from '@mcp-gateway/mainview/effect-app/services';
 import { DocumentSchema } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
-import {
-  currentFeedbackFor,
-  type Feedback,
-  FeedbackSchema,
-  feedbackOf,
-  feedbackText,
-  fieldBehavior,
-  formatDraftLogic,
-  formatImportNotice,
-  lineSeparatorOf,
-  PREVIEW_DEBOUNCE_MS,
-  PREVIEW_DISPLAY_TIMEOUT_MS,
-  tooLarge,
-} from '@mcp-gateway/mainview/effect-raw-config/logic';
-import {
-  buttonClasses,
-  iconChevronRight,
-  iconCircleHelp,
-  LocaleSchema,
-} from '@mcp-gateway/mainview/effect-ui';
+import { button, icon, PANEL_CLASSES } from '@mcp-gateway/mainview/effect-ui';
 import { jsonEditing } from '@mcp-gateway/mainview/lib/json-editing';
-import { CONFIG_TOO_LARGE, parseConfigTree } from '@mcp-gateway/shared/config-document';
-import { translator } from '@mcp-gateway/shared/i18n';
+import {
+  CONFIG_TOO_LARGE,
+  type ConfigFormat,
+  type ConfigIssue,
+  formatConfigDocument,
+  MAX_CONFIG_BYTES,
+  parseConfigTree,
+} from '@mcp-gateway/shared/config-document';
+import { type MessageKey, type Translate, translator } from '@mcp-gateway/shared/i18n';
 
+const S = Schema;
+const RedactedStr = S.Redacted(S.String);
+const PREVIEW_DEBOUNCE_MS = 300;
+const PREVIEW_DISPLAY_TIMEOUT_MS = 5_000;
 const staticExtensions = [...jsonEditing, lineNumbers()];
+const IDLE_FEEDBACK = { kind: 'idle' as const };
+const SIMPLE_FEEDBACK: Partial<Record<Feedback['kind'], MessageKey>> = {
+  ok: 'raw.checked',
+  checking: 'raw.checking',
+  unavailable: 'raw.checkUnavailable',
+};
+
+const FeedbackSchema = S.Union([
+  S.Struct({ kind: S.Literal('idle') }),
+  S.Struct({ kind: S.Literal('checking') }),
+  S.Struct({ kind: S.Literal('ok'), text: RedactedStr }),
+  S.Struct({ kind: S.Literal('unavailable'), text: RedactedStr }),
+  S.Struct({
+    kind: S.Literal('issue'),
+    text: RedactedStr,
+    message: S.String,
+    at: S.NullOr(S.Struct({ line: S.Number, column: S.Number })),
+  }),
+]);
+type Feedback = typeof FeedbackSchema.Type;
+
+// Uniform endings survive edits; a mixed-ending draft normalizes to LF on its first real edit.
+const lineSeparatorOf = (text: string): '\r\n' | '\r' | '\n' | null => {
+  const crlf = text.match(/\r\n/g)?.length ?? 0;
+  const loneCr = text.match(/\r(?!\n)/g)?.length ?? 0;
+  const loneLf = text.split('\n').length - 1 - crlf;
+  if (crlf > 0 && !loneCr && !loneLf) return '\r\n';
+  if (loneCr > 0 && !crlf && !loneLf) return '\r';
+  return !crlf && !loneCr ? '\n' : null;
+};
+
+const fieldBehavior = (fieldId: string, locked: boolean, invalid: boolean) => [
+  EditorState.readOnly.of(locked),
+  EditorView.editable.of(!locked),
+  EditorView.contentAttributes.of({
+    id: fieldId,
+    tabindex: '0',
+    spellcheck: 'false',
+    'aria-labelledby': `${fieldId}-label`,
+    'aria-describedby': `${fieldId}-feedback`,
+    ...(invalid ? { 'aria-invalid': 'true' } : {}),
+  }),
+];
+
+const positionOf = (text: string, offset: number) => {
+  const lines = text.slice(0, Math.max(0, Math.min(offset, text.length))).split(/\r\n|\r|\n/);
+  return { line: lines.length, column: (lines.at(-1) ?? '').length + 1 };
+};
+
+const feedbackOf = (issue: ConfigIssue | null, text: Redacted.Redacted<string>): Feedback =>
+  issue
+    ? {
+        kind: 'issue',
+        text,
+        message: issue.message,
+        at: issue.offset === undefined ? null : positionOf(Redacted.value(text), issue.offset),
+      }
+    : { kind: 'ok', text };
+
+const feedbackText = (feedback: Feedback, t: Translate): string => {
+  const simple = SIMPLE_FEEDBACK[feedback.kind];
+  if (simple) return t(simple);
+  if (feedback.kind !== 'issue') return '';
+  return feedback.at
+    ? t('raw.issueAt', { message: feedback.message, ...feedback.at })
+    : feedback.message;
+};
+
+const tooLarge = (text: string) => new TextEncoder().encode(text).length > MAX_CONFIG_BYTES;
+
+const currentFeedbackFor = (feedback: Feedback, currentRawText: string): Feedback =>
+  'text' in feedback && Redacted.value(feedback.text) !== currentRawText ? IDLE_FEEDBACK : feedback;
+
+const formatDraft = (text: Redacted.Redacted<string>, format: ConfigFormat, t: Translate) => {
+  const raw = Redacted.value(text);
+  if (tooLarge(raw))
+    return {
+      ok: false as const,
+      feedback: { kind: 'issue' as const, text, message: CONFIG_TOO_LARGE, at: null },
+    };
+  const parsed = parseConfigTree(raw, format);
+  if (!parsed.ok) return { ok: false as const, feedback: feedbackOf(parsed.issue, text) };
+  try {
+    const formatted = formatConfigDocument(raw, format);
+    return formatted === raw
+      ? { ok: true as const, changed: false as const }
+      : { ok: true as const, changed: true as const, text: Redacted.make(formatted) };
+  } catch {
+    return {
+      ok: false as const,
+      feedback: { kind: 'issue' as const, text, message: t('raw.formatFailed'), at: null },
+    };
+  }
+};
 
 export const AttachCodeMirrorArgs = {
-  text: Schema.Redacted(Schema.String),
-  revision: Schema.String,
-  dirty: Schema.Boolean,
-  locked: Schema.Boolean,
-  invalid: Schema.Boolean,
-  fieldId: Schema.String,
-  jumpSeq: Schema.Number,
-  jumpLine: Schema.NullOr(Schema.Number),
+  text: RedactedStr,
+  revision: S.String,
+  dirty: S.Boolean,
+  locked: S.Boolean,
+  invalid: S.Boolean,
+  fieldId: S.String,
+  jumpSeq: S.Number,
+  jumpLine: S.NullOr(S.Number),
 };
 
 export const AttachCodeMirror = Mount.makeStream(
@@ -62,8 +153,7 @@ export const AttachCodeMirror = Mount.makeStream(
         let lastJumpSeq = initialArgs.jumpSeq;
 
         const listener = EditorView.updateListener.of((update) => {
-          if (!update.docChanged) return;
-          if (currentLocked) return;
+          if (!update.docChanged || currentLocked) return;
           const nextText = update.state.sliceDoc();
           if (nextText === (lastEmitted ?? currentText)) return;
           lastEmitted = nextText;
@@ -72,15 +162,13 @@ export const AttachCodeMirror = Mount.makeStream(
 
         const buildExtensions = (
           text: string,
-          fieldId: string,
-          locked: boolean,
-          invalid: boolean,
+          a: { readonly fieldId: string; readonly locked: boolean; readonly invalid: boolean },
         ) => {
-          const separator = lineSeparatorOf(text);
+          const sep = lineSeparatorOf(text);
           return [
             ...staticExtensions,
-            ...(separator === null ? [] : [EditorState.lineSeparator.of(separator)]),
-            compartment.of(fieldBehavior(fieldId, locked, invalid)),
+            ...(sep === null ? [] : [EditorState.lineSeparator.of(sep)]),
+            compartment.of(fieldBehavior(a.fieldId, a.locked, a.invalid)),
             listener,
           ];
         };
@@ -90,12 +178,7 @@ export const AttachCodeMirror = Mount.makeStream(
             () =>
               new EditorView({
                 doc: currentText,
-                extensions: buildExtensions(
-                  currentText,
-                  initialArgs.fieldId,
-                  initialArgs.locked,
-                  initialArgs.invalid,
-                ),
+                extensions: buildExtensions(currentText, initialArgs),
                 parent: host,
               }),
           ),
@@ -106,90 +189,56 @@ export const AttachCodeMirror = Mount.makeStream(
             }),
         );
 
-        let first = true;
-        yield* Stream.runForEach(changes, (args) =>
+        yield* Stream.runForEach(Stream.drop(changes, 1), (args) =>
           Effect.sync(() => {
             const nextRawText = Redacted.value(args.text);
             currentLocked = args.locked;
             currentText = nextRawText;
-
-            if (first) {
-              first = false;
-              return;
-            }
-
-            // Reconfigure lock / validity attributes on every change.
             view.dispatch({
               effects: compartment.reconfigure(
                 fieldBehavior(args.fieldId, args.locked, args.invalid),
               ),
             });
 
-            // Sync document text / revision / dirty boundary.
-            const previous = lastSynced;
-            const viewText = view.state.doc.toString();
-            const cleanOutOfSync = !args.dirty && viewText !== nextRawText;
-            const docChanged =
+            const prev = lastSynced;
+            const cleanOutOfSync = !args.dirty && view.state.doc.toString() !== nextRawText;
+            if (
               cleanOutOfSync ||
-              previous.text !== nextRawText ||
-              previous.revision !== args.revision ||
-              previous.dirty !== args.dirty;
-
-            if (docChanged) {
-              lastSynced = {
-                text: nextRawText,
-                revision: args.revision,
-                dirty: args.dirty,
-              };
+              prev.text !== nextRawText ||
+              prev.revision !== args.revision ||
+              prev.dirty !== args.dirty
+            ) {
+              lastSynced = { text: nextRawText, revision: args.revision, dirty: args.dirty };
               const isEditorEcho =
-                args.dirty === true &&
-                previous.revision === args.revision &&
-                lastEmitted !== null &&
-                nextRawText === lastEmitted;
+                args.dirty && prev.revision === args.revision && lastEmitted === nextRawText;
               lastEmitted = null;
-              if (!isEditorEcho) {
-                const sameText = previous.text === nextRawText && !cleanOutOfSync;
-                const resetHistory =
-                  cleanOutOfSync ||
-                  !sameText ||
-                  previous.revision !== args.revision ||
-                  (previous.dirty && !args.dirty);
-                if (resetHistory) {
-                  const scrollTop = view.scrollDOM.scrollTop;
-                  const scrollLeft = view.scrollDOM.scrollLeft;
-                  const main = view.state.selection.main;
-                  const base = EditorState.create({
-                    doc: nextRawText,
-                    extensions: buildExtensions(
-                      nextRawText,
-                      args.fieldId,
-                      args.locked,
-                      args.invalid,
-                    ),
-                  });
-                  const limit = base.doc.length;
-                  view.setState(
-                    base.update({
-                      selection: {
-                        anchor: Math.min(main.anchor, limit),
-                        head: Math.min(main.head, limit),
-                      },
-                    }).state,
-                  );
-                  if (sameText) {
-                    view.scrollDOM.scrollTop = scrollTop;
-                    view.scrollDOM.scrollLeft = scrollLeft;
-                  }
-                }
+              const sameText = prev.text === nextRawText && !cleanOutOfSync;
+              if (
+                !isEditorEcho &&
+                (!sameText || prev.revision !== args.revision || (prev.dirty && !args.dirty))
+              ) {
+                const { scrollTop, scrollLeft } = view.scrollDOM;
+                const { anchor, head } = view.state.selection.main;
+                const base = EditorState.create({
+                  doc: nextRawText,
+                  extensions: buildExtensions(nextRawText, args),
+                });
+                const limit = base.doc.length;
+                view.setState(
+                  base.update({
+                    selection: { anchor: Math.min(anchor, limit), head: Math.min(head, limit) },
+                  }).state,
+                );
+                if (sameText) Object.assign(view.scrollDOM, { scrollTop, scrollLeft });
               }
             }
 
-            // Jump to issue line when jumpSeq advances.
             if (args.jumpSeq !== lastJumpSeq) {
               lastJumpSeq = args.jumpSeq;
               if (args.jumpLine !== null) {
-                const clampedLine = Math.max(1, Math.min(args.jumpLine, view.state.doc.lines));
-                const line = view.state.doc.line(clampedLine);
+                const line = view.state.doc.line(
+                  Math.max(1, Math.min(args.jumpLine, view.state.doc.lines)),
+                );
                 view.dispatch({
                   selection: { anchor: line.from },
                   effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
@@ -203,43 +252,36 @@ export const AttachCodeMirror = Mount.makeStream(
     ),
 );
 
-export const RawConfigProps = Schema.Struct({
+export const RawConfigProps = S.Struct({
   locale: LocaleSchema,
-  visible: Schema.Boolean,
-  rawOpen: Schema.Boolean,
-  locked: Schema.Boolean,
+  visible: S.Boolean,
+  rawOpen: S.Boolean,
+  locked: S.Boolean,
   format: ConfigFormatSchema,
-  filename: Schema.String,
-  configPath: Schema.String,
-  savedConfigText: Schema.Redacted(Schema.String),
+  filename: S.String,
+  configPath: S.String,
+  savedConfigText: RedactedStr,
   doc: DocumentSchema,
-  editSequence: Schema.Number,
-  lastImport: Schema.NullOr(ImportOutcomeSchema),
+  editSequence: S.Number,
+  lastImport: S.NullOr(ImportOutcomeSchema),
 });
 
-export const RawConfigModel = Schema.Struct({
+export const RawConfigModel = S.Struct({
   feedback: FeedbackSchema,
-  schemaOpen: Schema.Boolean,
-  dismissedImportSeq: Schema.NullOr(Schema.Number),
-  jumpSeq: Schema.Number,
-  jumpLine: Schema.NullOr(Schema.Number),
+  schemaOpen: S.Boolean,
+  dismissedImportSeq: S.NullOr(S.Number),
+  jumpSeq: S.Number,
+  jumpLine: S.NullOr(S.Number),
 });
 
 export const RawConfigMessage = UiSchema.TaggedEnum({
   ValidationNeeded: {},
-  ValidationDebounced: {
-    text: Schema.Redacted(Schema.String),
-    format: ConfigFormatSchema,
-  },
-  ValidationCompleted: {
-    feedback: FeedbackSchema,
-  },
-  EditorTextChanged: {
-    text: Schema.Redacted(Schema.String),
-  },
+  ValidationDebounced: { text: RedactedStr, format: ConfigFormatSchema },
+  ValidationCompleted: { feedback: FeedbackSchema },
+  EditorTextChanged: { text: RedactedStr },
   ToggledRawOpen: {},
   ToggledSchemaOpen: {},
-  ClickedJumpToLine: { line: Schema.Number },
+  ClickedJumpToLine: { line: S.Number },
   ClickedFormat: {},
   ClickedRevealConfig: {},
   ClickedOpenConfigInEditor: {},
@@ -249,7 +291,7 @@ export const RawConfigMessage = UiSchema.TaggedEnum({
 });
 
 export const RawConfigEvent = UiSchema.TaggedEnum({
-  ToggledRawOpen: { open: Schema.Boolean },
+  ToggledRawOpen: { open: S.Boolean },
   ChangedDoc: { doc: DocumentSchema },
   RequestedRevealConfig: {},
   RequestedOpenConfigInEditor: {},
@@ -260,13 +302,7 @@ export const RawConfigEvent = UiSchema.TaggedEnum({
 
 export const DebounceValidation = Command.make(
   'mcp-gateway/raw-config/DebounceValidation',
-  {
-    args: {
-      text: Schema.Redacted(Schema.String),
-      format: ConfigFormatSchema,
-    },
-    mode: 'switch',
-  },
+  { args: { text: RedactedStr, format: ConfigFormatSchema }, mode: 'switch' },
   ({ text, format }) =>
     Effect.sleep(`${PREVIEW_DEBOUNCE_MS} millis`).pipe(
       Effect.as(RawConfigMessage.ValidationDebounced({ text, format })),
@@ -275,36 +311,25 @@ export const DebounceValidation = Command.make(
 
 export class RunRemoteValidation extends Command.Service<RunRemoteValidation>()(
   'mcp-gateway/raw-config/RunRemoteValidation',
-  {
-    args: { text: Schema.Redacted(Schema.String) },
-    success: RawConfigMessage,
-    mode: 'switch',
-  },
+  { args: { text: RedactedStr }, success: RawConfigMessage, mode: 'switch' },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ text }) =>
-        rpc.validateConfig({ text }).pipe(
-          Effect.timeoutOption(`${PREVIEW_DISPLAY_TIMEOUT_MS} millis`),
-          Effect.map((maybeOutcome) => {
-            if (Option.isNone(maybeOutcome)) {
-              return RawConfigMessage.ValidationCompleted({
-                feedback: { kind: 'unavailable', text },
-              });
-            }
-            const outcome = maybeOutcome.value;
-            if (!outcome.ok) {
-              return RawConfigMessage.ValidationCompleted({
-                feedback: { kind: 'unavailable', text },
-              });
-            }
-            return RawConfigMessage.ValidationCompleted({
-              feedback: feedbackOf(outcome.value.issue, text),
-            });
-          }),
-        );
-    }),
+    Effect.map(
+      GatewayRpc,
+      (rpc) =>
+        ({ text }) =>
+          rpc.validateConfig({ text }).pipe(
+            Effect.timeoutOption(`${PREVIEW_DISPLAY_TIMEOUT_MS} millis`),
+            Effect.map((o) =>
+              RawConfigMessage.ValidationCompleted({
+                feedback:
+                  Option.isSome(o) && o.value.ok
+                    ? feedbackOf(o.value.value.issue, text)
+                    : { kind: 'unavailable', text },
+              }),
+            ),
+          ),
+    ),
   );
 }
 
@@ -331,6 +356,30 @@ const SCHEMA_EXAMPLE = `{
   }
 }`;
 
+const isValidationActive = (props: typeof RawConfigProps.Type) =>
+  props.visible && props.rawOpen && !props.locked;
+
+type RawStep = Component.Step<
+  typeof RawConfigModel.Type,
+  typeof RawConfigMessage.Type,
+  typeof RawConfigEvent.Type,
+  never
+> & { readonly props: typeof RawConfigProps.Type };
+
+const emitDocChange = ($: RawStep, text: Redacted.Redacted<string>) =>
+  $.evolve({
+    feedback: IDLE_FEEDBACK,
+    dismissedImportSeq: $.props.lastImport?.seq ?? $.model.dismissedImportSeq,
+  }).emit(
+    RawConfigEvent.ChangedDoc({ doc: { text, revision: $.props.doc.revision, dirty: true } }),
+  );
+
+const cancelValidation = ($: RawStep) =>
+  $.evolve({ feedback: IDLE_FEEDBACK }).run(
+    Command.interrupt(DebounceValidation),
+    Command.interrupt(RunRemoteValidation),
+  );
+
 export const RawConfigView = Html.component({
   name: 'RawConfigView',
   props: RawConfigProps,
@@ -340,105 +389,66 @@ export const RawConfigView = Html.component({
 }).make({
   init: ($) =>
     $.set({
-      feedback: { kind: 'idle' },
+      feedback: IDLE_FEEDBACK,
       schemaOpen: false,
       dismissedImportSeq: $.props.lastImport?.seq ?? null,
       jumpSeq: 0,
       jumpLine: null,
     }),
-  subscriptions: ({ props }) => {
-    const active = props.visible && props.rawOpen && !props.locked;
-    return [
-      active &&
-        Subscription.make(
-          'validate-trigger',
-          [props.format, props.doc.revision, props.doc.dirty, props.editSequence],
-          () => Stream.succeed(RawConfigMessage.ValidationNeeded()),
-        ),
-    ];
-  },
+  subscriptions: ({ props }) => [
+    isValidationActive(props) &&
+      Subscription.make(
+        'validate-trigger',
+        [props.format, props.doc.revision, props.doc.dirty, props.editSequence],
+        () => Stream.succeed(RawConfigMessage.ValidationNeeded()),
+      ),
+  ],
   update: {
-    ValidationNeeded: ($) => {
-      const active = $.props.visible && $.props.rawOpen && !$.props.locked;
-      if (!active) {
-        return $.evolve({ feedback: { kind: 'idle' as const } }).run(
-          Command.interrupt(DebounceValidation),
-          Command.interrupt(RunRemoteValidation),
-        );
-      }
-      return $.evolve({ feedback: { kind: 'idle' as const } }).run(
-        Command.interrupt(RunRemoteValidation),
-        DebounceValidation.make({ text: $.props.doc.text, format: $.props.format }),
-      );
-    },
+    ValidationNeeded: ($) =>
+      isValidationActive($.props)
+        ? $.evolve({ feedback: IDLE_FEEDBACK }).run(
+            Command.interrupt(RunRemoteValidation),
+            DebounceValidation.make({ text: $.props.doc.text, format: $.props.format }),
+          )
+        : cancelValidation($),
     ValidationDebounced: ($, { text, format }) => {
-      const active = $.props.visible && $.props.rawOpen && !$.props.locked;
       const raw = Redacted.value(text);
-      if (!active || raw !== Redacted.value($.props.doc.text)) return $.model;
-      if (tooLarge(raw)) {
+      if (!isValidationActive($.props) || raw !== Redacted.value($.props.doc.text)) return $.model;
+      if (tooLarge(raw))
         return $.evolve({
           feedback: { kind: 'issue' as const, text, message: CONFIG_TOO_LARGE, at: null },
         });
-      }
       const parsed = parseConfigTree(raw, format);
-      if (!parsed.ok) {
-        return $.evolve({ feedback: feedbackOf(parsed.issue, text) });
-      }
-      return $.evolve({ feedback: { kind: 'checking' as const } }).run(
-        RunRemoteValidation.make({ text }),
-      );
+      return parsed.ok
+        ? $.evolve({ feedback: { kind: 'checking' as const } }).run(
+            RunRemoteValidation.make({ text }),
+          )
+        : $.evolve({ feedback: feedbackOf(parsed.issue, text) });
     },
     ValidationCompleted: ($, { feedback }) => {
-      const active = $.props.visible && $.props.rawOpen && !$.props.locked;
-      if (!active) return $.model;
-      const currentRaw = Redacted.value($.props.doc.text);
-      const nextFeedback = currentFeedbackFor(feedback, currentRaw);
-      if (nextFeedback.kind === 'idle') return $.model;
-      return $.evolve({ feedback: nextFeedback });
+      if (!isValidationActive($.props)) return $.model;
+      const next = currentFeedbackFor(feedback, Redacted.value($.props.doc.text));
+      return next.kind === 'idle' ? $.model : $.evolve({ feedback: next });
     },
-    EditorTextChanged: ($, { text }) =>
-      $.evolve({
-        feedback: { kind: 'idle' as const },
-        dismissedImportSeq: $.props.lastImport?.seq ?? $.model.dismissedImportSeq,
-      }).emit(
-        RawConfigEvent.ChangedDoc({
-          doc: { text, revision: $.props.doc.revision, dirty: true },
-        }),
-      ),
-    ToggledRawOpen: ($) => {
-      const nextOpen = !$.props.rawOpen;
-      const step = nextOpen
-        ? $.emit(RawConfigEvent.ToggledRawOpen({ open: true }))
-        : $.evolve({ feedback: { kind: 'idle' as const } })
-            .run(Command.interrupt(DebounceValidation), Command.interrupt(RunRemoteValidation))
-            .emit(RawConfigEvent.ToggledRawOpen({ open: false }));
-      return step;
-    },
+    EditorTextChanged: ($, { text }) => emitDocChange($, text),
+    ToggledRawOpen: ($) =>
+      $.props.rawOpen
+        ? cancelValidation($).emit(RawConfigEvent.ToggledRawOpen({ open: false }))
+        : $.emit(RawConfigEvent.ToggledRawOpen({ open: true })),
     ToggledSchemaOpen: ($) => $.evolve({ schemaOpen: !$.model.schemaOpen }),
     ClickedJumpToLine: ($, { line }) => $.evolve({ jumpSeq: $.model.jumpSeq + 1, jumpLine: line }),
     ClickedFormat: ($) => {
       if ($.props.locked) return $.model;
-      const t = translator($.props.locale);
-      const result = formatDraftLogic($.props.doc.text, $.props.format, t);
-      if (!result.ok) {
-        return $.evolve({ feedback: result.feedback });
-      }
-      if (!result.changed) return $.model;
-      return $.evolve({
-        feedback: { kind: 'idle' as const },
-        dismissedImportSeq: $.props.lastImport?.seq ?? $.model.dismissedImportSeq,
-      }).emit(
-        RawConfigEvent.ChangedDoc({
-          doc: { text: result.text, revision: $.props.doc.revision, dirty: true },
-        }),
-      );
+      const result = formatDraft($.props.doc.text, $.props.format, translator($.props.locale));
+      if (!result.ok) return $.evolve({ feedback: result.feedback });
+      return result.changed ? emitDocChange($, result.text) : $.model;
     },
     ClickedRevealConfig: ($) => $.emit(RawConfigEvent.RequestedRevealConfig()),
     ClickedOpenConfigInEditor: ($) => $.emit(RawConfigEvent.RequestedOpenConfigInEditor()),
-    ClickedImportExternal: ($) => {
-      if ($.props.locked || $.props.doc.dirty) return $.model;
-      return $.emit(RawConfigEvent.RequestedImportExternal());
-    },
+    ClickedImportExternal: ($) =>
+      $.props.locked || $.props.doc.dirty
+        ? $.model
+        : $.emit(RawConfigEvent.RequestedImportExternal()),
     ClickedReset: ($) => $.emit(RawConfigEvent.RequestedDiscardRawConfig()),
     ClickedSave: ($) => $.emit(RawConfigEvent.RequestedSaveRawConfig()),
   },
@@ -449,8 +459,7 @@ export const RawConfigView = Html.component({
     const t = translator(props.locale);
     const fieldId = 'raw-config-editor';
     const currentRawText = Redacted.value(props.doc.text);
-    const savedRawText = Redacted.value(props.savedConfigText);
-    const current: Feedback = currentFeedbackFor(model.feedback, currentRawText);
+    const current = currentFeedbackFor(model.feedback, currentRawText);
     // Native Save stays authoritative; this only blocks a flagged or not-yet-checked draft.
     const saveReady = current.kind === 'ok' || current.kind === 'unavailable';
     const invalid = current.kind === 'issue';
@@ -459,164 +468,138 @@ export const RawConfigView = Html.component({
         ? formatImportNotice(props.lastImport.count)
         : null;
     const issueLine = current.kind === 'issue' ? (current.at?.line ?? null) : null;
+    const secBtn = (label: string, disabled: boolean, msg: typeof RawConfigMessage.Type) =>
+      button(h, 'secondary', 'xl').disabled(disabled).on('click', msg).children(label);
 
-    return h.section.class('panel raw-panel').children(
+    return h.section.class(`${PANEL_CLASSES} raw-panel`).children(
       h.button
-        .attr('type', 'button')
-        .class('raw-heading')
-        .attr('aria-expanded', String(props.rawOpen))
-        .on('click', () => RawConfigMessage.ToggledRawOpen())
+        .attrs({ type: 'button', 'aria-expanded': String(props.rawOpen) })
+        .class(
+          'raw-heading group/raw flex w-full cursor-pointer items-center gap-3 rounded-mac-group border-0 bg-transparent px-5 py-4 text-left text-mac-label-secondary transition-[background-color,color] duration-120 select-none hover:bg-mac-fill-quaternary focus-visible:mac-focus-ring',
+        )
+        .on('click', RawConfigMessage.ToggledRawOpen())
         .children(
-          h.span.children(
-            h.strong.children(t('raw.title')),
-            h.small.children(t('raw.subtitle', { filename: props.filename })),
+          h.span
+            .class('flex-1')
+            .children(
+              h.strong
+                .class('block text-[15px] font-semibold text-mac-label')
+                .children(t('raw.title')),
+              h.small
+                .class('mt-0.5 block text-[12px]')
+                .children(t('raw.subtitle', { filename: props.filename })),
+            ),
+          icon(
+            h,
+            'chevronRight',
+            'size-4 shrink-0 transition-transform duration-160 group-aria-expanded/raw:rotate-90',
           ),
-          iconChevronRight(h, 'size-4 raw-chevron'),
         ),
-      props.rawOpen
-        ? h.div.class('raw-body').children(
+      props.rawOpen &&
+        h.div.class('border-t border-mac-separator px-5 pb-5').children(
+          h.div
+            .key('raw-toolbar')
+            .class('mt-3 mb-2 flex items-center justify-between gap-2')
+            .children(
+              h.p
+                .class(
+                  'm-0 font-mono text-[12px] wrap-anywhere text-mac-label-secondary tabular-nums select-text',
+                )
+                .children(props.configPath),
+              button(h, 'ghost', 'icon')
+                .attrs({
+                  'aria-label': 'Schema reference',
+                  'aria-expanded': String(model.schemaOpen),
+                })
+                .on('click', RawConfigMessage.ToggledSchemaOpen())
+                .children(icon(h, 'circleHelp', 'size-[15px]')),
+            ),
+          model.schemaOpen &&
             h.div
-              .key('raw-toolbar')
-              .class('mt-3 mb-2 flex items-center justify-between gap-2')
+              .key('raw-schema-popover')
+              .class(
+                'schema-popover mb-3 rounded-mac-item border border-mac-border bg-mac-group px-3 py-2.5',
+              )
               .children(
                 h.p
-                  .class('mono config-path m-0 text-[12px] text-mac-label-secondary')
-                  .children(props.configPath),
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'ghost')
-                  .attr('data-size', 'icon')
-                  .class(buttonClasses('ghost', 'icon'))
-                  .attr('aria-label', 'Schema reference')
-                  .attr('aria-expanded', String(model.schemaOpen))
-                  .on('click', () => RawConfigMessage.ToggledSchemaOpen())
-                  .children(iconCircleHelp(h, 'size-[15px]')),
-              ),
-            model.schemaOpen
-              ? h.div
-                  .key('raw-schema-popover')
-                  .class('schema-popover')
+                  .class('m-0 mb-1.5 text-[12px] text-mac-label-secondary')
                   .children(
-                    h.p
-                      .class('m-0 mb-1.5 text-[12px] text-mac-label-secondary')
-                      .children(
-                        t('raw.intro'),
-                        ' ',
-                        props.format === 'jsonc' ? t('raw.jsonc') : t('raw.json'),
-                      ),
-                    h.pre
-                      .class('mono m-0 overflow-x-auto text-[11px] leading-[1.5]')
-                      .children(SCHEMA_EXAMPLE),
-                  )
-              : null,
-            h.div
-              .key('raw-editor-field')
-              .class('field')
-              .children(
-                h.span
-                  .attr('id', `${fieldId}-label`)
-                  .class(
-                    'flex items-center text-mac-body leading-none font-semibold text-mac-label select-none',
-                  )
-                  .children(props.filename),
-                h.div
-                  .key('raw-code-editor')
-                  .class(invalid ? 'raw-code-editor raw-code-editor-error' : 'raw-code-editor')
-                  .onMount(
-                    AttachCodeMirror({
-                      text: props.doc.text,
-                      revision: props.doc.revision,
-                      dirty: props.doc.dirty,
-                      locked: props.locked,
-                      invalid,
-                      fieldId,
-                      jumpSeq: model.jumpSeq,
-                      jumpLine: model.jumpLine,
-                    }).pipe(Mount.map((text) => RawConfigMessage.EditorTextChanged({ text }))),
+                    t('raw.intro'),
+                    ' ',
+                    t(props.format === 'jsonc' ? 'raw.jsonc' : 'raw.json'),
                   ),
-                h.div.class('flex flex-wrap items-center justify-between gap-2').children(
-                  h.small
-                    .attr('id', `${fieldId}-feedback`)
-                    .class(
-                      current.kind === 'issue' ? 'raw-feedback raw-feedback-error' : 'raw-feedback',
-                    )
-                    .attr('role', 'status')
-                    .children(importNotice ?? feedbackText(current, t)),
-                  issueLine !== null
-                    ? h.button
-                        .attr('type', 'button')
-                        .attr('data-slot', 'button')
-                        .attr('data-variant', 'link')
-                        .attr('data-size', 'xl')
-                        .class(buttonClasses('link', 'xl'))
-                        .on('click', () => RawConfigMessage.ClickedJumpToLine({ line: issueLine }))
-                        .children(`Line ${issueLine}`)
-                    : null,
+                h.pre
+                  .class(
+                    'm-0 overflow-x-auto font-mono text-[11px] leading-[1.5] tabular-nums select-text',
+                  )
+                  .children(SCHEMA_EXAMPLE),
+              ),
+          h.div
+            .key('raw-editor-field')
+            .class('mb-3.5 flex min-w-0 flex-col gap-2 last:mb-0')
+            .children(
+              h.span
+                .attr('id', `${fieldId}-label`)
+                .class(
+                  'flex items-center text-mac-body leading-none font-semibold text-mac-label select-none',
+                )
+                .children(props.filename),
+              h.div
+                .key('raw-code-editor')
+                .class(invalid ? 'raw-code-editor raw-code-editor-error' : 'raw-code-editor')
+                .onMount(
+                  AttachCodeMirror({
+                    text: props.doc.text,
+                    revision: props.doc.revision,
+                    dirty: props.doc.dirty,
+                    locked: props.locked,
+                    invalid,
+                    fieldId,
+                    jumpSeq: model.jumpSeq,
+                    jumpLine: model.jumpLine,
+                  }).pipe(Mount.map((text) => RawConfigMessage.EditorTextChanged({ text }))),
                 ),
+              h.div.class('flex flex-wrap items-center justify-between gap-2').children(
+                h.small
+                  .attrs({ id: `${fieldId}-feedback`, role: 'status' })
+                  .class(
+                    `text-[12px] leading-[1.5] font-normal select-text ${invalid ? 'text-mac-red-ink' : 'text-mac-label-secondary'}`,
+                  )
+                  .children(importNotice ?? feedbackText(current, t)),
+                issueLine !== null &&
+                  button(h, 'link', 'xl')
+                    .on('click', () => RawConfigMessage.ClickedJumpToLine({ line: issueLine }))
+                    .children(`Line ${issueLine}`),
               ),
-            h.div
-              .key('raw-actions')
-              .class('raw-actions')
-              .children(
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'secondary')
-                  .attr('data-size', 'xl')
-                  .class(buttonClasses('secondary', 'xl'))
-                  .disabled(props.locked)
-                  .on('click', () => RawConfigMessage.ClickedRevealConfig())
-                  .children(t('raw.showInFinder')),
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'secondary')
-                  .attr('data-size', 'xl')
-                  .class(buttonClasses('secondary', 'xl'))
-                  .disabled(props.locked)
-                  .on('click', () => RawConfigMessage.ClickedOpenConfigInEditor())
-                  .children('Open in External Editor'),
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'secondary')
-                  .attr('data-size', 'xl')
-                  .class(buttonClasses('secondary', 'xl'))
-                  .disabled(props.locked || props.doc.dirty)
-                  .on('click', () => RawConfigMessage.ClickedImportExternal())
-                  .children('Import from Claude / Cursor'),
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'secondary')
-                  .attr('data-size', 'xl')
-                  .class(buttonClasses('secondary', 'xl'))
-                  .disabled(props.locked)
-                  .on('click', () => RawConfigMessage.ClickedFormat())
-                  .children(t('raw.format')),
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'secondary')
-                  .attr('data-size', 'xl')
-                  .class(buttonClasses('secondary', 'xl'))
-                  .disabled(props.locked || currentRawText === savedRawText)
-                  .on('click', () => RawConfigMessage.ClickedReset())
-                  .children(t('raw.reset')),
-                h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'default')
-                  .attr('data-size', 'xl')
-                  .attr('aria-describedby', `${fieldId}-feedback`)
-                  .class(buttonClasses('default', 'xl'))
-                  .disabled(props.locked || !props.doc.dirty || !saveReady)
-                  .on('click', () => RawConfigMessage.ClickedSave())
-                  .children(t('raw.save', { filename: props.filename })),
+            ),
+          h.div
+            .key('raw-actions')
+            .class('flex flex-wrap gap-2')
+            .children(
+              secBtn(t('raw.showInFinder'), props.locked, RawConfigMessage.ClickedRevealConfig()),
+              secBtn(
+                'Open in External Editor',
+                props.locked,
+                RawConfigMessage.ClickedOpenConfigInEditor(),
               ),
-          )
-        : null,
+              secBtn(
+                'Import from Claude / Cursor',
+                props.locked || props.doc.dirty,
+                RawConfigMessage.ClickedImportExternal(),
+              ),
+              secBtn(t('raw.format'), props.locked, RawConfigMessage.ClickedFormat()),
+              secBtn(
+                t('raw.reset'),
+                props.locked || currentRawText === Redacted.value(props.savedConfigText),
+                RawConfigMessage.ClickedReset(),
+              ),
+              button(h, 'default', 'xl')
+                .attr('aria-describedby', `${fieldId}-feedback`)
+                .disabled(props.locked || !props.doc.dirty || !saveReady)
+                .on('click', RawConfigMessage.ClickedSave())
+                .children(t('raw.save', { filename: props.filename })),
+            ),
+        ),
     );
   },
 });

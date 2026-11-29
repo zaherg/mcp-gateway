@@ -25,8 +25,7 @@ import {
   GatewayMutation,
 } from '@mcp-gateway/mainview/effect-settings/services';
 import { translator } from '@mcp-gateway/shared/i18n';
-import type { AppSnapshot } from '@mcp-gateway/shared/rpc';
-import type { ConfigFile } from '@mcp-gateway/shared/types';
+import type { AppSnapshot, ConfigFile } from '@mcp-gateway/shared/types';
 
 const t = translator('en_US');
 

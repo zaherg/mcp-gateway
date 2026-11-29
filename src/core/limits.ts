@@ -7,6 +7,7 @@ import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
 export const MAX_BACKEND_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_SSE_EVENT_BYTES = MAX_BACKEND_MESSAGE_BYTES;
 export const REQUEST_BODY_TIMEOUT_MS = 30_000;
+export const MAX_BACKEND_CALLS = 16;
 
 export interface JsonRpcErrorBody {
   readonly code: number;
@@ -16,12 +17,12 @@ export interface JsonRpcErrorBody {
 export const writeJsonRpcError = (
   res: ServerResponse,
   status: number,
-  error: JsonRpcErrorBody,
+  { code, message }: JsonRpcErrorBody,
   id: string | number | null = null,
 ) => {
   if (res.headersSent || res.destroyed) return;
   const payload = Buffer.from(
-    JSON.stringify({ jsonrpc: '2.0', id, error: { code: error.code, message: error.message } }),
+    JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }),
     'utf8',
   );
   res.statusCode = status;
@@ -31,9 +32,9 @@ export const writeJsonRpcError = (
 };
 
 export class BackendOutputLimitError extends Error {
+  override readonly name = 'BackendOutputLimitError';
   constructor() {
     super('Backend message exceeds the 4 MiB limit.');
-    this.name = 'BackendOutputLimitError';
   }
 }
 
@@ -47,11 +48,19 @@ export const readBackendLines = (
   let buffer = Buffer.alloc(0);
   let length = 0;
   let failed = false;
+  const stop = (error: unknown) => {
+    if (failed) return;
+    failed = true;
+    stdout.off('data', data);
+    stdout.pause();
+    buffer = Buffer.alloc(0);
+    length = 0;
+    fail(error instanceof Error ? error : new Error('Backend output failed.'));
+  };
   const data = (chunk: Buffer) => {
     if (failed) return;
     try {
-      let start = 0;
-      while (start < chunk.length) {
+      for (let start = 0; start < chunk.length; ) {
         const newline = chunk.indexOf(10, start);
         const end = newline < 0 ? chunk.length : newline;
         const size = length + end - start;
@@ -74,22 +83,11 @@ export const readBackendLines = (
       const held = output();
       if (held && !stdout.isPaused()) {
         stdout.pause();
-        void held.then(() => {
-          if (!failed) stdout.resume();
-        }, stop);
+        void held.then(() => !failed && stdout.resume(), stop);
       }
     } catch (error) {
       stop(error);
     }
-  };
-  const stop = (error: unknown) => {
-    if (failed) return;
-    failed = true;
-    stdout.off('data', data);
-    stdout.pause();
-    buffer = Buffer.alloc(0);
-    length = 0;
-    fail(error instanceof Error ? error : new Error('Backend output failed.'));
   };
   stdout.on('data', data);
   stdout.once('close', () => {
@@ -97,31 +95,6 @@ export const readBackendLines = (
   });
 };
 
-/** SSE fields share one event budget; CR/LF framing does not count toward it. */
-class BackendEventBudget {
-  private bytes = 0;
-  private lineBytes = 0;
-  private afterCR = false;
-
-  push(chunk: Uint8Array) {
-    for (const byte of chunk) {
-      if (this.afterCR && byte === 10) {
-        this.afterCR = false;
-        continue;
-      }
-      this.afterCR = byte === 13;
-      if (byte === 10 || byte === 13) {
-        if (this.lineBytes === 0) this.bytes = 0;
-        this.lineBytes = 0;
-      } else {
-        this.lineBytes++;
-        if (++this.bytes > MAX_SSE_EVENT_BYTES) throw new BackendOutputLimitError();
-      }
-    }
-  }
-}
-
-/** Guard decoded HTTP body bytes before the SDK can collect JSON or SSE fields. */
 export const boundedBackendResponse = (
   response: Response,
   onLimit?: (error: BackendOutputLimitError) => void,
@@ -129,10 +102,39 @@ export const boundedBackendResponse = (
   if (!response.body) return response;
   const reader = response.body.getReader();
   const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-  // The legacy SDK collects unsuccessful responses with text(), even when labeled SSE.
-  const events = response.ok && type === 'text/event-stream' ? new BackendEventBudget() : undefined;
+  const isSse = response.ok && type === 'text/event-stream';
   let bytes = 0;
+  let lineBytes = 0;
+  let afterCR = false;
   let cancelled = false;
+  const trackChunk = (chunk: Uint8Array) => {
+    if (!isSse) {
+      bytes += chunk.byteLength;
+      if (bytes > MAX_BACKEND_MESSAGE_BYTES) throw new BackendOutputLimitError();
+      return;
+    }
+    for (const byte of chunk) {
+      if (afterCR && byte === 10) {
+        afterCR = false;
+        continue;
+      }
+      afterCR = byte === 13;
+      if (byte === 10 || byte === 13) {
+        if (lineBytes === 0) bytes = 0;
+        lineBytes = 0;
+      } else {
+        lineBytes++;
+        if (++bytes > MAX_SSE_EVENT_BYTES) throw new BackendOutputLimitError();
+      }
+    }
+  };
+  const cancelReader = async (reason: unknown) => {
+    try {
+      await reader.cancel(reason);
+    } finally {
+      reader.releaseLock();
+    }
+  };
   const body = new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
@@ -141,23 +143,16 @@ export const boundedBackendResponse = (
           if (cancelled) return;
           if (next.done) {
             reader.releaseLock();
-            controller.close();
-            return;
+            return controller.close();
           }
-          if (events) events.push(next.value);
-          else {
-            bytes += next.value.byteLength;
-            if (bytes > MAX_BACKEND_MESSAGE_BYTES) throw new BackendOutputLimitError();
-          }
+          trackChunk(next.value);
           controller.enqueue(next.value);
         } catch (error) {
           let reported = error;
           try {
-            await reader.cancel(error);
+            await cancelReader(error);
           } catch (cleanup) {
             reported = new AggregateError([error, cleanup], 'Backend response cleanup failed.');
-          } finally {
-            reader.releaseLock();
           }
           if (!cancelled) {
             controller.error(reported);
@@ -167,40 +162,20 @@ export const boundedBackendResponse = (
       },
       async cancel(reason) {
         cancelled = true;
-        try {
-          await reader.cancel(reason);
-        } finally {
-          reader.releaseLock();
-        }
+        await cancelReader(reason);
       },
     },
     { highWaterMark: 0 },
   );
-  const bounded = new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
+  const { status, statusText, headers, url, redirected } = response;
+  return Object.defineProperties(new Response(body, { status, statusText, headers }), {
+    url: { value: url },
+    redirected: { value: redirected },
   });
-  Object.defineProperties(bounded, {
-    url: { value: response.url },
-    redirected: { value: response.redirected },
-  });
-  return bounded;
 };
-// A shared budget for client requests whose backend work has not ended.
-//
-// Separate from HTTP request admission and from backend resource ownership: a
-// stateless request's call continues after its response stream closes, so its
-// slot stays charged until the backend replies or the owned request cleanup
-// completes. Neither a disconnect nor a cleanup deadline proves that work has ended.
-export const MAX_BACKEND_CALLS = 16;
 
-/** Opaque identity for one request's backend work. */
 export type WorkOwner = object;
 
-// Application error codes start at 1001, outside JSON-RPC's and the base spec's
-// reserved server-error range (-32000..-32019).
-/** Fixed sanitized refusal for a validated transport that already owns the response. */
 export const BACKEND_CAPACITY_ERROR = {
   code: 1001,
   message: 'Backend work capacity is exhausted. Retry when outstanding calls finish.',
@@ -208,38 +183,23 @@ export const BACKEND_CAPACITY_ERROR = {
 
 export class BackendCalls {
   private used = 0;
-  private readonly owned = new Map<WorkOwner, Map<string | number, true>>();
-
+  private readonly owned = new Map<WorkOwner, Set<string | number>>();
   constructor(private readonly limit = MAX_BACKEND_CALLS) {}
+  owner = () => Object.freeze({});
+  holds = (owner: WorkOwner, id: string | number) => this.owned.get(owner)?.has(id) === true;
 
-  /** A fresh ownership identity; never reused after its cleanup. */
-  owner() {
-    return Object.freeze({});
-  }
-
-  /** Whether this owner already holds a reservation for the exact id. */
-  holds(owner: WorkOwner, id: string | number) {
-    return this.owned.get(owner)?.has(id) === true;
-  }
-
-  /**
-   * Charge one in-flight request. A duplicate id is refused rather than
-   * charged twice; callers must not dispatch it a second time.
-   */
   admit(owner: WorkOwner, id: string | number) {
     let calls = this.owned.get(owner);
-    if (calls?.has(id)) return false;
-    if (this.used >= this.limit) return false;
+    if (calls?.has(id) || this.used >= this.limit) return false;
     if (!calls) {
-      calls = new Map();
+      calls = new Set();
       this.owned.set(owner, calls);
     }
-    calls.set(id, true);
+    calls.add(id);
     this.used++;
     return true;
   }
 
-  /** Release a call this owner was charged for; unknown ids release nothing. */
   settle(owner: WorkOwner, id: string | number) {
     const calls = this.owned.get(owner);
     if (!calls?.delete(id)) return false;
@@ -248,7 +208,6 @@ export class BackendCalls {
     return true;
   }
 
-  /** Release everything an owner still holds, only after confirmed cleanup. */
   settleOwner(owner: WorkOwner) {
     const calls = this.owned.get(owner);
     if (!calls) return 0;
@@ -258,23 +217,21 @@ export class BackendCalls {
   }
 }
 
-/**
- * Run `release` only when the owned cleanup fulfilled. A rejected cleanup is
- * unconfirmed and keeps its work charged for a retry.
- */
 export const releaseAfterCleanup = async <T>(cleanup: Promise<T>, release: () => void) => {
   const value = await cleanup;
   release();
   return value;
 };
-// Shared by every endpoint. A reservation lasts until its process group or
-// upstream transport has finished cleanup.
+
+export interface ResourceLease {
+  release(): void;
+}
+
 export class ResourceAdmission {
   private used = 0;
-
   constructor(private readonly limit: number) {}
 
-  acquire() {
+  acquire(): ResourceLease | undefined {
     if (this.used >= this.limit) return undefined;
     this.used++;
     let released = false;
@@ -288,17 +245,12 @@ export class ResourceAdmission {
   }
 }
 
-export interface ResourceLease {
-  release(): void;
-}
-
 export class RequestBodyError extends Error {
   constructor(readonly status: 400 | 413 | 415) {
     super('Invalid MCP request body');
   }
 }
 
-/** One bounded read. The caller owns the deadline and aborts on response/endpoint closure. */
 export const readRequestBody = async (
   request: IncomingMessage,
   limit: number,
@@ -310,7 +262,7 @@ export const readRequestBody = async (
       mime.essence !== 'application/json' ||
       (mime.params.get('charset') ?? 'utf-8').toLowerCase() !== 'utf-8'
     )
-      throw new Error('Unsupported media type');
+      throw new Error();
   } catch {
     throw new RequestBodyError(415);
   }
@@ -320,10 +272,7 @@ export const readRequestBody = async (
     let length = 0;
     const cleanup = () => {
       bodySignal.removeEventListener('abort', aborted);
-      request.off('data', data);
-      request.off('end', end);
-      request.off('error', failed);
-      request.off('close', aborted);
+      request.off('data', data).off('end', end).off('error', failed).off('close', aborted);
     };
     const failed = (error: unknown) => {
       cleanup();
@@ -332,25 +281,16 @@ export const readRequestBody = async (
     const aborted = () => failed(new RequestBodyError(400));
     const data = (chunk: Buffer) => {
       length += chunk.length;
-      if (length > limit) {
-        failed(new RequestBodyError(413));
-        return;
-      }
+      if (length > limit) return failed(new RequestBodyError(413));
       chunks.push(chunk);
     };
     const end = () => {
       cleanup();
       resolve(Buffer.concat(chunks, length));
     };
-    if (bodySignal.aborted || request.destroyed) {
-      aborted();
-      return;
-    }
+    if (bodySignal.aborted || request.destroyed) return aborted();
     bodySignal.addEventListener('abort', aborted, { once: true });
-    request.on('data', data);
-    request.once('end', end);
-    request.once('error', failed);
-    request.once('close', aborted);
+    request.on('data', data).once('end', end).once('error', failed).once('close', aborted);
   });
   let body: unknown;
   try {

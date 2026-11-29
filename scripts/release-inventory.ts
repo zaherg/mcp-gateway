@@ -3,14 +3,14 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir, readlink } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 
-interface BundleInventoryEntry {
+type BundleInventoryEntry = {
   path: string;
   type: 'directory' | 'file' | 'symlink';
   mode: number;
   size: number;
   sha256?: string;
   link?: string;
-}
+};
 
 export const inventoryBundle = async (rootPath: string, signal?: AbortSignal) => {
   const root = resolve(rootPath);
@@ -23,10 +23,14 @@ export const inventoryBundle = async (rootPath: string, signal?: AbortSignal) =>
     const info = await lstat(path);
     const entryPath = relative(root, path) || '.';
     const mode = info.mode & 0o7777;
-    if (info.isSymbolicLink()) {
-      entries.push({ path: entryPath, type: 'symlink', mode, size: 0, link: await readlink(path) });
-      return;
-    }
+    if (info.isSymbolicLink())
+      return entries.push({
+        path: entryPath,
+        type: 'symlink',
+        mode,
+        size: 0,
+        link: await readlink(path),
+      });
     if (info.isDirectory()) {
       entries.push({ path: entryPath, type: 'directory', mode, size: 0 });
       for (const name of (await readdir(path)).sort()) await visit(join(path, name));
@@ -62,9 +66,11 @@ export const inventoryBundle = async (rootPath: string, signal?: AbortSignal) =>
     }
   };
   await visit(root);
-  entries.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return entries;
 };
+
+const ENTRY_FIELDS = ['type', 'mode', 'size', 'sha256', 'link'] as const;
 
 export const compareBundleInventories = (
   expected: BundleInventoryEntry[],
@@ -72,28 +78,18 @@ export const compareBundleInventories = (
   labels = { expected: 'expected', actual: 'actual' },
 ) => {
   const differences: string[] = [];
-  const expectedByPath = new Map(expected.map((entry) => [entry.path, entry]));
-  const actualByPath = new Map(actual.map((entry) => [entry.path, entry]));
-  for (const path of new Set([...expectedByPath.keys(), ...actualByPath.keys()])) {
-    const left = expectedByPath.get(path);
-    const right = actualByPath.get(path);
-    if (!left || !right) {
+  const leftMap = new Map(expected.map((e) => [e.path, e]));
+  const rightMap = new Map(actual.map((e) => [e.path, e]));
+  for (const path of new Set([...leftMap.keys(), ...rightMap.keys()])) {
+    const left = leftMap.get(path);
+    const right = rightMap.get(path);
+    if (!left || !right)
       differences.push(`${path} missing from ${left ? labels.actual : labels.expected}`);
-      continue;
-    }
-    if (
-      left.type !== right.type ||
-      left.mode !== right.mode ||
-      left.size !== right.size ||
-      left.sha256 !== right.sha256 ||
-      left.link !== right.link
-    )
-      differences.push(`${path} differs`);
+    else if (ENTRY_FIELDS.some((k) => left[k] !== right[k])) differences.push(`${path} differs`);
   }
   if (differences.length > 0)
     throw new Error(`Bundle inventories differ: ${differences.slice(0, 8).join(', ')}`);
 };
 
-export const inventoryDigest = (entries: BundleInventoryEntry[]) => {
-  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
-};
+export const inventoryDigest = (entries: BundleInventoryEntry[]) =>
+  createHash('sha256').update(JSON.stringify(entries)).digest('hex');

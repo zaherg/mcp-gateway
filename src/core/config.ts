@@ -27,7 +27,6 @@ import {
   hasUnmigratedSecretLiterals,
   isRecord,
   MAX_CONFIG_BYTES,
-  parseConfigDocument,
   parseConfigTree,
   SAFE_NAME,
 } from '@mcp-gateway/shared/config-document';
@@ -39,34 +38,31 @@ import type {
   StdioServerConfig,
 } from '@mcp-gateway/shared/types';
 
-export { hasUnmigratedSecretLiterals } from '@mcp-gateway/shared/config-document';
-
 const LOCK_EX_NB = 6;
 const libSystem = dlopen('libSystem.B.dylib', {
   flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
 });
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
-
 const AMBIGUOUS_CONFIG = 'Both configuration files exist; keep only one and reopen the app.';
 const StringMap = ownRecord(z.string());
+const sharedServerFields = {
+  disabled: z.boolean().exactOptional(),
+  legacyProtocol: z.boolean().exactOptional(),
+  token: z.string().exactOptional(),
+  tokenRef: z.string().exactOptional(),
+};
 const StdioSchema = z.strictObject({
   command: z.string(),
   args: z.array(z.string()).exactOptional(),
   env: StringMap.exactOptional(),
   cwd: z.string().exactOptional(),
-  disabled: z.boolean().exactOptional(),
-  legacyProtocol: z.boolean().exactOptional(),
-  token: z.string().exactOptional(),
-  tokenRef: z.string().exactOptional(),
+  ...sharedServerFields,
 });
 const HttpSchema = z.strictObject({
   url: z.string(),
   headers: StringMap.exactOptional(),
-  disabled: z.boolean().exactOptional(),
-  legacyProtocol: z.boolean().exactOptional(),
-  token: z.string().exactOptional(),
-  tokenRef: z.string().exactOptional(),
+  ...sharedServerFields,
 });
 const ConfigSchema = z.strictObject({
   gateway: z.strictObject({
@@ -81,32 +77,24 @@ const ConfigSchema = z.strictObject({
   }),
   mcpServers: ownRecord(z.union([StdioSchema, HttpSchema])),
 });
+const KNOWN_SHAPES = [ConfigSchema, ConfigSchema.shape.gateway, StdioSchema, HttpSchema];
 
-const invalid: (message?: string) => never = (
-  message = 'Configuration does not match the supported schema.',
-) => {
+export const BLOCKED_UPSTREAM_HEADER =
+  /^(host|connection|content-length|transfer-encoding|upgrade|proxy-.*|mcp-session-id)$/i;
+export const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function invalid(message = 'Configuration does not match the supported schema.'): never {
   throw failure('InvalidConfig', message);
-};
+}
 
 /** Whether a URL hostname targets link-local (169.254.0.0/16, fe80::/10) or unspecified (0.0.0.0/8). */
 export const isDisallowedUpstreamUrl = (url: URL) => {
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   const v4 = ipv4Number(host);
-  if (v4 !== null) {
-    return isLinkLocalIpv4(v4) || (v4 & 0xff000000) >>> 0 === 0;
-  }
+  if (v4 !== null) return isLinkLocalIpv4(v4) || (v4 & 0xff000000) >>> 0 === 0;
   return /^fe[89ab][0-9a-f]:/i.test(host) || host === '::';
 };
 
-const UNKNOWN_PROPERTY = 'An unknown property is present; remove or rename it.';
-const MISSING_PROPERTY = 'A required property is missing.';
-const WRONG_PROPERTY = 'A property has the wrong type or value.';
-const ROOT_OBJECT = 'The configuration must be a JSON object.';
-const SERVER_ENTRY = 'A server entry must be an object with supported fields.';
-const SERVER_TRANSPORT = 'A server entry must use either command fields or URL fields, not both.';
-const SERVERS_OBJECT = 'Servers must be an object with one entry per server.';
-
-/** Whether the parsed document has an entry at `path`; JSON cannot hold `undefined`. */
 const pathExists = (value: unknown, path: JSONPath) => {
   let current = value;
   for (const segment of path) {
@@ -114,110 +102,88 @@ const pathExists = (value: unknown, path: JSONPath) => {
     if (typeof segment === 'number') {
       if (!Array.isArray(current) || segment >= current.length) return false;
       current = current[segment];
-      continue;
+    } else {
+      if (!Object.hasOwn(current, segment)) return false;
+      current = (current as Record<string, unknown>)[segment];
     }
-    // Own properties only: a parsed configuration carries no inherited keys.
-    if (!Object.hasOwn(current, segment)) return false;
-    current = (current as Record<string, unknown>)[segment];
   }
   return true;
 };
 
-const isUnrecognizedKeys = (issue: z.core.$ZodIssue): issue is z.core.$ZodIssueUnrecognizedKeys =>
-  issue.code === 'unrecognized_keys';
-
-const issuePath = (issue: z.core.$ZodIssue, base: JSONPath) => {
-  const path: JSONPath = [...base];
-  for (const segment of issue.path) {
-    if (typeof segment !== 'string' && typeof segment !== 'number') return null;
-    path.push(segment);
-  }
-  return path;
-};
-
 const describeIssue = (issue: z.core.$ZodIssue, base: JSONPath, root: unknown) => {
-  const path = issuePath(issue, base);
-  if (!path) return null;
-  if (path.length === 0 && issue.code === 'invalid_type') return { message: ROOT_OBJECT, path };
-  if (isUnrecognizedKeys(issue)) {
+  if (
+    !issue.path.every((s): s is string | number => typeof s === 'string' || typeof s === 'number')
+  )
+    return null;
+  const path: JSONPath = [...base, ...issue.path];
+  if (path.length === 0 && issue.code === 'invalid_type')
+    return { message: 'The configuration must be a JSON object.', path };
+  if (issue.code === 'unrecognized_keys') {
     const key = issue.keys[0];
-    if (key === undefined) return null;
-    return { message: UNKNOWN_PROPERTY, path: [...path, key], key: true };
+    return key === undefined
+      ? null
+      : {
+          message: 'An unknown property is present; remove or rename it.',
+          path: [...path, key],
+          key: true,
+        };
   }
-  // Only schema-owned field names may appear in diagnostics, never arbitrary input keys.
   if (!pathExists(root, path)) {
     const key = path.at(-1);
-    const known =
-      typeof key === 'string' &&
-      [ConfigSchema, ConfigSchema.shape.gateway, StdioSchema, HttpSchema].some((schema) =>
-        Object.hasOwn(schema.shape, key),
-      );
+    const known = typeof key === 'string' && KNOWN_SHAPES.some((s) => Object.hasOwn(s.shape, key));
     return {
-      message: known ? `The "${key}" property is required.` : MISSING_PROPERTY,
+      message: known ? `The "${key}" property is required.` : 'A required property is missing.',
       path: path.slice(0, -1),
     };
   }
-  return { message: WRONG_PROPERTY, path };
+  return { message: 'A property has the wrong type or value.', path };
 };
 
-const preferredIssue = (issues: readonly z.core.$ZodIssue[]) => {
-  return issues.find((issue) => issue.code === 'unrecognized_keys') ?? issues[0];
-};
+const preferredIssue = (issues: readonly z.core.$ZodIssue[]) =>
+  issues.find((i) => i.code === 'unrecognized_keys') ?? issues[0];
 
-const serverIssue = (entry: unknown, path: JSONPath, root: unknown) => {
-  if (!isRecord(entry)) return { message: SERVER_ENTRY, path };
-  const http = Object.hasOwn(entry, 'url');
-  if (http && Object.hasOwn(entry, 'command')) return { message: SERVER_TRANSPORT, path };
-  const result = (http ? HttpSchema : StdioSchema).safeParse(entry);
-  if (result.success) return null;
-  const issue = preferredIssue(result.error.issues);
-  const field = issue?.path[0];
-  if (issue?.code === 'custom' && (field === 'headers' || field === 'env')) {
-    const values = entry[field];
-    if (isRecord(values)) {
-      // StringMap keeps its record-level error; locate the value using that same schema.
-      for (const [key, value] of Object.entries(values)) {
-        if (!StringMap.safeParse({ [key]: value }).success)
-          return { message: WRONG_PROPERTY, path: [...path, field, key] };
-      }
-    }
-  }
-  return issue ? describeIssue(issue, path, root) : null;
-};
-
-/** Explains a schema failure using the same schemas and rules as the authoritative parse. */
 const structureIssue = (value: unknown) => {
   const result = ConfigSchema.safeParse(value);
   if (result.success) return null;
   const issue = preferredIssue(result.error.issues);
   if (!issue) return null;
-  // ownRecord reports one record-level issue; recover the failing server entry's own path.
-  if (issue.code === 'custom' && issue.path.length === 1 && issue.path[0] === 'mcpServers') {
-    if (!pathExists(value, ['mcpServers'])) return describeIssue(issue, [], value);
-    const servers = isRecord(value) ? value.mcpServers : undefined;
-    if (!isRecord(servers)) return { message: SERVERS_OBJECT, path: ['mcpServers'] };
-    for (const [name, entry] of Object.entries(servers)) {
-      const found = serverIssue(entry, ['mcpServers', name], value);
-      if (found) return found;
+  if (issue.code === 'custom' && issue.path[0] === 'mcpServers') {
+    if (issue.path.length === 1)
+      return !pathExists(value, ['mcpServers'])
+        ? describeIssue(issue, [], value)
+        : { message: 'Servers must be an object with one entry per server.', path: ['mcpServers'] };
+    const name = issue.path[1];
+    if (typeof name === 'string' && isRecord(value) && isRecord(value.mcpServers)) {
+      const entry = value.mcpServers[name];
+      const path: JSONPath = ['mcpServers', name];
+      if (!isRecord(entry))
+        return { message: 'A server entry must be an object with supported fields.', path };
+      const http = Object.hasOwn(entry, 'url');
+      if (http && Object.hasOwn(entry, 'command'))
+        return {
+          message: 'A server entry must use either command fields or URL fields, not both.',
+          path,
+        };
+      const sub = (http ? HttpSchema : StdioSchema).safeParse(entry);
+      const subIssue = sub.success ? undefined : preferredIssue(sub.error.issues);
+      return subIssue ? describeIssue(subIssue, path, value) : null;
     }
-    return null;
   }
   return describeIssue(issue, [], value);
 };
 
 const TOKEN_RULE = '32 to 512 printable non-space ASCII characters.';
 const TOKEN_PATTERN = /^[\x21-\x7e]{32,512}$/;
-const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
-// A lowercase UUID v4 from crypto.randomUUID(), the only IDs main creates.
+const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const KEY_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_ALLOWED_PEERS = 16;
+
 const assertToken = (token: string, message: string) => {
   if (!TOKEN_PATTERN.test(token)) invalid(message);
 };
 
 const expand = (value: string, environment: NodeJS.ProcessEnv) => {
-  const result = value.replace(new RegExp(REFERENCE, 'g'), (_match, name: string) => {
-    // Only an own entry: `${constructor}` must not resolve to an inherited Object member.
+  const result = value.replace(REFERENCE, (_match, name: string) => {
     const replacement = Object.hasOwn(environment, name) ? environment[name] : undefined;
     if (replacement === undefined) invalid('A referenced environment variable is not defined.');
     return replacement;
@@ -228,11 +194,8 @@ const expand = (value: string, environment: NodeJS.ProcessEnv) => {
 
 export const isHttpServer = (
   server: StdioServerConfig | HttpServerConfig,
-): server is HttpServerConfig => {
-  return 'url' in server;
-};
+): server is HttpServerConfig => 'url' in server;
 
-/** A slot holds a key or a reference, never both; a key is expanded and checked. */
 const checkSlot = (slot: KeySlot, map: (value: string) => string, message: string) => {
   if (slot.token !== undefined && slot.tokenRef !== undefined)
     invalid('A key cannot have both token and tokenRef; keep one.');
@@ -244,23 +207,18 @@ const checkSlot = (slot: KeySlot, map: (value: string) => string, message: strin
   }
 };
 
-const validateConfig = (value: unknown, environment: NodeJS.ProcessEnv) => {
-  let config: ConfigFile;
-  try {
-    config = ConfigSchema.parse(value);
-  } catch {
-    invalid();
-  }
-  const map = (value: string) => expand(value, environment);
-  const gateway = config.gateway;
+const validateConfig = (value: unknown, environment: NodeJS.ProcessEnv): ConfigFile => {
+  const parsed = ConfigSchema.safeParse(value);
+  if (!parsed.success) invalid();
+  const config = parsed.data;
+  const map = (text: string) => expand(text, environment);
+  const { gateway } = config;
   gateway.host = map(gateway.host);
   if (!Number.isInteger(gateway.port) || gateway.port < 1 || gateway.port > 65535)
     invalid('The listener port must be an integer from 1 to 65535.');
   if (gateway.token === undefined && gateway.tokenRef === undefined)
     invalid('The gateway needs a token or a tokenRef.');
   checkSlot(gateway, map, `The bearer token must contain ${TOKEN_RULE}`);
-  // A shared-space interface netmask is a tunnel's single address or a carrier's
-  // other customers, so it never selects clients; the ranges must be explicit.
   const host = ipv4Number(gateway.host);
   if (gateway.allowedPeers === undefined && host !== null && isSharedIpv4(host))
     invalid('A 100.64.0.0/10 address needs allowedPeers, such as ["100.64.0.0/10"].');
@@ -280,16 +238,11 @@ const validateConfig = (value: unknown, environment: NodeJS.ProcessEnv) => {
   if (Object.keys(config.mcpServers).length > 64) invalid('At most 64 servers are supported.');
   for (const [name, server] of Object.entries(config.mcpServers)) {
     if (!SAFE_NAME.test(name)) invalid('Server names must be safe URL path segments.');
-    // An explicit key is authoritative even on a disabled server; only omission inherits.
     checkSlot(server, map, `A server token must contain ${TOKEN_RULE}`);
     if (isHttpServer(server)) {
       server.url = map(server.url);
-      let url: URL;
-      try {
-        url = new URL(server.url);
-      } catch {
-        invalid('An upstream URL is invalid.');
-      }
+      const url = URL.parse(server.url);
+      if (!url) invalid('An upstream URL is invalid.');
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash)
         invalid('Upstreams require HTTP(S) URLs without userinfo or fragments.');
       if (isDisallowedUpstreamUrl(url))
@@ -300,25 +253,20 @@ const validateConfig = (value: unknown, environment: NodeJS.ProcessEnv) => {
       if (server.headers) {
         const names = new Set<string>();
         server.headers = Object.fromEntries(
-          Object.entries(server.headers).map(([header, value]) => {
-            if (names.has(header.toLowerCase()))
-              invalid('Duplicate upstream header names are not allowed.');
-            names.add(header.toLowerCase());
-            // Transport framing and destination are owned by the HTTP client.
-            if (
-              /^(host|connection|content-length|transfer-encoding|upgrade|proxy-.*|mcp-session-id)$/i.test(
-                header,
-              )
-            )
+          Object.entries(server.headers).map(([header, headerVal]) => {
+            const lower = header.toLowerCase();
+            if (names.has(lower)) invalid('Duplicate upstream header names are not allowed.');
+            names.add(lower);
+            if (BLOCKED_UPSTREAM_HEADER.test(header))
               invalid('An upstream header attempts to override transport policy.');
-            const expanded = map(value);
+            const expanded = map(headerVal);
             try {
               validateHeaderName(header);
               validateHeaderValue(header, expanded);
             } catch {
               invalid('An upstream header is invalid.');
             }
-            return [header.toLowerCase(), expanded];
+            return [lower, expanded];
           }),
         );
       }
@@ -330,60 +278,43 @@ const validateConfig = (value: unknown, environment: NodeJS.ProcessEnv) => {
         server.cwd = map(server.cwd);
         if (!isAbsolute(server.cwd)) invalid('A command working directory must be absolute.');
       }
-      if (server.env) {
-        for (const [key, value] of Object.entries(server.env)) {
-          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
-            invalid('A command environment key is invalid.');
+      if (server.env)
+        for (const [key, envVal] of Object.entries(server.env)) {
+          if (!ENV_KEY_PATTERN.test(key)) invalid('A command environment key is invalid.');
           if (isBlockedEnvironmentKey(key))
             invalid('A command environment key is not allowed for security reasons.');
-          server.env[key] = map(value);
+          server.env[key] = map(envVal);
         }
-      }
     }
   }
   return config;
 };
 
-/**
- * Shape-only parse: validates the file and expands `${NAME}` but reads no stored key, so a
- * `tokenRef` slot has no `token`. Use resolveKeys for the configuration the gateway serves.
- */
+const parseChecked = (text: string, format: ConfigFormat) => {
+  if (Buffer.byteLength(text) > MAX_CONFIG_BYTES) invalid(CONFIG_TOO_LARGE);
+  const parsed = parseConfigTree(text, format);
+  if (!parsed.ok) invalid();
+  return parsed.root;
+};
+
 export const parseConfig = (
   text: string,
   environment = process.env,
   format: ConfigFormat = 'json',
-) => {
-  if (Buffer.byteLength(text) > MAX_CONFIG_BYTES) invalid(CONFIG_TOO_LARGE);
-  let value: unknown;
-  try {
-    value = parseConfigDocument(text, format);
-  } catch {
-    invalid();
-  }
-  return validateConfig(value, environment);
-};
+) => validateConfig(getNodeValue(parseChecked(text, format)), environment);
 
-/**
- * Single-pass parse and literal-key inspection: parses the syntax tree once, extracts literal
- * key slots from the unexpanded AST, and validates the expanded configuration.
- */
 export const parseConfigWithSlots = (
   text: string,
   environment = process.env,
   format: ConfigFormat = 'json',
 ) => {
-  if (Buffer.byteLength(text) > MAX_CONFIG_BYTES) invalid(CONFIG_TOO_LARGE);
-  const parsed = parseConfigTree(text, format);
-  if (!parsed.ok) invalid();
-  const slots = literalKeySlots(parsed.root, format);
-  const file = validateConfig(getNodeValue(parsed.root), environment);
-  return { file, slots };
+  const root = parseChecked(text, format);
+  return {
+    file: validateConfig(getNodeValue(root), environment),
+    slots: literalKeySlots(root, format),
+  };
 };
 
-/**
- * Read-only dry run for the raw editor: one fixed, sanitized problem with its source range
- * where one can be located. No save, process, network, registration, or log side effect.
- */
 export const previewConfig = (
   text: string,
   environment = process.env,
@@ -397,7 +328,6 @@ export const previewConfig = (
     validateConfig(value, environment);
     return null;
   } catch (error) {
-    // Structural failures get a range; field rules already carry fixed, actionable text.
     if (!(error instanceof GatewayError)) throw error;
     const structural = structureIssue(value);
     if (!structural) return { message: error.message };
@@ -408,16 +338,14 @@ export const previewConfig = (
   }
 };
 
-/** Every stored-key ID the file references, each once. */
 export const keyRefs = (config: ConfigFile) => [
   ...new Set(
     [config.gateway, ...Object.values(config.mcpServers)].flatMap((slot) => slot.tokenRef ?? []),
   ),
 ];
 
-/** Replaces each reference with its key; `keys` holds every ID from keyRefs. Pure and synchronous. */
 export const resolveKeys = (config: ConfigFile, keys: ReadonlyMap<string, string>) => {
-  const resolve = <S extends KeySlot>(slot: S) => {
+  const resolveSlot = <S extends KeySlot>(slot: S) => {
     if (slot.tokenRef === undefined) return slot;
     const token = keys.get(slot.tokenRef);
     if (token === undefined) invalid('A referenced key was not loaded.');
@@ -426,27 +354,21 @@ export const resolveKeys = (config: ConfigFile, keys: ReadonlyMap<string, string
     delete resolved.tokenRef;
     return resolved;
   };
-  const gateway = resolve(config.gateway);
-  const { token } = gateway;
-  if (token === undefined) invalid('The gateway needs a token or a tokenRef.');
+  const gateway = resolveSlot(config.gateway);
+  if (gateway.token === undefined) invalid('The gateway needs a token or a tokenRef.');
   return {
-    gateway: { ...gateway, token },
+    gateway: { ...gateway, token: gateway.token },
     mcpServers: Object.fromEntries(
-      Object.entries(config.mcpServers).map(([name, server]) => [name, resolve(server)]),
+      Object.entries(config.mcpServers).map(([name, server]) => [name, resolveSlot(server)]),
     ),
   };
 };
 
-/** Slots whose saved configuration contains literal secrets, read from the unexpanded file or pre-parsed tree. Names only, never values. */
 export const literalKeySlots = (source: string | Node, format: ConfigFormat = 'json') => {
-  const detected = hasUnmigratedSecretLiterals(source, format);
-  return {
-    gateway: detected.gateway,
-    servers: detected.servers,
-  };
+  const { gateway, servers } = hasUnmigratedSecretLiterals(source, format);
+  return { gateway, servers };
 };
 
-/** One route's accepted credential. Callers only pass a found own server entry. */
 export const effectiveServerToken = (
   gateway: GatewayConfig['gateway'],
   server: StdioServerConfig | HttpServerConfig,
@@ -455,41 +377,30 @@ export const effectiveServerToken = (
 export const serverFingerprint = (server: StdioServerConfig | HttpServerConfig) => {
   const sorted = (values: Record<string, string> = {}) =>
     Object.fromEntries(Object.entries(values).sort(([a], [b]) => a.localeCompare(b)));
+  const common = { legacyProtocol: server.legacyProtocol === true, token: server.token };
   return JSON.stringify(
     isHttpServer(server)
-      ? {
-          url: new URL(server.url).href,
-          // parseConfig already lowercased the header names.
-          headers: sorted(server.headers),
-          legacyProtocol: server.legacyProtocol === true,
-          token: server.token,
-        }
+      ? { url: new URL(server.url).href, headers: sorted(server.headers), ...common }
       : {
           command: server.command,
           args: server.args ?? [],
           env: sorted(server.env),
           cwd: server.cwd,
-          legacyProtocol: server.legacyProtocol === true,
-          token: server.token,
+          ...common,
         },
   );
 };
 
-const newConfigText = (gateway: KeySlot & { port: number }) => {
-  return `${JSON.stringify(
+const newConfigText = (gateway: KeySlot & { port: number }) =>
+  `${JSON.stringify(
     {
-      gateway: {
-        host: '127.0.0.1',
-        ...gateway,
-        autoStart: false,
-        launchAtLogin: false,
-      },
+      gateway: { host: '127.0.0.1', ...gateway, autoStart: false, launchAtLogin: false },
       mcpServers: {},
     },
     null,
     2,
   )}\n`;
-};
+
 const SYSTEM_TMP_SYMLINKS = new Set(
   ['/tmp', '/var', '/etc', tmpdir().replace(/\/+$/, '')].filter(Boolean),
 );
@@ -500,14 +411,7 @@ const assertPlainDirectory = (stat: Stats, dirPath?: string) => {
     throw failure('UnsafeFile', 'Configuration paths must not contain symlinks.');
 };
 
-const safeParent = async (path: string) => {
-  const parent = dirname(path);
-  let current = parse(parent).root;
-  for (const part of parent.slice(current.length).split('/').filter(Boolean)) {
-    current = join(current, part);
-    assertPlainDirectory(await fs.lstat(current), current);
-  }
-  const stat = await fs.lstat(parent);
+const assertOwnerMode = (stat: Stats) => {
   if ((stat.mode & 0o022) !== 0 || (process.getuid && stat.uid !== process.getuid()))
     throw failure(
       'UnsafeFile',
@@ -515,28 +419,35 @@ const safeParent = async (path: string) => {
     );
 };
 
-export const ensureParent = async (path: string) => {
+const checkParent = async (path: string, create: boolean) => {
   const parent = dirname(path);
   let current = parse(parent).root;
+  let lastStat: Stats | undefined;
   for (const part of parent.slice(current.length).split('/').filter(Boolean)) {
+    const prev = current;
+    const prevStat = lastStat;
     current = join(current, part);
     let stat: Stats;
     try {
       stat = await fs.lstat(current);
     } catch (error) {
-      if (!missing(error)) throw error;
-      await safeParent(current);
+      if (!create || !missing(error)) throw error;
+      assertOwnerMode(prevStat ?? (await fs.lstat(prev)));
       try {
         await fs.mkdir(current, { mode: 0o700 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError;
       }
       stat = await fs.lstat(current);
     }
     assertPlainDirectory(stat, current);
+    lastStat = stat;
   }
-  await safeParent(path);
+  assertOwnerMode(lastStat ?? (await fs.lstat(parent)));
 };
+
+export const ensureParent = (path: string) => checkParent(path, true);
+const safeParent = (path: string) => checkParent(path, false);
 
 export interface ConfigDocument {
   text: string;
@@ -553,30 +464,22 @@ const guarded = async <A>(work: () => Promise<A>) => {
   }
 };
 
+const isOwnerOnlyFile = (stat: Stats) =>
+  stat.isFile() && (stat.mode & 0o077) === 0 && (!process.getuid || stat.uid === process.getuid());
+
 const safeFile = (stat: Stats) => {
-  // replace() publishes a new file with link() then unlink(); a crash between them leaves
-  // the hidden temporary name as a second link.
   if (stat.isFile() && stat.nlink === 2)
     throw failure(
       'UnsafeFile',
       'The configuration file has a second hard link. If the app stopped while creating it, delete the hidden .mcp.json.<id>.tmp or .mcp.jsonc.<id>.tmp file in the same folder, then reopen the app.',
     );
-  if (
-    !stat.isFile() ||
-    stat.nlink !== 1 ||
-    (stat.mode & 0o077) !== 0 ||
-    (process.getuid && stat.uid !== process.getuid())
-  )
+  if (!isOwnerOnlyFile(stat) || stat.nlink !== 1)
     throw failure(
       'UnsafeFile',
       'The configuration must be an owner-only regular file with no hard links.',
     );
 };
 
-/**
- * Descriptor-verified private file read (`O_NOFOLLOW` + `fstat`), eliminating pre-open
- * `lstat` -> `readFile` TOCTOU windows.
- */
 export const readPrivateText = async (path: string, maxBytes = MAX_CONFIG_BYTES) => {
   await safeParent(path);
   let handle: fs.FileHandle;
@@ -607,24 +510,21 @@ export const readPrivateText = async (path: string, maxBytes = MAX_CONFIG_BYTES)
     )
       throw failure('ConfigIO', 'The configuration changed during access.');
     const bytes = buffer.subarray(0, length);
-    let text: string;
     try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), bytes };
     } catch {
       throw failure('InvalidConfig', 'Configuration must contain valid UTF-8.');
     }
-    return { text, bytes };
   } finally {
     await handle.close();
   }
 };
 
-/**
- * Atomic owner-only file write via a sibling `0o600` temporary file (`O_EXCL | O_NOFOLLOW`),
- * `fsync`, and `rename`.
- */
-export const writePrivateTextAtomic = async (path: string, text: string) => {
-  await ensureParent(path);
+const writeAtomic = async (
+  path: string,
+  text: string,
+  { create = false, syncDir = false } = {},
+) => {
   const temp = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
   const file = await fs.open(
     temp,
@@ -640,7 +540,18 @@ export const writePrivateTextAtomic = async (path: string, text: string) => {
     } finally {
       await file.close();
     }
-    await fs.rename(temp, path);
+    if (create) {
+      await fs.link(temp, path);
+      await fs.unlink(temp);
+    } else await fs.rename(temp, path);
+    if (syncDir) {
+      const dir = await fs.open(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
+      try {
+        await dir.sync();
+      } finally {
+        await dir.close();
+      }
+    }
   } catch (error) {
     failed = { error };
   } finally {
@@ -651,6 +562,11 @@ export const writePrivateTextAtomic = async (path: string, text: string) => {
     }
   }
   if (failed) throw failed.error;
+};
+
+export const writePrivateTextAtomic = async (path: string, text: string) => {
+  await ensureParent(path);
+  await writeAtomic(path, text);
 };
 
 export class ConfigStore {
@@ -703,93 +619,31 @@ export class ConfigStore {
     });
   }
 
-  private async acquireLock(lockPath: string) {
+  private async locked<A>(work: () => Promise<A>) {
+    await safeParent(this.path);
     const lock = await fs.open(
-      lockPath,
+      `${this.jsonPath}.lock`,
       constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW,
       0o600,
     );
     try {
       await lock.chmod(0o600);
-      const stat = await lock.stat();
-      if (
-        !stat.isFile() ||
-        (stat.mode & 0o077) !== 0 ||
-        (process.getuid && stat.uid !== process.getuid())
-      ) {
+      if (!isOwnerOnlyFile(await lock.stat()))
         throw failure('UnsafeFile', 'The configuration lock file must be an owner-only file.');
-      }
-      if (libSystem.symbols.flock(lock.fd, LOCK_EX_NB) !== 0) {
+      if (libSystem.symbols.flock(lock.fd, LOCK_EX_NB) !== 0)
         throw failure(
           'ConfigLocked',
           'Configuration is locked by another running writer. If mcp.json.lock beside the configuration is stale, quit every app instance and confirm no writer is active before removing it and retrying.',
         );
-      }
-      return lock;
-    } catch (error) {
-      await lock.close();
-      throw error;
-    }
-  }
-
-  private async locked<A>(work: () => Promise<A>) {
-    await safeParent(this.path);
-    const lockPath = `${this.jsonPath}.lock`;
-    const lock = await this.acquireLock(lockPath);
-    try {
       return await work();
     } finally {
       await lock.close();
     }
   }
 
-  private async replace(text: string, create: boolean) {
-    const temp = join(dirname(this.path), `.${basename(this.path)}.${randomUUID()}.tmp`);
-    const file = await fs.open(
-      temp,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600,
-    );
-    let failed: { error: unknown } | undefined;
-    try {
-      try {
-        await file.writeFile(text, 'utf8');
-        await file.sync();
-      } finally {
-        await file.close();
-      }
-      if (create) {
-        await fs.link(temp, this.path);
-        await fs.unlink(temp);
-      } else {
-        await fs.rename(temp, this.path);
-      }
-      const directory = await fs.open(
-        dirname(this.path),
-        constants.O_RDONLY | constants.O_DIRECTORY,
-      );
-      try {
-        await directory.sync();
-      } finally {
-        await directory.close();
-      }
-    } catch (error) {
-      failed = { error };
-    } finally {
-      try {
-        await fs.unlink(temp);
-      } catch (error) {
-        if (!missing(error) && !failed) failed = { error };
-      }
-    }
-    if (failed) throw failed.error;
-  }
-
   initialize(createGateway: () => Promise<KeySlot & { port: number }>) {
     if (this.initialized || this.selectionRefused) return this.read();
     return guarded(async () => {
-      // Inspect each ancestor before creating owner-only directories; recursive
-      // mkdir would follow a symlink before the policy check could reject it.
       await ensureParent(this.path);
       await this.locked(async () => {
         const json = await this.exists(this.jsonPath);
@@ -801,10 +655,9 @@ export class ConfigStore {
         this.selectedPath = jsonc ? this.jsoncPath : this.jsonPath;
         if (!json && !jsonc) {
           const gateway = await createGateway();
-          // The parent or alternate filename may have changed while the key was being created.
           await safeParent(this.path);
           await this.checkSelection();
-          await this.replace(newConfigText(gateway), true);
+          await writeAtomic(this.path, newConfigText(gateway), { create: true, syncDir: true });
         }
         this.initialized = true;
       });
@@ -822,7 +675,7 @@ export class ConfigStore {
           throw failure('StaleRevision', 'Configuration changed on disk; reload before saving.');
         if (current.text === text) return current;
         await this.checkSelection();
-        await this.replace(text, false);
+        await writeAtomic(this.path, text, { syncDir: true });
         return { text, revision: revisionOf(text) };
       }),
     );

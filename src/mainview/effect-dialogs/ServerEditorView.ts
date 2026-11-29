@@ -1,7 +1,8 @@
-import { Command, UiSchema } from '@effect/ui';
+import { Command, type Component, UiSchema } from '@effect/ui';
 import { Html } from '@effect/ui/html';
 import { Effect, Redacted, Schema } from 'effect';
 
+import { LocaleSchema } from '@mcp-gateway/mainview/effect-app/schemas';
 import {
   bearPreset,
   createKeyValueRow,
@@ -13,72 +14,66 @@ import {
   ServerEditorStateSchema,
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
 import {
-  buttonClasses,
-  iconEye,
-  iconEyeOff,
-  iconLock,
-  iconMinus,
-  iconPlus,
-  inputClasses,
-  LocaleSchema,
+  button,
+  DIALOG_ACTIONS_CLASSES,
+  DIALOG_INTRO_CLASSES,
+  INLINE_ERROR_CLASSES,
+  INPUT_CLASSES,
+  icon,
   renderAlert,
   renderCheckboxRow,
   renderField,
   renderModal,
   renderNativeSelect,
-  SELECT_OPTION_CLASSES,
 } from '@mcp-gateway/mainview/effect-ui';
 import { generateToken } from '@mcp-gateway/mainview/lib/token';
 import { SAFE_NAME, sensitiveEnvOverrides } from '@mcp-gateway/shared/config-document';
-import { translator } from '@mcp-gateway/shared/i18n';
+import { type MessageKey, translator } from '@mcp-gateway/shared/i18n';
 
-export const ServerEditorProps = Schema.Struct({
+const S = Schema;
+const RedactedStr = S.Redacted(S.String);
+
+export const ServerEditorProps = S.Struct({
   locale: LocaleSchema,
   editor: ServerEditorStateSchema,
-  existingNames: Schema.Array(Schema.String),
-  editorError: Schema.NullOr(Schema.String),
-  configurationLocked: Schema.Boolean,
+  existingNames: S.Array(S.String),
+  editorError: S.NullOr(S.String),
+  configurationLocked: S.Boolean,
 });
 
-export const ServerEditorModel = Schema.Struct({
+export const ServerEditorModel = S.Struct({
   /** Local working draft so rapid synchronous field updates never overwrite each other. */
   editor: ServerEditorStateSchema,
   /** Local reveal only; resets whenever the dialog unmounts. */
-  showKey: Schema.Boolean,
-  dismissedEnvSignature: Schema.NullOr(Schema.String),
+  showKey: S.Boolean,
+  dismissedEnvSignature: S.NullOr(S.String),
 });
 
-const KeyValueFieldSchema = Schema.Literals(['env', 'headers']);
+const KeyValueFieldSchema = S.Literals(['env', 'headers']);
+const TextFieldSchema = S.Literals(['name', 'command', 'cwd', 'url']);
+const FlagFieldSchema = S.Literals(['legacyProtocol', 'disabled']);
 
 export const ServerEditorMessage = UiSchema.TaggedEnum({
   ChangedEditor: { editor: ServerEditorStateSchema },
-  ChangedName: { name: Schema.String },
-  ChangedTransport: { transport: Schema.Literals(['stdio', 'http']) },
-  ChangedCommand: { command: Schema.String },
-  ChangedCwd: { cwd: Schema.String },
-  ChangedUrl: { url: Schema.String },
+  ChangedTextField: { field: TextFieldSchema, value: S.String },
+  ToggledFlag: { field: FlagFieldSchema, checked: S.Boolean },
+  ChangedTransport: { transport: S.Literals(['stdio', 'http']) },
   AddedArg: {},
-  UpdatedArg: { index: Schema.Number, value: Schema.String },
-  RemovedArg: { index: Schema.Number },
+  UpdatedArg: { index: S.Number, value: S.String },
+  RemovedArg: { index: S.Number },
   AddedKeyValueRow: { field: KeyValueFieldSchema },
-  UpdatedKeyValueRowKey: { field: KeyValueFieldSchema, id: Schema.String, key: Schema.String },
-  UpdatedKeyValueRowValue: {
-    field: KeyValueFieldSchema,
-    id: Schema.String,
-    value: Schema.Redacted(Schema.String),
-  },
-  ToggledKeyValueRowSecret: { field: KeyValueFieldSchema, id: Schema.String },
-  RemovedKeyValueRow: { field: KeyValueFieldSchema, id: Schema.String },
-  ChangedAuthMode: { mode: Schema.Literals(['global', 'custom']) },
-  ChangedToken: { token: Schema.Redacted(Schema.String) },
-  ToggledLegacyProtocol: { checked: Schema.Boolean },
-  ToggledDisabled: { checked: Schema.Boolean },
+  UpdatedKeyValueRowKey: { field: KeyValueFieldSchema, id: S.String, key: S.String },
+  UpdatedKeyValueRowValue: { field: KeyValueFieldSchema, id: S.String, value: RedactedStr },
+  ToggledKeyValueRowSecret: { field: KeyValueFieldSchema, id: S.String },
+  RemovedKeyValueRow: { field: KeyValueFieldSchema, id: S.String },
+  ChangedAuthMode: { mode: S.Literals(['global', 'custom']) },
+  ChangedToken: { token: RedactedStr },
   ToggledShowKey: {},
-  DismissedEnvWarning: { signature: Schema.String },
+  DismissedEnvWarning: { signature: S.String },
   DismissedError: {},
   ClickedBearPreset: {},
   ClickedGenerateKey: {},
-  GeneratedKey: { token: Schema.Redacted(Schema.String) },
+  GeneratedKey: { token: RedactedStr },
   Submitted: {},
   Closed: {},
 });
@@ -94,66 +89,81 @@ export const ServerEditorEvent = UiSchema.TaggedEnum({
   DismissedError: {},
 });
 
-const patchEditor = (
-  editor: ServerEditorState,
-  patch: Partial<ServerEditorState>,
-): ServerEditorState => ({ ...editor, ...patch });
+type EditorStep = Component.Step<
+  typeof ServerEditorModel.Type,
+  typeof ServerEditorMessage.Type,
+  typeof ServerEditorEvent.Type,
+  never
+>;
 
-const updateRows = (
-  editor: ServerEditorState,
+const commitEditor = ($: EditorStep, patch: Partial<ServerEditorState>) => {
+  const editor: ServerEditorState = { ...$.model.editor, ...patch };
+  return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
+};
+
+const commitRows = (
+  $: EditorStep,
   field: 'env' | 'headers',
   transform: (rows: readonly KeyValueRow[]) => KeyValueRow[],
-): ServerEditorState => {
-  const nextRows = transform(field === 'env' ? editor.env : editor.headers);
-  return patchEditor(editor, field === 'env' ? { env: nextRows } : { headers: nextRows });
-};
+) => commitEditor($, { [field]: transform($.model.editor[field]) });
+
+const mapRow = (
+  $: EditorStep,
+  field: 'env' | 'headers',
+  id: string,
+  fn: (row: KeyValueRow) => KeyValueRow,
+) => commitRows($, field, (rows) => rows.map((row) => (row.id === id ? fn(row) : row)));
+
+const inlineError = (h: Html.H<typeof ServerEditorMessage.Type>, text: string) =>
+  h.p.class(INLINE_ERROR_CLASSES).attr('role', 'alert').children(text);
+
+const baseInput = (
+  h: Html.H<typeof ServerEditorMessage.Type>,
+  value: string,
+  readOnly: boolean,
+  placeholder?: string,
+  attrs?: Readonly<Record<string, string | undefined>>,
+) =>
+  h.input
+    .attrs({
+      'data-slot': 'input',
+      readonly: readOnly ? '' : undefined,
+      placeholder,
+      ...attrs,
+    })
+    .class(INPUT_CLASSES)
+    .value(value);
 
 const renderArgsList = (
   h: Html.H<typeof ServerEditorMessage.Type>,
   args: readonly string[],
   readOnly: boolean,
 ) =>
-  h.div.class('args-list flex flex-col gap-1.5').children(
+  h.div.class('flex flex-col gap-1.5').children(
     ...args.map((arg, index) =>
       h.div
         .key(`arg-${index}`)
         .class('flex items-center gap-1.5')
         .children(
-          h.input
-            .attr('data-slot', 'input')
-            .attr('readonly', readOnly ? '' : undefined)
-            .attr('placeholder', `--arg-${index + 1}`)
-            .class(inputClasses())
-            .value(arg)
-            .on('input', (event) => ServerEditorMessage.UpdatedArg({ index, value: event.value }))
+          baseInput(h, arg, readOnly, `--arg-${index + 1}`)
+            .on('input', (e) => ServerEditorMessage.UpdatedArg({ index, value: e.value }))
             .on(
               'keydown',
-              (event) =>
-                event.key === 'Enter' && !readOnly ? ServerEditorMessage.AddedArg() : undefined,
+              (e) => (e.key === 'Enter' && !readOnly ? ServerEditorMessage.AddedArg() : undefined),
               { preventDefault: true },
             ),
-          h.button
-            .attr('type', 'button')
-            .attr('data-slot', 'button')
-            .attr('data-variant', 'ghost')
-            .attr('data-size', 'icon')
-            .class(buttonClasses('ghost', 'icon'))
+          button(h, 'ghost', 'icon')
             .disabled(readOnly)
             .attr('aria-label', `Remove argument ${index + 1}`)
             .on('click', () => ServerEditorMessage.RemovedArg({ index }))
-            .children(iconMinus(h, 'size-3.5')),
+            .children(icon(h, 'minus', 'size-3.5')),
         ),
     ),
     h.div.children(
-      h.button
-        .attr('type', 'button')
-        .attr('data-slot', 'button')
-        .attr('data-variant', 'secondary')
-        .attr('data-size', 'xl')
-        .class(buttonClasses('secondary', 'xl'))
+      button(h, 'secondary', 'xl')
         .disabled(readOnly)
-        .on('click', () => ServerEditorMessage.AddedArg())
-        .children(iconPlus(h, 'size-3.5'), ' Add Argument'),
+        .on('click', ServerEditorMessage.AddedArg())
+        .children(icon(h, 'plus', 'size-3.5'), ' Add Argument'),
     ),
   );
 
@@ -163,7 +173,7 @@ const renderKeyValueTable = (
   rows: readonly KeyValueRow[],
   readOnly: boolean,
 ) =>
-  h.div.class('kv-table flex flex-col gap-1.5').children(
+  h.div.class('flex flex-col gap-1.5').children(
     ...rows.map((row) => {
       const rawValue = Redacted.value(row.value);
       const isEnvRef = /\$\{[^}]+\}/.test(rawValue);
@@ -171,76 +181,43 @@ const renderKeyValueTable = (
         .key(row.id)
         .class('flex items-center gap-1.5')
         .children(
-          h.input
-            .attr('data-slot', 'input')
-            .attr('readonly', readOnly ? '' : undefined)
-            .attr('placeholder', 'KEY')
-            .class(inputClasses())
-            .value(row.key)
-            .on('input', (event) =>
-              ServerEditorMessage.UpdatedKeyValueRowKey({ field, id: row.id, key: event.value }),
-            ),
-          h.input
-            .attr('data-slot', 'input')
-            .attr('type', row.secret ? 'password' : 'text')
-            .attr('readonly', readOnly ? '' : undefined)
-            // biome-ignore lint/suspicious/noTemplateCurlyInString: placeholder syntax for env var.
-            .attr('placeholder', 'value or ${ENV_VAR}')
-            .class(inputClasses())
-            .value(rawValue)
-            .on('input', (event) =>
-              ServerEditorMessage.UpdatedKeyValueRowValue({
-                field,
-                id: row.id,
-                value: Redacted.make(event.value),
-              }),
-            ),
-          h.button
-            .attr('type', 'button')
-            .attr('data-slot', 'button')
-            .attr('data-variant', 'ghost')
-            .attr('data-size', 'icon')
-            .class(buttonClasses('ghost', 'icon'))
+          baseInput(h, row.key, readOnly, 'KEY').on('input', (e) =>
+            ServerEditorMessage.UpdatedKeyValueRowKey({ field, id: row.id, key: e.value }),
+          ),
+          // biome-ignore lint/suspicious/noTemplateCurlyInString: placeholder syntax for env var.
+          baseInput(h, rawValue, readOnly, 'value or ${ENV_VAR}', {
+            type: row.secret ? 'password' : 'text',
+          }).on('input', (e) =>
+            ServerEditorMessage.UpdatedKeyValueRowValue({
+              field,
+              id: row.id,
+              value: Redacted.make(e.value),
+            }),
+          ),
+          button(h, 'ghost', 'icon')
             .disabled(readOnly)
-            .attr('aria-label', row.secret ? 'Show value' : 'Mask value')
-            .attr(
-              'title',
-              isEnvRef
+            .attrs({
+              'aria-label': row.secret ? 'Show value' : 'Mask value',
+              title: isEnvRef
                 ? 'Environment variable reference'
                 : row.secret
                   ? 'Show value'
                   : 'Mask secret value',
-            )
+            })
             .on('click', () => ServerEditorMessage.ToggledKeyValueRowSecret({ field, id: row.id }))
-            .children(
-              isEnvRef
-                ? iconLock(h, 'size-3.5')
-                : row.secret
-                  ? iconEyeOff(h, 'size-3.5')
-                  : iconEye(h, 'size-3.5'),
-            ),
-          h.button
-            .attr('type', 'button')
-            .attr('data-slot', 'button')
-            .attr('data-variant', 'ghost')
-            .attr('data-size', 'icon')
-            .class(buttonClasses('ghost', 'icon'))
+            .children(icon(h, isEnvRef ? 'lock' : row.secret ? 'eyeOff' : 'eye', 'size-3.5')),
+          button(h, 'ghost', 'icon')
             .disabled(readOnly)
             .attr('aria-label', `Remove ${row.key || 'row'}`)
             .on('click', () => ServerEditorMessage.RemovedKeyValueRow({ field, id: row.id }))
-            .children(iconMinus(h, 'size-3.5')),
+            .children(icon(h, 'minus', 'size-3.5')),
         );
     }),
     h.div.children(
-      h.button
-        .attr('type', 'button')
-        .attr('data-slot', 'button')
-        .attr('data-variant', 'secondary')
-        .attr('data-size', 'xl')
-        .class(buttonClasses('secondary', 'xl'))
+      button(h, 'secondary', 'xl')
         .disabled(readOnly)
         .on('click', () => ServerEditorMessage.AddedKeyValueRow({ field }))
-        .children(iconPlus(h, 'size-3.5'), ' Add Row'),
+        .children(icon(h, 'plus', 'size-3.5'), ' Add Row'),
     ),
   );
 
@@ -255,111 +232,45 @@ export const ServerEditorView = Html.component({
   update: {
     ChangedEditor: ($, { editor }) =>
       $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor })),
-    ChangedName: ($, { name }) => {
-      const editor = patchEditor($.model.editor, { name });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ChangedTransport: ($, { transport }) => {
-      const editor = patchEditor($.model.editor, { type: transport });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ChangedCommand: ($, { command }) => {
-      const editor = patchEditor($.model.editor, { command });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ChangedCwd: ($, { cwd }) => {
-      const editor = patchEditor($.model.editor, { cwd });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ChangedUrl: ($, { url }) => {
-      const editor = patchEditor($.model.editor, { url });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    AddedArg: ($) => {
-      const editor = patchEditor($.model.editor, { args: [...$.model.editor.args, ''] });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
+    ChangedTextField: ($, { field, value }) => commitEditor($, { [field]: value }),
+    ToggledFlag: ($, { field, checked }) => commitEditor($, { [field]: checked }),
+    ChangedTransport: ($, { transport }) => commitEditor($, { type: transport }),
+    AddedArg: ($) => commitEditor($, { args: [...$.model.editor.args, ''] }),
     UpdatedArg: ($, { index, value }) => {
-      const next = [...$.model.editor.args];
-      next[index] = value;
-      const editor = patchEditor($.model.editor, { args: next });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
+      const args = [...$.model.editor.args];
+      args[index] = value;
+      return commitEditor($, { args });
     },
-    RemovedArg: ($, { index }) => {
-      const editor = patchEditor($.model.editor, {
-        args: $.model.editor.args.filter((_, idx) => idx !== index),
-      });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    AddedKeyValueRow: ($, { field }) => {
-      const editor = updateRows($.model.editor, field, (rows) => [
+    RemovedArg: ($, { index }) =>
+      commitEditor($, { args: $.model.editor.args.filter((_, idx) => idx !== index) }),
+    AddedKeyValueRow: ($, { field }) =>
+      commitRows($, field, (rows) => [
         ...rows,
         createKeyValueRow('', '', false, nextKeyValueRowId(rows)),
-      ]);
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    UpdatedKeyValueRowKey: ($, { field, id, key }) => {
-      const editor = updateRows($.model.editor, field, (rows) =>
-        rows.map((row) => (row.id === id ? { ...row, key } : row)),
-      );
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    UpdatedKeyValueRowValue: ($, { field, id, value }) => {
-      const editor = updateRows($.model.editor, field, (rows) =>
-        rows.map((row) => (row.id === id ? { ...row, value } : row)),
-      );
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ToggledKeyValueRowSecret: ($, { field, id }) => {
-      const editor = updateRows($.model.editor, field, (rows) =>
-        rows.map((row) => (row.id === id ? { ...row, secret: !row.secret } : row)),
-      );
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    RemovedKeyValueRow: ($, { field, id }) => {
-      const editor = updateRows($.model.editor, field, (rows) =>
-        rows.filter((row) => row.id !== id),
-      );
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ChangedAuthMode: ($, { mode }) => {
-      const editor = patchEditor($.model.editor, {
-        token: mode === 'custom' ? Redacted.make('') : null,
-        tokenRef: null,
-      });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ChangedToken: ($, { token }) => {
-      const editor = patchEditor($.model.editor, { token });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ToggledLegacyProtocol: ($, { checked }) => {
-      const editor = patchEditor($.model.editor, { legacyProtocol: checked });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
-    ToggledDisabled: ($, { checked }) => {
-      const editor = patchEditor($.model.editor, { disabled: checked });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
+      ]),
+    UpdatedKeyValueRowKey: ($, { field, id, key }) => mapRow($, field, id, (r) => ({ ...r, key })),
+    UpdatedKeyValueRowValue: ($, { field, id, value }) =>
+      mapRow($, field, id, (r) => ({ ...r, value })),
+    ToggledKeyValueRowSecret: ($, { field, id }) =>
+      mapRow($, field, id, (r) => ({ ...r, secret: !r.secret })),
+    RemovedKeyValueRow: ($, { field, id }) =>
+      commitRows($, field, (rows) => rows.filter((row) => row.id !== id)),
+    ChangedAuthMode: ($, { mode }) =>
+      commitEditor($, { token: mode === 'custom' ? Redacted.make('') : null, tokenRef: null }),
+    ChangedToken: ($, { token }) => commitEditor($, { token }),
     ToggledShowKey: ($) => $.evolve({ showKey: !$.model.showKey }),
     DismissedEnvWarning: ($, { signature }) => $.evolve({ dismissedEnvSignature: signature }),
     DismissedError: ($) => $.emit(ServerEditorEvent.DismissedError()),
-    ClickedBearPreset: ($) => {
-      const editor = patchEditor($.model.editor, bearPreset($.model.editor.name));
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
+    ClickedBearPreset: ($) => commitEditor($, bearPreset($.model.editor.name)),
     ClickedGenerateKey: ($) =>
       $.props.configurationLocked ? $.model : $.run(GenerateServerKey.make()),
-    GeneratedKey: ($, { token }) => {
-      if ($.props.configurationLocked) return $.model;
-      const editor = patchEditor($.model.editor, { token, tokenRef: null });
-      return $.evolve({ editor }).emit(ServerEditorEvent.ChangedEditor({ editor }));
-    },
+    GeneratedKey: ($, { token }) =>
+      $.props.configurationLocked ? $.model : commitEditor($, { token, tokenRef: null }),
     Submitted: ($) => $.emit(ServerEditorEvent.Submitted()),
     Closed: ($) => $.emit(ServerEditorEvent.Closed()),
   },
   view: (h, model) => {
-    const { existingNames, editorError, configurationLocked } = h.props;
+    const { existingNames, editorError, configurationLocked: locked } = h.props;
     const editor = model.editor;
     const t = translator(h.props.locale);
     const trimmedName = editor.name.trim();
@@ -373,310 +284,219 @@ export const ServerEditorView = Html.component({
     const sensitiveKeys =
       editor.type === 'stdio' ? sensitiveEnvOverrides(rowsToEnvPreview(editor.env)) : [];
     const envSignature = sensitiveKeys.join(',');
-
-    const nameInput = h.input
-      .attr('id', 'server-editor-name')
-      .attr('data-slot', 'input')
-      .attr('aria-describedby', 'server-editor-name-help')
-      .attr('aria-invalid', isDuplicateName || isInvalidName ? 'true' : undefined)
-      .attr('required', '')
-      .attr('readonly', configurationLocked ? '' : undefined)
-      .class(inputClasses())
-      .value(editor.name)
-      .on('input', (event) => ServerEditorMessage.ChangedName({ name: event.value }));
-
     const authValue = editor.token === null && editor.tokenRef === null ? 'global' : 'custom';
+
+    const textField = (
+      field: typeof TextFieldSchema.Type,
+      label: string,
+      help: string,
+      opts: { required?: boolean; invalid?: boolean; placeholder?: string } = {},
+    ) => {
+      const id = `server-editor-${field}`;
+      return renderField(h, {
+        id,
+        label,
+        help,
+        control: baseInput(h, editor[field], locked, opts.placeholder, {
+          id,
+          'aria-describedby': `${id}-help`,
+          required: opts.required ? '' : undefined,
+          'aria-invalid': opts.invalid ? 'true' : undefined,
+        }).on('input', (e) => ServerEditorMessage.ChangedTextField({ field, value: e.value })),
+      });
+    };
+
+    const selectField = (
+      id: string,
+      label: string,
+      value: string,
+      options: readonly { value: string; label: string }[],
+      onChange: (value: string) => typeof ServerEditorMessage.Type,
+      help?: string,
+    ) =>
+      renderField(h, {
+        id,
+        label,
+        help,
+        control: renderNativeSelect(h, {
+          id,
+          value,
+          disabled: locked,
+          ariaDescribedBy: help ? `${id}-help` : undefined,
+          onChange,
+          options,
+        }),
+      });
+
+    const flagRow = (id: string, labelKey: MessageKey, field: typeof FlagFieldSchema.Type) =>
+      renderCheckboxRow(h, {
+        id,
+        key: id,
+        label: t(labelKey),
+        checked: editor[field],
+        disabled: locked,
+        onToggle: (checked) => ServerEditorMessage.ToggledFlag({ field, checked }),
+      });
+
+    const transportFields =
+      editor.type === 'stdio'
+        ? [
+            textField('command', t('editor.command'), t('editor.commandHelp'), {
+              required: true,
+              placeholder: '/path/to/mcp-server',
+            }),
+            renderField(h, {
+              id: 'server-editor-args',
+              label: t('editor.args'),
+              labelFor: false,
+              control: renderArgsList(h, editor.args, locked),
+            }),
+            h.div.class('grid grid-cols-2 gap-4').children(
+              renderField(h, {
+                id: 'server-editor-env',
+                label: t('editor.env'),
+                labelFor: false,
+                control: renderKeyValueTable(h, 'env', editor.env, locked),
+              }),
+              textField('cwd', t('editor.cwd'), t('editor.cwdHelp'), { placeholder: '/Users/you' }),
+            ),
+            hasInvalidEnv && inlineError(h, t('app.environmentInvalid')),
+            sensitiveKeys.length > 0 &&
+              model.dismissedEnvSignature !== envSignature &&
+              renderAlert(h, {
+                kind: 'warning',
+                dismissLabel: t('common.dismissError'),
+                onDismiss: ServerEditorMessage.DismissedEnvWarning({ signature: envSignature }),
+                content: `Overrides sensitive execution environment variable(s): ${sensitiveKeys.join(', ')}`,
+              }),
+            h.div
+              .class('mb-4 grid justify-items-start gap-2')
+              .children(
+                button(h, 'secondary', 'xl')
+                  .disabled(locked)
+                  .on('click', ServerEditorMessage.ClickedBearPreset())
+                  .children(t('editor.bearPreset')),
+                h.small
+                  .class('text-[12px] leading-[1.5] text-mac-label-secondary')
+                  .children(t('editor.bearNote')),
+              ),
+          ]
+        : [
+            textField('url', t('editor.url'), t('editor.urlHelp', { scheme: 'HTTP(S)' }), {
+              required: true,
+              placeholder: 'https://your-server.example/mcp',
+            }),
+            renderField(h, {
+              id: 'server-editor-headers',
+              label: t('editor.headers'),
+              labelFor: false,
+              // biome-ignore lint/suspicious/noTemplateCurlyInString: a literal environment reference.
+              help: t('editor.headersHelp', { example: '${API_TOKEN}' }),
+              control: renderKeyValueTable(h, 'headers', editor.headers, locked),
+            }),
+            hasInvalidHeaders && inlineError(h, t('app.headersInvalid')),
+          ];
 
     return renderModal(h, {
       titleId: 'server-editor-title',
-      title: editor.original ? t('common.editServer') : t('editor.addTitle'),
+      title: t(editor.original ? 'common.editServer' : 'editor.addTitle'),
       closeLabel: t('common.closeDialog'),
-      busy: configurationLocked,
+      busy: locked,
       onClose: ServerEditorMessage.Closed(),
       body: [
-        h.form
-          .on('submit', () => ServerEditorMessage.Submitted(), { preventDefault: true })
-          .children(
-            h.p
-              .class('dialog-intro')
-              .children(configurationLocked ? t('editor.lockedIntro') : t('editor.intro')),
-            editorError
-              ? renderAlert(h, {
-                  kind: 'error',
-                  dismissLabel: t('common.dismissError'),
-                  onDismiss: ServerEditorMessage.DismissedError(),
-                  content: editorError,
-                })
-              : null,
-            renderField(h, {
-              id: 'server-editor-name',
-              label: t('editor.name'),
-              help: t('editor.nameHelp', { path: '/mcp/server-name' }),
-              control: nameInput,
+        h.form.on('submit', ServerEditorMessage.Submitted(), { preventDefault: true }).children(
+          h.p
+            .class(DIALOG_INTRO_CLASSES)
+            .children(t(locked ? 'editor.lockedIntro' : 'editor.intro')),
+          editorError &&
+            renderAlert(h, {
+              dismissLabel: t('common.dismissError'),
+              onDismiss: ServerEditorMessage.DismissedError(),
+              content: editorError,
             }),
-            isDuplicateName || isInvalidName
-              ? h.p
-                  .class('inline-error')
-                  .attr('role', 'alert')
-                  .children(isDuplicateName ? t('app.serverExists') : t('app.serverFieldsInvalid'))
-              : null,
-            renderField(h, {
-              id: 'server-editor-transport',
-              label: t('editor.transport'),
-              control: renderNativeSelect(h, {
-                id: 'server-editor-transport',
-                value: editor.type,
-                disabled: configurationLocked,
-                onChange: (value) =>
-                  ServerEditorMessage.ChangedTransport({
-                    transport: value === 'http' ? 'http' : 'stdio',
-                  }),
-                options: [
-                  h.option
-                    .attr('data-slot', 'native-select-option')
-                    .attr('value', 'stdio')
-                    .class(SELECT_OPTION_CLASSES)
-                    .children(t('editor.transportStdio')),
-                  h.option
-                    .attr('data-slot', 'native-select-option')
-                    .attr('value', 'http')
-                    .class(SELECT_OPTION_CLASSES)
-                    .children(t('common.streamableHttp')),
-                ],
-              }),
-            }),
-            ...(editor.type === 'stdio'
-              ? [
-                  renderField(h, {
-                    id: 'server-editor-command',
-                    label: t('editor.command'),
-                    help: t('editor.commandHelp'),
-                    control: h.input
-                      .attr('id', 'server-editor-command')
-                      .attr('data-slot', 'input')
-                      .attr('aria-describedby', 'server-editor-command-help')
-                      .attr('required', '')
-                      .attr('readonly', configurationLocked ? '' : undefined)
-                      .attr('placeholder', '/path/to/mcp-server')
-                      .class(inputClasses())
-                      .value(editor.command)
-                      .on('input', (event) =>
-                        ServerEditorMessage.ChangedCommand({ command: event.value }),
-                      ),
-                  }),
-                  renderField(h, {
-                    id: 'server-editor-args',
-                    label: t('editor.args'),
-                    labelFor: false,
-                    control: renderArgsList(h, editor.args, configurationLocked),
-                  }),
-                  h.div.class('form-grid').children(
-                    renderField(h, {
-                      id: 'server-editor-env',
-                      label: t('editor.env'),
-                      labelFor: false,
-                      control: renderKeyValueTable(h, 'env', editor.env, configurationLocked),
-                    }),
-                    renderField(h, {
-                      id: 'server-editor-cwd',
-                      label: t('editor.cwd'),
-                      help: t('editor.cwdHelp'),
-                      control: h.input
-                        .attr('id', 'server-editor-cwd')
-                        .attr('data-slot', 'input')
-                        .attr('aria-describedby', 'server-editor-cwd-help')
-                        .attr('readonly', configurationLocked ? '' : undefined)
-                        .attr('placeholder', '/Users/you')
-                        .class(inputClasses())
-                        .value(editor.cwd)
-                        .on('input', (event) =>
-                          ServerEditorMessage.ChangedCwd({ cwd: event.value }),
-                        ),
-                    }),
-                  ),
-                  hasInvalidEnv
-                    ? h.p
-                        .class('inline-error')
-                        .attr('role', 'alert')
-                        .children(t('app.environmentInvalid'))
-                    : null,
-                  sensitiveKeys.length > 0 && model.dismissedEnvSignature !== envSignature
-                    ? renderAlert(h, {
-                        kind: 'warning',
-                        dismissLabel: t('common.dismissError'),
-                        onDismiss: ServerEditorMessage.DismissedEnvWarning({
-                          signature: envSignature,
-                        }),
-                        content: `Overrides sensitive execution environment variable(s): ${sensitiveKeys.join(', ')}`,
-                      })
-                    : null,
-                  h.div.class('preset-row').children(
-                    h.button
-                      .attr('type', 'button')
-                      .attr('data-slot', 'button')
-                      .attr('data-variant', 'secondary')
-                      .attr('data-size', 'xl')
-                      .class(buttonClasses('secondary', 'xl'))
-                      .disabled(configurationLocked)
-                      .on('click', () => ServerEditorMessage.ClickedBearPreset())
-                      .children(t('editor.bearPreset')),
-                    h.small.children(t('editor.bearNote')),
-                  ),
-                ]
-              : [
-                  renderField(h, {
-                    id: 'server-editor-url',
-                    label: t('editor.url'),
-                    help: t('editor.urlHelp', { scheme: 'HTTP(S)' }),
-                    control: h.input
-                      .attr('id', 'server-editor-url')
-                      .attr('data-slot', 'input')
-                      .attr('aria-describedby', 'server-editor-url-help')
-                      .attr('required', '')
-                      .attr('readonly', configurationLocked ? '' : undefined)
-                      .attr('placeholder', 'https://your-server.example/mcp')
-                      .class(inputClasses())
-                      .value(editor.url)
-                      .on('input', (event) => ServerEditorMessage.ChangedUrl({ url: event.value })),
-                  }),
-                  renderField(h, {
-                    id: 'server-editor-headers',
-                    label: t('editor.headers'),
-                    labelFor: false,
-                    // biome-ignore lint/suspicious/noTemplateCurlyInString: a literal environment reference.
-                    help: t('editor.headersHelp', { example: '${API_TOKEN}' }),
-                    control: renderKeyValueTable(h, 'headers', editor.headers, configurationLocked),
-                  }),
-                  hasInvalidHeaders
-                    ? h.p
-                        .class('inline-error')
-                        .attr('role', 'alert')
-                        .children(t('app.headersInvalid'))
-                    : null,
-                ]),
-            renderField(h, {
-              id: 'server-editor-auth',
-              label: t('editor.auth'),
-              help: t('editor.authHelp'),
-              control: renderNativeSelect(h, {
-                id: 'server-editor-auth',
-                value: authValue,
-                disabled: configurationLocked,
-                ariaDescribedBy: 'server-editor-auth-help',
-                onChange: (value) =>
-                  ServerEditorMessage.ChangedAuthMode({
-                    mode: value === 'custom' ? 'custom' : 'global',
-                  }),
-                options: [
-                  h.option
-                    .attr('data-slot', 'native-select-option')
-                    .attr('value', 'global')
-                    .class(SELECT_OPTION_CLASSES)
-                    .children(t('editor.authGlobal')),
-                  h.option
-                    .attr('data-slot', 'native-select-option')
-                    .attr('value', 'custom')
-                    .class(SELECT_OPTION_CLASSES)
-                    .children(t('editor.authCustom')),
-                ],
-              }),
-            }),
-            editor.tokenRef !== null
-              ? renderField(h, {
-                  id: 'server-editor-key-stored',
-                  label: t('editor.key'),
-                  labelFor: false,
-                  help: t('editor.keyHelp'),
-                  control: h.p.class('m-0 text-[13px]').children(t('keys.stored')),
-                })
-              : null,
-            editor.token !== null
-              ? renderField(h, {
-                  id: 'server-editor-key',
-                  label: t('editor.key'),
-                  help: t('editor.keyHelp'),
-                  control: h.div.class('token-input').children(
-                    h.input
-                      .attr('id', 'server-editor-key')
-                      .attr('data-slot', 'input')
-                      .attr('autocomplete', 'off')
-                      .attr('spellcheck', 'false')
-                      .attr('aria-describedby', 'server-editor-key-help')
-                      .attr('type', model.showKey ? 'text' : 'password')
-                      .attr('readonly', configurationLocked ? '' : undefined)
-                      // biome-ignore lint/suspicious/noTemplateCurlyInString: placeholder syntax for env var.
-                      .attr('placeholder', '${PRIVATE_MCP_TOKEN}')
-                      .class(inputClasses())
-                      .value(Redacted.value(editor.token))
-                      .on('input', (event) =>
-                        ServerEditorMessage.ChangedToken({ token: Redacted.make(event.value) }),
-                      ),
-                    h.button
-                      .attr('type', 'button')
-                      .attr('data-slot', 'button')
-                      .attr('data-variant', 'ghost')
-                      .attr('data-size', 'icon-lg')
-                      .class(buttonClasses('ghost', 'icon-lg'))
-                      .attr('aria-label', model.showKey ? t('editor.hideKey') : t('editor.showKey'))
-                      .on('click', () => ServerEditorMessage.ToggledShowKey())
-                      .children(model.showKey ? iconEyeOff(h, 'size-4') : iconEye(h, 'size-4')),
-                  ),
-                })
-              : null,
-            editor.token !== null || editor.tokenRef !== null
-              ? h.button
-                  .attr('type', 'button')
-                  .attr('data-slot', 'button')
-                  .attr('data-variant', 'secondary')
-                  .attr('data-size', 'lg')
-                  .class(buttonClasses('secondary', 'lg'))
-                  .disabled(configurationLocked)
-                  // A new literal replaces a Keychain reference; that is also the repair for an unreadable item.
-                  .on('click', () => ServerEditorMessage.ClickedGenerateKey())
-                  .children(t('editor.generateKey'))
-              : null,
-            renderCheckboxRow(h, {
-              id: 'server-editor-legacy',
-              key: 'server-editor-legacy',
-              label: t('editor.legacy'),
-              checked: editor.legacyProtocol,
-              disabled: configurationLocked,
-              onToggle: (checked) => ServerEditorMessage.ToggledLegacyProtocol({ checked }),
-            }),
-            renderCheckboxRow(h, {
-              id: 'server-editor-disabled',
-              key: 'server-editor-disabled',
-              label: t('editor.disabled'),
-              checked: editor.disabled,
-              disabled: configurationLocked,
-              onToggle: (checked) => ServerEditorMessage.ToggledDisabled({ checked }),
-            }),
-            h.div.class('dialog-actions').children(
-              h.button
-                .attr('type', 'button')
-                .attr('data-slot', 'button')
-                .attr('data-variant', 'secondary')
-                .attr('data-size', 'xl')
-                .class(buttonClasses('secondary', 'xl'))
-                .on('click', () => ServerEditorMessage.Closed())
-                .children(t('common.cancel')),
-              h.button
-                .attr('type', 'submit')
-                .attr('data-slot', 'button')
-                .attr('data-variant', 'default')
-                .attr('data-size', 'xl')
-                .class(buttonClasses('default', 'xl'))
-                .disabled(
-                  configurationLocked ||
-                    isDuplicateName ||
-                    isInvalidName ||
-                    hasInvalidEnv ||
-                    hasInvalidHeaders,
-                )
-                .children(t('editor.apply')),
-            ),
-            h.small.class('dialog-footnote').children(t('editor.footnote')),
+          textField('name', t('editor.name'), t('editor.nameHelp', { path: '/mcp/server-name' }), {
+            required: true,
+            invalid: isDuplicateName || isInvalidName,
+          }),
+          (isDuplicateName || isInvalidName) &&
+            inlineError(h, t(isDuplicateName ? 'app.serverExists' : 'app.serverFieldsInvalid')),
+          selectField(
+            'server-editor-transport',
+            t('editor.transport'),
+            editor.type,
+            [
+              { value: 'stdio', label: t('editor.transportStdio') },
+              { value: 'http', label: t('common.streamableHttp') },
+            ],
+            (v) =>
+              ServerEditorMessage.ChangedTransport({ transport: v === 'http' ? 'http' : 'stdio' }),
           ),
+          ...transportFields,
+          selectField(
+            'server-editor-auth',
+            t('editor.auth'),
+            authValue,
+            [
+              { value: 'global', label: t('editor.authGlobal') },
+              { value: 'custom', label: t('editor.authCustom') },
+            ],
+            (v) =>
+              ServerEditorMessage.ChangedAuthMode({ mode: v === 'custom' ? 'custom' : 'global' }),
+            t('editor.authHelp'),
+          ),
+          editor.tokenRef !== null &&
+            renderField(h, {
+              id: 'server-editor-key-stored',
+              label: t('editor.key'),
+              labelFor: false,
+              help: t('editor.keyHelp'),
+              control: h.p.class('m-0 text-[13px]').children(t('keys.stored')),
+            }),
+          editor.token !== null &&
+            renderField(h, {
+              id: 'server-editor-key',
+              label: t('editor.key'),
+              help: t('editor.keyHelp'),
+              control: h.div.class('flex gap-2').children(
+                // biome-ignore lint/suspicious/noTemplateCurlyInString: placeholder syntax for env var.
+                baseInput(h, Redacted.value(editor.token), locked, '${PRIVATE_MCP_TOKEN}', {
+                  id: 'server-editor-key',
+                  autocomplete: 'off',
+                  spellcheck: 'false',
+                  'aria-describedby': 'server-editor-key-help',
+                  type: model.showKey ? 'text' : 'password',
+                }).on('input', (e) =>
+                  ServerEditorMessage.ChangedToken({ token: Redacted.make(e.value) }),
+                ),
+                button(h, 'ghost', 'icon-lg')
+                  .attr('aria-label', t(model.showKey ? 'editor.hideKey' : 'editor.showKey'))
+                  .on('click', ServerEditorMessage.ToggledShowKey())
+                  .children(icon(h, model.showKey ? 'eyeOff' : 'eye', 'size-4')),
+              ),
+            }),
+          (editor.token !== null || editor.tokenRef !== null) &&
+            button(h, 'secondary', 'lg')
+              .disabled(locked)
+              // A new literal replaces a Keychain reference; that is also the repair for an unreadable item.
+              .on('click', ServerEditorMessage.ClickedGenerateKey())
+              .children(t('editor.generateKey')),
+          flagRow('server-editor-legacy', 'editor.legacy', 'legacyProtocol'),
+          flagRow('server-editor-disabled', 'editor.disabled', 'disabled'),
+          h.div.class(DIALOG_ACTIONS_CLASSES).children(
+            button(h, 'secondary', 'xl')
+              .on('click', ServerEditorMessage.Closed())
+              .children(t('common.cancel')),
+            button(h, 'default', 'xl')
+              .attr('type', 'submit')
+              .disabled(
+                locked || isDuplicateName || isInvalidName || hasInvalidEnv || hasInvalidHeaders,
+              )
+              .children(t('editor.apply')),
+          ),
+          h.small
+            .class('mt-3 block text-right text-[11px] text-mac-label-secondary')
+            .children(t('editor.footnote')),
+        ),
       ],
     });
   },

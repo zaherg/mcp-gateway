@@ -23,7 +23,7 @@ export const CONFIG_TOO_LARGE = 'Configuration exceeds the size limit.';
 export const SAFE_NAME =
   /^(?!(?:constructor|toString|toLocaleString|valueOf|hasOwnProperty|isPrototypeOf|propertyIsEnumerable|__proto__|__defineGetter__|__defineSetter__|__lookupGetter__|__lookupSetter__)$)[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
-export const SENSITIVE_ENV_KEYS = new Set([
+const SENSITIVE_ENV_KEYS = new Set([
   'PATH',
   'HOME',
   'PYTHONSTARTUP',
@@ -34,10 +34,8 @@ export const SENSITIVE_ENV_KEYS = new Set([
   'ZDOTDIR',
 ]);
 
-export const sensitiveEnvOverrides = (env: Readonly<Record<string, string>> | undefined) => {
-  if (!env) return [];
-  return Object.keys(env).filter((key) => SENSITIVE_ENV_KEYS.has(key.toUpperCase()));
-};
+export const sensitiveEnvOverrides = (env: Readonly<Record<string, string>> | undefined) =>
+  env ? Object.keys(env).filter((key) => SENSITIVE_ENV_KEYS.has(key.toUpperCase())) : [];
 
 const ENV_REFERENCE_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
 const LITERAL_TOKEN_PATTERN = /^[\x21-\x7e]{32,512}$/;
@@ -58,18 +56,13 @@ const isLiteralTokenSlot = (slot: unknown) =>
   isUnexpandedLiteral(slot.token) &&
   LITERAL_TOKEN_PATTERN.test(slot.token);
 
-const hasLiteralSecretValue = (key: string, value: unknown) => {
-  if (!isUnexpandedLiteral(value)) return false;
-  if (WELL_KNOWN_SECRET_PREFIX_PATTERN.test(value)) return true;
-  return SECRET_KEY_NAME_PATTERN.test(key) && value.trim().length >= 8;
-};
+const hasLiteralSecretValue = (key: string, value: unknown) =>
+  isUnexpandedLiteral(value) &&
+  (WELL_KNOWN_SECRET_PREFIX_PATTERN.test(value) ||
+    (SECRET_KEY_NAME_PATTERN.test(key) && value.trim().length >= 8));
 
-const hasUrlLiteralSecret = (url: unknown) => {
-  if (!isUnexpandedLiteral(url)) return false;
-  const match = URL_SECRET_QUERY_PATTERN.exec(url);
-  if (!match?.[1]) return false;
-  return !ENV_REFERENCE_PATTERN.test(match[1]);
-};
+const hasUrlLiteralSecret = (url: unknown) =>
+  isUnexpandedLiteral(url) && URL_SECRET_QUERY_PATTERN.test(url);
 
 const hasArgsLiteralSecret = (args: unknown) => {
   if (!Array.isArray(args)) return false;
@@ -78,18 +71,15 @@ const hasArgsLiteralSecret = (args: unknown) => {
     if (typeof item !== 'string') continue;
     if (
       isUnexpandedLiteral(item) &&
-      (WELL_KNOWN_SECRET_PREFIX_PATTERN.test(item) || hasUrlLiteralSecret(item))
-    ) {
+      (WELL_KNOWN_SECRET_PREFIX_PATTERN.test(item) || URL_SECRET_QUERY_PATTERN.test(item))
+    )
       return true;
-    }
     const match = ARG_SECRET_PATTERN.exec(item);
-    if (match) {
-      if (match[1] !== undefined) {
-        if (isUnexpandedLiteral(match[1])) return true;
-      } else {
-        const next = args[i + 1];
-        if (isUnexpandedLiteral(next) && !next.startsWith('-')) return true;
-      }
+    if (!match) continue;
+    if (match[1] !== undefined) {
+      if (isUnexpandedLiteral(match[1])) return true;
+    } else if (isUnexpandedLiteral(args[i + 1]) && !(args[i + 1] as string).startsWith('-')) {
+      return true;
     }
   }
   return false;
@@ -100,69 +90,36 @@ export const hasUnmigratedSecretLiterals = (
   source: string | Node,
   format: ConfigFormat = 'json',
 ) => {
-  let root: Node | undefined;
-  if (typeof source === 'string') {
-    const parsed = parseConfigTree(source, format);
-    root = parsed.ok ? parsed.root : undefined;
-  } else {
-    root = source;
-  }
+  const parsed = typeof source === 'string' ? parseConfigTree(source, format) : undefined;
+  const root = typeof source === 'string' ? (parsed?.ok ? parsed.root : undefined) : source;
   const value: unknown = root ? getNodeValue(root) : undefined;
   if (!isRecord(value) || !isRecord(value.mcpServers))
     return { gateway: false, servers: [], warnings: [] };
   const gateway = isLiteralTokenSlot(value.gateway);
   const servers: string[] = [];
-  const warnings: string[] = [];
-  if (gateway) warnings.push('gateway.token');
+  const warnings: string[] = gateway ? ['gateway.token'] : [];
   for (const [name, server] of Object.entries(value.mcpServers)) {
     if (!isRecord(server)) continue;
-    let flagged = false;
-    if (isLiteralTokenSlot(server)) {
-      flagged = true;
-      warnings.push(`${name}.token`);
-    }
-    if (isRecord(server.env)) {
-      for (const [key, envVal] of Object.entries(server.env)) {
-        if (hasLiteralSecretValue(key, envVal)) {
-          flagged = true;
-          warnings.push(`${name}.env.${key}`);
-        }
+    const before = warnings.length;
+    if (isLiteralTokenSlot(server)) warnings.push(`${name}.token`);
+    for (const field of ['env', 'headers'] as const) {
+      const map = server[field];
+      if (!isRecord(map)) continue;
+      for (const [key, val] of Object.entries(map)) {
+        if (hasLiteralSecretValue(key, val)) warnings.push(`${name}.${field}.${key}`);
       }
     }
-    if (isRecord(server.headers)) {
-      for (const [key, headerVal] of Object.entries(server.headers)) {
-        if (hasLiteralSecretValue(key, headerVal)) {
-          flagged = true;
-          warnings.push(`${name}.headers.${key}`);
-        }
-      }
-    }
-    if (hasArgsLiteralSecret(server.args)) {
-      flagged = true;
-      warnings.push(`${name}.args`);
-    }
-    if (hasUrlLiteralSecret(server.url)) {
-      flagged = true;
-      warnings.push(`${name}.url`);
-    }
-    if (flagged) servers.push(name);
+    if (hasArgsLiteralSecret(server.args)) warnings.push(`${name}.args`);
+    if (hasUrlLiteralSecret(server.url)) warnings.push(`${name}.url`);
+    if (warnings.length > before) servers.push(name);
   }
   return { gateway, servers, warnings };
 };
 
 // Fixed messages only: parser diagnostics must not echo configuration credentials.
 const syntaxError = () => new Error('Configuration syntax is invalid or contains duplicate keys.');
-
-const SYNTAX_MESSAGE = 'Configuration syntax is invalid.';
-const DUPLICATE_MESSAGE = 'Duplicate property names are not allowed.';
-const DEPTH_MESSAGE = 'Configuration is nested too deeply.';
 // The schema nests four levels; the parser recurses per level and overflows on unbounded depth.
 const MAX_CONFIG_DEPTH = 64;
-
-interface ConfigSourceRange {
-  offset: number;
-  length: number;
-}
 
 /** A fixed problem message with a source range when the parser can locate one. */
 export interface ConfigIssue {
@@ -171,11 +128,7 @@ export interface ConfigIssue {
   length?: number;
 }
 
-interface ConfigTextIssue extends ConfigSourceRange {
-  message: string;
-}
-
-type ConfigTree = { ok: true; root: Node } | { ok: false; issue: ConfigTextIssue };
+type ConfigTree = { ok: true; root: Node } | { ok: false; issue: Required<ConfigIssue> };
 
 const duplicateKey = (node: Node): Node | undefined => {
   if (node.type === 'object') {
@@ -201,7 +154,11 @@ const tooDeep = (text: string) => {
   for (let token = scanner.scan(); token !== SyntaxKind.EOF; token = scanner.scan()) {
     if (token === SyntaxKind.OpenBraceToken || token === SyntaxKind.OpenBracketToken) {
       if (open.push(token) > MAX_CONFIG_DEPTH)
-        return { message: DEPTH_MESSAGE, offset: scanner.getTokenOffset(), length: 1 };
+        return {
+          message: 'Configuration is nested too deeply.',
+          offset: scanner.getTokenOffset(),
+          length: 1,
+        };
     } else if (
       // The parser skips a mismatched closer without leaving its level, so only a match pops.
       (token === SyntaxKind.CloseBraceToken && open.at(-1) === SyntaxKind.OpenBraceToken) ||
@@ -214,6 +171,10 @@ const tooDeep = (text: string) => {
 
 /** Parses once and reports the first depth, syntax or duplicate-key problem with its range. */
 export const parseConfigTree = (text: string, format: ConfigFormat = 'json'): ConfigTree => {
+  const fail = (message: string, offset = 0, length = 0): ConfigTree => ({
+    ok: false,
+    issue: { message, offset, length },
+  });
   const deep = tooDeep(text);
   if (deep) return { ok: false, issue: deep };
   const errors: ParseError[] = [];
@@ -222,19 +183,11 @@ export const parseConfigTree = (text: string, format: ConfigFormat = 'json'): Co
     allowTrailingComma: format === 'jsonc',
     allowEmptyContent: false,
   });
-  const error = errors[0];
-  if (error)
-    return {
-      ok: false,
-      issue: { message: SYNTAX_MESSAGE, offset: error.offset, length: error.length },
-    };
-  if (!root) return { ok: false, issue: { message: SYNTAX_MESSAGE, offset: 0, length: 0 } };
-  const duplicate = duplicateKey(root);
-  if (duplicate)
-    return {
-      ok: false,
-      issue: { message: DUPLICATE_MESSAGE, offset: duplicate.offset, length: duplicate.length },
-    };
+  if (errors[0])
+    return fail('Configuration syntax is invalid.', errors[0].offset, errors[0].length);
+  if (!root) return fail('Configuration syntax is invalid.');
+  const dup = duplicateKey(root);
+  if (dup) return fail('Duplicate property names are not allowed.', dup.offset, dup.length);
   return { ok: true, root };
 };
 
@@ -242,11 +195,8 @@ export const parseConfigTree = (text: string, format: ConfigFormat = 'json'): Co
 export const configRange = (root: Node, path: JSONPath, key = false) => {
   const node = findNodeAtLocation(root, path);
   if (!node) return undefined;
-  if (key && node.parent?.type === 'property') {
-    const name = node.parent.children?.[0];
-    return name ? { offset: name.offset, length: name.length } : undefined;
-  }
-  return { offset: node.offset, length: node.length };
+  const target = key && node.parent?.type === 'property' ? node.parent.children?.[0] : node;
+  return target ? { offset: target.offset, length: target.length } : undefined;
 };
 
 const checkedTree = (text: string, format: ConfigFormat) => {
@@ -265,57 +215,29 @@ export const formatConfigDocument = (text: string, format: ConfigFormat = 'json'
 export const parseConfigDocument = (
   source: string | Node,
   format: ConfigFormat = 'json',
-): unknown => {
-  return getNodeValue(typeof source === 'string' ? checkedTree(source, format) : source);
-};
+): unknown => getNodeValue(typeof source === 'string' ? checkedTree(source, format) : source);
 
 /** Plain-object check shared with the runtime schemas. */
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
-
-interface Rename {
-  path: JSONPath;
-  from: string;
-  to: string;
-}
 
 /** Change only differing leaves. Retained blocks and source environment references stay intact. */
 export const editConfigDocument = (
   text: string,
   next: unknown,
   format: ConfigFormat = 'json',
-  rename?: Rename,
+  rename?: { path: JSONPath; from: string; to: string },
 ) => {
   let root = checkedTree(text, format);
   if (rename && rename.from !== rename.to) {
     const source = findNodeAtLocation(root, [...rename.path, rename.from]);
-    if (!source?.parent || findNodeAtLocation(root, [...rename.path, rename.to]))
-      throw syntaxError();
-    const key = source.parent.children?.[0];
-    if (!key) throw syntaxError();
+    const key = source?.parent?.children?.[0];
+    if (!key || findNodeAtLocation(root, [...rename.path, rename.to])) throw syntaxError();
     text = applyEdits(text, [
       { offset: key.offset, length: key.length, content: JSON.stringify(rename.to) },
     ]);
     root = checkedTree(text, format);
   }
-  const original: unknown = getNodeValue(root);
-  // No formatting pass: jsonc-parser's edit ranges include neighboring comments/lines.
-  // Direct value edits and unformatted structural edits leave retained trivia byte-identical.
-  const change = (path: JSONPath, before: unknown, after: unknown) => {
-    if (Object.is(before, after)) return;
-    if (isRecord(before) && isRecord(after)) {
-      for (const key of Object.keys(before)) {
-        if (!Object.hasOwn(after, key)) set([...path, key], undefined);
-      }
-      for (const [key, value] of Object.entries(after))
-        change([...path, key], Object.hasOwn(before, key) ? before[key] : undefined, value);
-    } else if (Array.isArray(before) && Array.isArray(after)) {
-      for (let index = before.length - 1; index >= after.length; index--)
-        set([...path, index], undefined);
-      for (let index = 0; index < after.length; index++)
-        change([...path, index], before[index], after[index]);
-    } else set(path, after);
-  };
   const set = (path: JSONPath, value: unknown) => {
     const edits = modify(text, path, value, {});
     text = applyEdits(text, edits);
@@ -328,7 +250,21 @@ export const editConfigDocument = (
         text = text.slice(0, lineStart) + text.slice(lineEnd + 1);
     }
   };
-  change([], original, next);
+  // No formatting pass: jsonc-parser's edit ranges include neighboring comments/lines.
+  const change = (path: JSONPath, before: unknown, after: unknown) => {
+    if (Object.is(before, after)) return;
+    if (isRecord(before) && isRecord(after)) {
+      for (const key of Object.keys(before)) {
+        if (!Object.hasOwn(after, key)) set([...path, key], undefined);
+      }
+      for (const [key, value] of Object.entries(after))
+        change([...path, key], Object.hasOwn(before, key) ? before[key] : undefined, value);
+    } else if (Array.isArray(before) && Array.isArray(after)) {
+      for (let i = before.length - 1; i >= after.length; i--) set([...path, i], undefined);
+      for (let i = 0; i < after.length; i++) change([...path, i], before[i], after[i]);
+    } else set(path, after);
+  };
+  change([], getNodeValue(root), next);
   checkedTree(text, format);
   return text;
 };

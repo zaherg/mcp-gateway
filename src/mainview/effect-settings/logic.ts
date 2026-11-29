@@ -1,3 +1,5 @@
+export { formatImportNotice as formatImportStatus } from '@mcp-gateway/mainview/effect-app/logic';
+
 export interface SavedGatewaySnapshot {
   readonly host: string;
   readonly port: number;
@@ -45,10 +47,7 @@ export const computeHostPatch = (
   hostInput: string,
   saved: SavedGatewaySnapshot | null,
   locked: boolean,
-): string | null => {
-  if (!saved || locked || hostInput === saved.host) return null;
-  return hostInput;
-};
+): string | null => (!saved || locked || hostInput === saved.host ? null : hostInput);
 
 export const computePortPatch = (
   portInput: string,
@@ -57,8 +56,7 @@ export const computePortPatch = (
 ): number | null => {
   if (!saved || locked) return null;
   const nextPort = portInput.trim() === '' ? 0 : Number(portInput);
-  if (Number.isNaN(nextPort) || nextPort === saved.port) return null;
-  return nextPort;
+  return Number.isNaN(nextPort) || nextPort === saved.port ? null : nextPort;
 };
 
 export const computePeersPatch = (
@@ -69,20 +67,13 @@ export const computePeersPatch = (
   if (!saved || locked) return null;
   const nextPeers = parsePeerList(peersText);
   const currentPeers = saved.allowedPeers ?? undefined;
-  if (JSON.stringify(nextPeers) === JSON.stringify(currentPeers)) return null;
-  return { allowedPeers: nextPeers ?? null };
+  return JSON.stringify(nextPeers) === JSON.stringify(currentPeers)
+    ? null
+    : { allowedPeers: nextPeers ?? null };
 };
 
 export const computeTokenPatch = (
   tokenInput: string,
   saved: SavedGatewaySnapshot | null,
   locked: boolean,
-): string | null => {
-  if (!saved || locked || tokenInput === (saved.token ?? '')) return null;
-  return tokenInput;
-};
-
-export const formatImportStatus = (count: number): string =>
-  count > 0
-    ? `Imported ${count} server${count === 1 ? '' : 's'} from Claude Desktop / Cursor.`
-    : 'No new servers found in Claude Desktop or Cursor.';
+): string | null => (!saved || locked || tokenInput === (saved.token ?? '') ? null : tokenInput);

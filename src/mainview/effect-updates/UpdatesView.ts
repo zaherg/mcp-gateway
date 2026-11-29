@@ -1,85 +1,78 @@
 import { UiSchema } from '@effect/ui';
 import { Html } from '@effect/ui/html';
-import { Schema } from 'effect';
+import { Schema as S } from 'effect';
 
 import {
+  LocaleSchema,
   UpdateStatusSchema,
   type UpdateStatusValue,
 } from '@mcp-gateway/mainview/effect-app/schemas';
 import {
-  buttonClasses,
-  iconCircleHelp,
-  LocaleSchema,
+  button,
+  DIALOG_INTRO_CLASSES,
+  icon,
   renderAlert,
   renderToggleRow,
 } from '@mcp-gateway/mainview/effect-ui';
-import { type Translate, translator } from '@mcp-gateway/shared/i18n';
+import { type MessageKey, type Translate, translator } from '@mcp-gateway/shared/i18n';
 
 // The clock format follows the macOS region, not the interface language, as it did before.
 export const updateCheckedLabel = (value: string | null, t: Translate): string => {
   if (!value) return t('updates.notChecked');
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return t('updates.checkTimeUnavailable');
-  return t('updates.lastChecked', {
-    time: date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-  });
+  return Number.isNaN(date.getTime())
+    ? t('updates.checkTimeUnavailable')
+    : t('updates.lastChecked', {
+        time: date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      });
 };
 
-export const formatBytes = (bytes: number): string => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+export const formatBytes = (bytes: number): string =>
+  bytes < 1024
+    ? `${bytes} B`
+    : bytes < 1024 * 1024
+      ? `${(bytes / 1024).toFixed(1)} KB`
+      : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+
+const VERSIONED_STATUS: Partial<
+  Record<UpdateStatusValue['phase'], readonly [MessageKey, MessageKey]>
+> = {
+  downloading: ['updates.status.downloadingVersion', 'updates.status.downloading'],
+  available: ['updates.status.availableVersion', 'updates.status.available'],
+  ready: ['updates.status.readyVersion', 'updates.status.ready'],
 };
 
 export const updateStatusText = (update: UpdateStatusValue, t: Translate): string => {
-  switch (update.phase) {
-    case 'checking':
-      return t('updates.status.checking');
-    case 'downloading':
-      return update.availableVersion
-        ? t('updates.status.downloadingVersion', { version: update.availableVersion })
-        : t('updates.status.downloading');
-    case 'available':
-      return update.availableVersion
-        ? t('updates.status.availableVersion', { version: update.availableVersion })
-        : t('updates.status.available');
-    case 'ready':
-      return update.availableVersion
-        ? t('updates.status.readyVersion', { version: update.availableVersion })
-        : t('updates.status.ready');
-    case 'restarting':
-      return t('updates.status.restarting');
-    case 'error':
-      return update.error ?? t('common.updateOperationFailed');
-    case 'idle':
-      return update.checkedAt ? t('updates.status.upToDate') : t('updates.status.neverChecked');
-  }
+  const pair = VERSIONED_STATUS[update.phase];
+  if (pair)
+    return update.availableVersion ? t(pair[0], { version: update.availableVersion }) : t(pair[1]);
+  if (update.phase === 'error') return update.error ?? t('common.updateOperationFailed');
+  if (update.phase === 'idle')
+    return t(update.checkedAt ? 'updates.status.upToDate' : 'updates.status.neverChecked');
+  return t(update.phase === 'checking' ? 'updates.status.checking' : 'updates.status.restarting');
 };
 
-export const UpdatesProps = Schema.Struct({
+export const UpdatesProps = S.Struct({
   locale: LocaleSchema,
   updateState: UpdateStatusSchema,
-  busy: Schema.Boolean,
-  updateBusy: Schema.Boolean,
-  configurationLocked: Schema.Boolean,
-  error: Schema.NullOr(Schema.String),
+  busy: S.Boolean,
+  updateBusy: S.Boolean,
+  configurationLocked: S.Boolean,
+  error: S.NullOr(S.String),
 });
-
-export const UpdatesModel = Schema.Struct({});
-
+export const UpdatesModel = S.Struct({});
 export const UpdatesMessage = UiSchema.TaggedEnum({
   DismissedError: {},
   ClickedCheck: {},
   ClickedInstallOrRelaunch: {},
-  ToggledAutomatic: { automatic: Schema.Boolean },
+  ToggledAutomatic: { automatic: S.Boolean },
 });
-
 export const UpdatesEvent = UiSchema.TaggedEnum({
   RequestedDismissError: {},
   RequestedCheck: {},
   RequestedInstall: {},
   RequestedRestart: {},
-  RequestedToggleAutomatic: { automatic: Schema.Boolean },
+  RequestedToggleAutomatic: { automatic: S.Boolean },
 });
 
 export const UpdatesView = Html.component({
@@ -90,17 +83,20 @@ export const UpdatesView = Html.component({
   events: UpdatesEvent,
 }).make({
   init: ($) => {
-    const shouldAutoCheck = $.props.updateState.supported && $.props.updateState.phase === 'idle';
     const step = $.set({});
-    return shouldAutoCheck ? step.emit(UpdatesEvent.RequestedCheck()) : step;
+    return $.props.updateState.supported && $.props.updateState.phase === 'idle'
+      ? step.emit(UpdatesEvent.RequestedCheck())
+      : step;
   },
   update: {
     DismissedError: ($) => $.emit(UpdatesEvent.RequestedDismissError()),
     ClickedCheck: ($) => $.emit(UpdatesEvent.RequestedCheck()),
     ClickedInstallOrRelaunch: ($) =>
-      $.props.updateState.phase === 'ready'
-        ? $.emit(UpdatesEvent.RequestedRestart())
-        : $.emit(UpdatesEvent.RequestedInstall()),
+      $.emit(
+        $.props.updateState.phase === 'ready'
+          ? UpdatesEvent.RequestedRestart()
+          : UpdatesEvent.RequestedInstall(),
+      ),
     ToggledAutomatic: ($, { automatic }) =>
       $.emit(UpdatesEvent.RequestedToggleAutomatic({ automatic })),
   },
@@ -114,85 +110,80 @@ export const UpdatesView = Html.component({
     const toggleDisabled =
       busy || updateBusy || configurationLocked || updateState.phase === 'restarting';
     const actionsDisabled = toggleDisabled || inProgress;
+    const progressPercent = updateState.progressPercent ?? null;
+    const downloadedBytes = updateState.downloadedBytes ?? null;
+    const totalBytes = updateState.totalBytes ?? null;
 
-    const progressPercent =
-      updateState.progressPercent ?? updateState.downloadProgress?.percent ?? null;
-    const downloadedBytes =
-      updateState.downloadedBytes ?? updateState.downloadProgress?.bytesDownloaded ?? null;
-    const totalBytes = updateState.totalBytes ?? updateState.downloadProgress?.totalBytes ?? null;
-    const showProgress = inProgress || progressPercent !== null;
-
-    const progressParts: string[] = [];
-    if (progressPercent !== null) progressParts.push(`${progressPercent}%`);
-    if (downloadedBytes !== null && downloadedBytes > 0) {
-      if (totalBytes !== null && totalBytes > 0) {
-        progressParts.push(`${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}`);
-      } else {
-        progressParts.push(formatBytes(downloadedBytes));
-      }
-    }
-    const progressLabel = progressParts.join(' · ');
+    const progressLabel = [
+      progressPercent !== null ? `${progressPercent}%` : null,
+      downloadedBytes !== null && downloadedBytes > 0
+        ? totalBytes !== null && totalBytes > 0
+          ? `${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}`
+          : formatBytes(downloadedBytes)
+        : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
     const statusText = updateStatusText(updateState, t);
 
-    let progressBar = h.div
-      .class('update-progress')
-      .attr('role', 'progressbar')
-      .attr('aria-label', t('updates.progress'))
-      .attr('aria-valuemin', '0')
-      .attr('aria-valuemax', '100')
-      .attr('aria-valuetext', progressLabel || statusText)
-      .attr('aria-busy', String(inProgress));
-    if (progressPercent !== null) {
-      progressBar = progressBar.attr('aria-valuenow', String(progressPercent));
-    }
+    const summaryRow = (label: string, value: string, role?: 'status') =>
+      h.div
+        .class('grid min-w-0 gap-1')
+        .children(
+          h.span.class('text-[12px] font-normal text-mac-label-secondary').children(label),
+          h.strong
+            .attr('role', role)
+            .class('text-[13px] leading-[1.5] font-medium wrap-anywhere text-mac-label')
+            .children(value),
+        );
 
-    const progressFill =
-      progressPercent !== null
-        ? h.span.style({ width: `${Math.min(100, Math.max(0, progressPercent))}%` })
-        : h.span;
-
-    const handleToggleAutomatic = (automatic: boolean) =>
-      UpdatesMessage.ToggledAutomatic({ automatic });
-
-    return h.div.class('updates-content').children(
-      h.p.class('dialog-intro').children(t('updates.intro')),
-      error
-        ? renderAlert(h, {
-            kind: 'error',
-            dismissLabel: t('common.dismissError'),
-            onDismiss: UpdatesMessage.DismissedError(),
-            content: error,
-          })
-        : null,
+    return h.div.class('min-w-0').children(
+      h.p.class(`${DIALOG_INTRO_CLASSES} mb-4`).children(t('updates.intro')),
+      error &&
+        renderAlert(h, {
+          dismissLabel: t('common.dismissError'),
+          onDismiss: UpdatesMessage.DismissedError(),
+          content: error,
+        }),
       !updateState.supported
-        ? h.p.class('update-unavailable').children(t('updates.unsupported'))
+        ? h.p
+            .class('text-[13px] leading-[1.6] text-mac-label-secondary')
+            .children(t('updates.unsupported'))
         : [
             h.div
-              .class('update-summary')
+              .class(
+                'grid grid-cols-[repeat(auto-fit,minmax(min(180px,100%),1fr))] gap-x-5 gap-y-3 rounded-mac-item border border-mac-border bg-mac-group px-4 py-3.5',
+              )
               .children(
-                h.div.children(
-                  h.span.class('update-label').children(t('updates.installed')),
-                  h.strong.children(updateState.installedVersion ?? t('updates.unknown')),
+                summaryRow(
+                  t('updates.installed'),
+                  updateState.installedVersion ?? t('updates.unknown'),
                 ),
-                h.div.children(
-                  h.span.class('update-label').children(t('updates.statusLabel')),
-                  h.strong.attr('role', 'status').children(statusText),
-                ),
-                updateState.availableVersion
-                  ? h.div.children(
-                      h.span.class('update-label').children(t('updates.availableLabel')),
-                      h.strong.children(updateState.availableVersion),
-                    )
-                  : null,
+                summaryRow(t('updates.statusLabel'), statusText, 'status'),
+                updateState.availableVersion &&
+                  summaryRow(t('updates.availableLabel'), updateState.availableVersion),
               ),
-            showProgress
-              ? h.div.children(
-                  progressBar.children(progressFill),
-                  progressLabel
-                    ? h.p.class('mt-1 text-[11px] text-mac-label-secondary').children(progressLabel)
-                    : null,
-                )
-              : null,
+            (inProgress || progressPercent !== null) &&
+              h.div.children(
+                h.div
+                  .class('update-progress')
+                  .attrs({
+                    role: 'progressbar',
+                    'aria-label': t('updates.progress'),
+                    'aria-valuemin': '0',
+                    'aria-valuemax': '100',
+                    'aria-valuetext': progressLabel || statusText,
+                    'aria-busy': String(inProgress),
+                    'aria-valuenow': progressPercent !== null ? String(progressPercent) : undefined,
+                  })
+                  .children(
+                    progressPercent !== null
+                      ? h.span.style({ width: `${Math.min(100, Math.max(0, progressPercent))}%` })
+                      : h.span,
+                  ),
+                progressLabel &&
+                  h.p.class('mt-1 text-[11px] text-mac-label-secondary').children(progressLabel),
+              ),
             h.p
               .class('mt-3 text-[11px] text-mac-label-secondary')
               .children(updateCheckedLabel(updateState.checkedAt, t)),
@@ -201,45 +192,37 @@ export const UpdatesView = Html.component({
               key: 'updates-automatic',
               label: t('updates.automatic'),
               description: t('updates.automaticDescription'),
+              className: 'mt-3 border-y border-mac-separator',
               disabled: toggleDisabled,
               checked: updateState.automaticUpdates,
-              onToggle: handleToggleAutomatic,
+              onToggle: (automatic) => UpdatesMessage.ToggledAutomatic({ automatic }),
             }),
-            h.div.class('update-actions').children(
-              h.button
-                .attr('type', 'button')
-                .attr('data-slot', 'button')
-                .attr('data-variant', 'secondary')
-                .attr('data-size', 'xl')
-                .class(buttonClasses('secondary', 'xl'))
+            h.div.class('mt-4 flex flex-wrap gap-2').children(
+              button(h, 'secondary', 'xl')
                 .disabled(actionsDisabled)
                 .on('click', () => UpdatesMessage.ClickedCheck())
                 .children(
-                  updateState.phase === 'checking'
-                    ? t('updates.checkingButton')
-                    : t('updates.check'),
+                  t(updateState.phase === 'checking' ? 'updates.checkingButton' : 'updates.check'),
                 ),
-              updateAvailable || updateReady
-                ? h.button
-                    .attr('type', 'button')
-                    .attr('data-slot', 'button')
-                    .attr('data-variant', 'default')
-                    .attr('data-size', 'xl')
-                    .class(buttonClasses('default', 'xl'))
-                    .disabled(updateReady ? toggleDisabled : actionsDisabled)
-                    .on('click', () => UpdatesMessage.ClickedInstallOrRelaunch())
-                    .children(
-                      updateState.phase === 'downloading'
-                        ? t('updates.downloadingButton')
-                        : 'Install and Relaunch',
-                    )
-                : null,
+              (updateAvailable || updateReady) &&
+                button(h, 'default', 'xl')
+                  .disabled(updateReady ? toggleDisabled : actionsDisabled)
+                  .on('click', () => UpdatesMessage.ClickedInstallOrRelaunch())
+                  .children(
+                    updateState.phase === 'downloading'
+                      ? t('updates.downloadingButton')
+                      : 'Install and Relaunch',
+                  ),
             ),
             h.p
               .class(
                 'mt-4 flex items-start gap-2 text-[11px] leading-[1.6] text-mac-label-secondary',
               )
-              .children(iconCircleHelp(h, 'mt-0.5 size-4 shrink-0'), ' ', t('updates.restartNote')),
+              .children(
+                icon(h, 'circleHelp', 'mt-0.5 size-4 shrink-0'),
+                ' ',
+                t('updates.restartNote'),
+              ),
           ],
     );
   },

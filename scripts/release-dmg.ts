@@ -2,17 +2,13 @@ import { mkdir, mkdtemp, realpath, rm, rmdir, writeFile } from 'node:fs/promises
 import { join } from 'node:path';
 
 import { type CommandRunner, runCommand } from '@mcp-gateway/core/process';
+import { isRecord } from '@mcp-gateway/shared/config-document';
 
-interface DmgCleanup {
-  ok: boolean;
-  mount: string;
-  detail: string;
-}
+type DmgCleanup = { ok: boolean; mount: string; detail: string };
 
-const object = (value: unknown) => {
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw new Error('DMG mount inspection returned invalid data.');
-  return value as Record<string, unknown>;
+const assertRecord = (value: unknown) => {
+  if (!isRecord(value)) throw new Error('DMG mount inspection returned invalid data.');
+  return value;
 };
 
 /** Own the attach attempt, including a mount that appears after cancellation. */
@@ -20,11 +16,7 @@ export const withDmgMount = async <T>(
   imagePath: string,
   scratch: string,
   verify: (mount: string) => Promise<T>,
-  options: {
-    run?: CommandRunner;
-    signal?: AbortSignal;
-    onCleanup?: (result: DmgCleanup) => void;
-  } = {},
+  options: { run?: CommandRunner; signal?: AbortSignal; onCleanup?: (r: DmgCleanup) => void } = {},
 ) => {
   const run = options.run ?? runCommand;
   const image = await realpath(imagePath);
@@ -43,18 +35,19 @@ export const withDmgMount = async <T>(
     await writeFile(plist, info.stdout, { mode: 0o600 });
     const converted = await run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plist], 15_000);
     if (converted.exitCode !== 0) throw new Error('DMG mount inspection conversion failed.');
-    const document = object(JSON.parse(converted.stdout));
+    const document = assertRecord(JSON.parse(converted.stdout));
     if (!Array.isArray(document.images)) throw new Error('DMG mount inspection is incomplete.');
     let matches = 0;
     for (const value of document.images) {
-      const entry = object(value);
+      const entry = assertRecord(value);
       if (typeof entry['image-path'] !== 'string' || !Array.isArray(entry['system-entities']))
         throw new Error('DMG image identity is incomplete.');
-      for (const value of entry['system-entities']) {
-        const entity = object(value);
-        if (entity['mount-point'] === undefined) continue;
-        if (typeof entity['mount-point'] !== 'string') throw new Error('Invalid DMG mount path.');
-        if (entity['mount-point'] !== mount) continue;
+      for (const raw of entry['system-entities']) {
+        const entity = assertRecord(raw);
+        const point = entity['mount-point'];
+        if (point === undefined) continue;
+        if (typeof point !== 'string') throw new Error('Invalid DMG mount path.');
+        if (point !== mount) continue;
         if (entry['image-path'] !== image) throw new Error('Owned DMG mount has a foreign image.');
         matches++;
       }

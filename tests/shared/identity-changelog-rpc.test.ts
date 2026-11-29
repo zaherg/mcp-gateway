@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { changelogBlocks, changelogSection } from '@mcp-gateway/shared/changelog';
 import { appNameFor, PRODUCTION_IDENTIFIER, TEST_IDENTIFIER } from '@mcp-gateway/shared/identity';
-import { type LoginStatus, needsLoginRetry } from '@mcp-gateway/shared/rpc';
+import { type LoginStatus, needsLoginRetry } from '@mcp-gateway/shared/types';
 
 describe('identity', () => {
   test('appNameFor returns dev app name only for the test identifier', () => {

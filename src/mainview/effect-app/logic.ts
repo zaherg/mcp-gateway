@@ -1,12 +1,6 @@
 import { Redacted } from 'effect';
 
-import type {
-  AppModelValue,
-  AppSnapshotRedacted,
-  GatewaySnapshotRedacted,
-  UpdateStatusValue,
-  VisibleErrorValue,
-} from '@mcp-gateway/mainview/effect-app/schemas';
+import type { AppModelValue, AppSnapshotRedacted } from '@mcp-gateway/mainview/effect-app/schemas';
 import {
   type DocumentRedacted,
   formConfig,
@@ -14,11 +8,7 @@ import {
   type ServerEditorState,
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
 import { changelogSection } from '@mcp-gateway/shared/changelog';
-import {
-  type ConfigFormat,
-  editConfigDocument,
-  SAFE_NAME,
-} from '@mcp-gateway/shared/config-document';
+import { editConfigDocument, SAFE_NAME } from '@mcp-gateway/shared/config-document';
 import type { Locale, Translate } from '@mcp-gateway/shared/i18n';
 import type { ConfigFile } from '@mcp-gateway/shared/types';
 
@@ -27,24 +17,10 @@ export interface Rename {
   readonly to: string;
 }
 
-export interface DerivedAppState {
-  readonly gateway: GatewaySnapshotRedacted | undefined;
-  readonly format: ConfigFormat;
-  readonly filename: string;
-  readonly dirty: boolean;
-  readonly stale: boolean;
-  readonly config: ConfigFile | null;
-  readonly existingNames: ReadonlySet<string>;
-  readonly rawOperationalError: VisibleErrorValue | null;
-  readonly operationalError: VisibleErrorValue | null;
-  readonly updateState: UpdateStatusValue | undefined;
-  readonly updateRestarting: boolean;
-  readonly configurationLocked: boolean;
-  readonly whatsNewPending: boolean;
-  readonly updatesOpen: boolean;
-  readonly competingDialog: boolean;
-  readonly updatesTriggerDisabled: boolean;
-}
+export const formatImportNotice = (count: number): string =>
+  count === 0
+    ? 'No new servers found in Claude Desktop or Cursor.'
+    : `Imported ${count} ${count === 1 ? 'server' : 'servers'} from Claude Desktop / Cursor.`;
 
 export const initialAppModel = (
   locale: Locale = 'en_US',
@@ -82,152 +58,115 @@ export const applyIncomingSnapshot = (
   model: AppModelValue,
   nextSnapshot: AppSnapshotRedacted,
   startedEditSeq: number = model.editSequence,
-): AppModelValue => {
-  const shouldReplaceDoc =
+): AppModelValue => ({
+  ...model,
+  locale: nextSnapshot.language.locale,
+  snapshot: nextSnapshot,
+  doc:
     !model.doc?.dirty &&
     model.activeModal?.kind !== 'serverEditor' &&
-    startedEditSeq === model.editSequence;
-  return {
-    ...model,
-    locale: nextSnapshot.language.locale,
-    snapshot: nextSnapshot,
-    doc: shouldReplaceDoc ? cleanDocFromSnapshot(nextSnapshot) : model.doc,
-  };
-};
-
-export interface OperationSuccessOptions {
-  readonly saved: boolean;
-  readonly startedEditSeq: number;
-  readonly submittedText: Redacted.Redacted<string> | null;
-}
+    startedEditSeq === model.editSequence
+      ? cleanDocFromSnapshot(nextSnapshot)
+      : model.doc,
+});
 
 export const applyOperationSuccess = (
   model: AppModelValue,
   nextSnapshot: AppSnapshotRedacted,
-  options: OperationSuccessOptions,
+  options: {
+    readonly saved: boolean;
+    readonly startedEditSeq: number;
+    readonly submittedText: Redacted.Redacted<string> | null;
+  },
 ): AppModelValue => {
-  let nextDoc = model.doc;
-  if (options.saved) {
-    const currentDoc = model.doc;
-    const expectedText = options.submittedText ?? currentDoc?.text ?? null;
-    if (
-      currentDoc &&
-      expectedText &&
+  let doc = model.doc;
+  if (options.saved && model.doc) {
+    const expected = options.submittedText ?? model.doc.text;
+    doc =
       model.editSequence === options.startedEditSeq &&
-      Redacted.value(currentDoc.text) === Redacted.value(expectedText)
-    ) {
-      nextDoc = cleanDocFromSnapshot(nextSnapshot);
-    } else if (currentDoc) {
-      nextDoc = {
-        text: currentDoc.text,
-        revision: nextSnapshot.gateway.revision,
-        dirty: Redacted.value(currentDoc.text) !== Redacted.value(nextSnapshot.gateway.configText),
-      };
-    }
+      Redacted.value(model.doc.text) === Redacted.value(expected)
+        ? cleanDocFromSnapshot(nextSnapshot)
+        : {
+            text: model.doc.text,
+            revision: nextSnapshot.gateway.revision,
+            dirty:
+              Redacted.value(model.doc.text) !== Redacted.value(nextSnapshot.gateway.configText),
+          };
   }
-  return {
-    ...model,
-    locale: nextSnapshot.language.locale,
-    snapshot: nextSnapshot,
-    doc: nextDoc,
-  };
+  return { ...model, locale: nextSnapshot.language.locale, snapshot: nextSnapshot, doc };
 };
 
-export const computeDerivedState = (
-  model: AppModelValue,
-  changelogText: string,
-): DerivedAppState => {
-  const snapshot = model.snapshot;
-  const gateway = snapshot?.gateway;
-  const format: ConfigFormat = gateway?.configFormat ?? 'json';
-  const filename = gateway?.configPath.split('/').at(-1) ?? 'mcp.json';
-  const doc = model.doc;
-  const dirty = doc?.dirty ?? false;
-  const stale = Boolean(doc && gateway && doc.dirty && doc.revision !== gateway.revision);
-
-  const parsed = doc ? formConfig(Redacted.value(doc.text), format) : null;
-  // An unreadable stored key leaves the file valid: keep the form, whose Generate is the repair.
-  const config =
-    gateway?.configError && gateway.configError.code !== 'KeyUnavailable' && !doc?.dirty
-      ? null
-      : parsed;
-  const existingNames = new Set(Object.keys(config?.mcpServers ?? {}));
-
-  const rawOperationalError = gateway?.operationalError ?? null;
-  const operationalError =
-    rawOperationalError &&
-    rawOperationalError.occurrenceId !== model.dismissedOpErrorId &&
-    !model.error
-      ? rawOperationalError
-      : null;
-
-  const updateState = snapshot?.update;
+const computeModalState = (model: AppModelValue, changelogText: string) => {
+  const updateState = model.snapshot?.update;
   const updateRestarting = updateState?.phase === 'restarting';
-  const configurationLocked = Boolean(updateRestarting);
-
   const whatsNewPending = Boolean(
-    snapshot?.whatsNew &&
+    model.snapshot?.whatsNew &&
       !model.whatsNewClosed &&
-      changelogSection(changelogText, snapshot.whatsNew),
+      changelogSection(changelogText, model.snapshot.whatsNew),
   );
   const updatesOpen = model.activeModal?.kind === 'updates';
   const competingDialog =
     model.activeModal?.kind === 'serverEditor' ||
     model.activeModal?.kind === 'keyMigration' ||
     (model.activeModal === null && whatsNewPending);
-  const updatesTriggerDisabled =
-    model.busy || configurationLocked || updateRestarting || competingDialog;
-
   return {
-    gateway,
-    format,
-    filename,
-    dirty,
-    stale,
-    config,
-    existingNames,
-    rawOperationalError,
-    operationalError,
     updateState,
     updateRestarting,
-    configurationLocked,
+    configurationLocked: updateRestarting,
     whatsNewPending,
     updatesOpen,
     competingDialog,
-    updatesTriggerDisabled,
+    updatesTriggerDisabled: model.busy || updateRestarting || competingDialog,
   };
 };
+
+export const computeDerivedState = (model: AppModelValue, changelogText: string) => {
+  const gateway = model.snapshot?.gateway;
+  const doc = model.doc;
+  const parsed = doc ? formConfig(Redacted.value(doc.text), gateway?.configFormat ?? 'json') : null;
+  // An unreadable stored key leaves the file valid: keep the form, whose Generate is the repair.
+  const config =
+    gateway?.configError && gateway.configError.code !== 'KeyUnavailable' && !doc?.dirty
+      ? null
+      : parsed;
+  const rawOperationalError = gateway?.operationalError ?? null;
+  return {
+    gateway,
+    filename: gateway?.configPath.split('/').at(-1) ?? 'mcp.json',
+    dirty: doc?.dirty ?? false,
+    stale: Boolean(doc && gateway && doc.dirty && doc.revision !== gateway.revision),
+    config,
+    existingNames: new Set(Object.keys(config?.mcpServers ?? {})),
+    rawOperationalError,
+    operationalError:
+      rawOperationalError &&
+      rawOperationalError.occurrenceId !== model.dismissedOpErrorId &&
+      !model.error
+        ? rawOperationalError
+        : null,
+    ...computeModalState(model, changelogText),
+  };
+};
+
+export type DerivedAppState = ReturnType<typeof computeDerivedState>;
 
 export const resolveUpdatesRequest = (
   model: AppModelValue,
   changelogText: string,
 ): AppModelValue => {
-  const derived = computeDerivedState(model, changelogText);
-  if (derived.updateRestarting) {
-    const nextModal = model.activeModal?.kind === 'updates' ? null : model.activeModal;
-    if (nextModal === model.activeModal && !model.updatesRequested) {
-      return model;
-    }
-    return { ...model, activeModal: nextModal, updatesRequested: false };
-  }
-  if (!model.updatesRequested || !derived.updateState) {
-    return model;
-  }
-  if (!derived.updateState.supported) {
-    const nextModal = model.activeModal?.kind === 'updates' ? null : model.activeModal;
-    return { ...model, activeModal: nextModal, updatesRequested: false };
-  }
-  if (derived.updatesOpen) {
-    return { ...model, updatesRequested: false };
-  }
-  if (derived.updatesTriggerDisabled) {
-    return model;
-  }
-  return {
-    ...model,
-    updatesRequested: false,
-    activeModal: { kind: 'updates' },
-  };
+  const modal = computeModalState(model, changelogText);
+  const closeUpdates = model.activeModal?.kind === 'updates' ? null : model.activeModal;
+  if (modal.updateRestarting)
+    return closeUpdates === model.activeModal && !model.updatesRequested
+      ? model
+      : { ...model, activeModal: closeUpdates, updatesRequested: false };
+  if (!model.updatesRequested || !modal.updateState) return model;
+  if (!modal.updateState.supported)
+    return { ...model, activeModal: closeUpdates, updatesRequested: false };
+  if (modal.updatesOpen) return { ...model, updatesRequested: false };
+  return modal.updatesTriggerDisabled
+    ? model
+    : { ...model, updatesRequested: false, activeModal: { kind: 'updates' } };
 };
 
 export type CommitPayloadResult =
@@ -246,13 +185,12 @@ export const buildCommitPayload = (
 ): CommitPayloadResult => {
   if (!model.doc) return null;
   const gateway = model.snapshot?.gateway;
-  const format: ConfigFormat = gateway?.configFormat ?? 'json';
-  const baseText = gateway ? Redacted.value(gateway.configText) : Redacted.value(model.doc.text);
+  const baseText = Redacted.value(gateway ? gateway.configText : model.doc.text);
   try {
     const nextText = editConfigDocument(
       baseText,
       nextConfig,
-      format,
+      gateway?.configFormat ?? 'json',
       rename ? { path: ['mcpServers'], ...rename } : undefined,
     );
     return {
@@ -261,10 +199,7 @@ export const buildCommitPayload = (
       expectedRevision: gateway?.revision ?? model.doc.revision,
     };
   } catch (error) {
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 };
 
@@ -278,32 +213,24 @@ export const planServerApply = (
   t: Translate,
 ): ServerApplyPlan => {
   const trimmedName = editor.name.trim();
-  // Saving would reject the name anyway; "__proto__" would also replace the draft's prototype
-  // below instead of adding a server, silently dropping a renamed one.
-  if (!SAFE_NAME.test(trimmedName)) {
-    return { ok: false, error: t('app.serverFieldsInvalid') };
-  }
-  if (trimmedName !== editor.original && Object.hasOwn(config.mcpServers, trimmedName)) {
+  // Saving would reject the name anyway; "__proto__" would replace the draft's prototype.
+  if (!SAFE_NAME.test(trimmedName)) return { ok: false, error: t('app.serverFieldsInvalid') };
+  if (trimmedName !== editor.original && Object.hasOwn(config.mcpServers, trimmedName))
     return { ok: false, error: t('app.serverExists') };
-  }
   const rawToken = editor.token !== null ? Redacted.value(editor.token) : undefined;
   // An empty custom field is a mistake, not a request to inherit the global key.
-  if (rawToken === '') {
-    return { ok: false, error: t('app.serverKeyEmpty') };
-  }
+  if (rawToken === '') return { ok: false, error: t('app.serverKeyEmpty') };
+
   let args: string[] | undefined;
   let env: Record<string, string> | undefined;
   let headers: Record<string, string> | undefined;
   try {
     if (editor.type === 'stdio') {
-      if (!Array.isArray(editor.args) || !editor.args.every((arg) => typeof arg === 'string')) {
+      if (!Array.isArray(editor.args) || !editor.args.every((arg) => typeof arg === 'string'))
         return { ok: false, error: t('app.argumentsInvalid') };
-      }
       args = [...editor.args];
       env = keyValueRowsToRecord(editor.env, t('app.environmentInvalid'));
-    } else {
-      headers = keyValueRowsToRecord(editor.headers, t('app.headersInvalid'));
-    }
+    } else headers = keyValueRowsToRecord(editor.headers, t('app.headersInvalid'));
   } catch (failure) {
     return {
       ok: false,
@@ -319,13 +246,12 @@ export const planServerApply = (
     token: rawToken,
     tokenRef: editor.tokenRef ?? undefined,
   };
-  const server =
+  const servers = { ...config.mcpServers };
+  if (editor.original) delete servers[editor.original];
+  servers[trimmedName] =
     editor.type === 'stdio'
       ? { command: editor.command, args, env, cwd: editor.cwd || undefined, ...shared }
       : { url: editor.url, headers, ...shared };
-  const servers = { ...config.mcpServers };
-  if (editor.original) delete servers[editor.original];
-  servers[trimmedName] = server;
   const rename =
     editor.original && editor.original !== trimmedName
       ? { from: editor.original, to: trimmedName }

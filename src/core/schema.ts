@@ -18,7 +18,7 @@ export const ownRecord = <Item extends z.ZodType>(item: Item) =>
       for (const [key, entry] of Object.entries(value)) {
         const parsed = item.safeParse(entry);
         if (!parsed.success) {
-          ctx.addIssue({ code: 'custom' });
+          ctx.addIssue({ code: 'custom', path: [key] });
           return z.NEVER;
         }
         entries.push([key, parsed.data]);

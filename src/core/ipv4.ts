@@ -1,4 +1,3 @@
-/** An IPv4 network as unsigned 32-bit integers; `network` has no host bits set. */
 interface Ipv4Range {
   network: number;
   mask: number;
@@ -6,21 +5,17 @@ interface Ipv4Range {
 
 const OCTET = /^(0|[1-9][0-9]{0,2})$/;
 
-const normalizeIpv4Text = (text: string) => {
+/** A strict dotted-quad IPv4 address (or IPv4-mapped IPv6 `::ffff:...`) as an unsigned integer, or null. */
+export const ipv4Number = (text: string) => {
+  let normalized = text;
   if (/^::ffff:/i.test(text)) {
     const suffix = text.slice(7);
     if (/^[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(suffix)) {
       const [high = 0, low = 0] = suffix.split(':').map((part) => Number.parseInt(part, 16));
-      return `${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`;
-    }
-    return suffix;
+      normalized = `${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`;
+    } else normalized = suffix;
   }
-  return text;
-};
-
-/** A strict dotted-quad IPv4 address (or IPv4-mapped IPv6 `::ffff:...`) as an unsigned integer, or null. */
-export const ipv4Number = (text: string) => {
-  const parts = normalizeIpv4Text(text).split('.');
+  const parts = normalized.split('.');
   if (parts.length !== 4) return null;
   let value = 0;
   for (const part of parts) {
@@ -50,25 +45,16 @@ const knownRange = (text: string) => {
   return range;
 };
 
-/** Shared address space (RFC 6598): Tailscale assigns it, and so does carrier-grade NAT. */
 const SHARED_RANGE = knownRange('100.64.0.0/10');
-
-export const isSharedIpv4 = (address: number) => inIpv4Range(address, SHARED_RANGE);
-
-/** Link-local / cloud-metadata IPv4 address space (169.254.0.0/16). */
 const LINK_LOCAL_RANGE = knownRange('169.254.0.0/16');
-
-export const isLinkLocalIpv4 = (address: number) => inIpv4Range(address, LINK_LOCAL_RANGE);
-
-/** Private-use space (RFC 1918) and shared space. Listener addresses and allowed peers stay inside these. */
 const LOCAL_RANGES = [
   ...['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'].map(knownRange),
   SHARED_RANGE,
 ];
 
+export const isSharedIpv4 = (address: number) => inIpv4Range(address, SHARED_RANGE);
+export const isLinkLocalIpv4 = (address: number) => inIpv4Range(address, LINK_LOCAL_RANGE);
 export const isLocalIpv4 = (address: number) =>
   LOCAL_RANGES.some((range) => inIpv4Range(address, range));
-
-/** True when every address in `range` is inside one local range. */
 export const isLocalRange = (range: Ipv4Range) =>
   LOCAL_RANGES.some((local) => range.mask >= local.mask && inIpv4Range(range.network, local));

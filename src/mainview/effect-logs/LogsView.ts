@@ -1,8 +1,13 @@
-import { Command, Component, UiSchema } from '@effect/ui';
+import { Command, type Component, UiSchema } from '@effect/ui';
 import { Html, HtmlSubscription } from '@effect/ui/html';
-import { Switch } from '@effect/ui-kit';
-import { Effect, Layer, Schema } from 'effect';
+import { Effect, Layer, Option, Schema } from 'effect';
 
+import { LocaleSchema } from '@mcp-gateway/mainview/effect-app/schemas';
+import {
+  formatRpcError,
+  GatewayRpc,
+  type RpcOutcome,
+} from '@mcp-gateway/mainview/effect-app/services';
 import {
   applyLogPage,
   availableLogServers,
@@ -10,107 +15,122 @@ import {
   filterLogEntries,
   formatLogEntryForCopy,
 } from '@mcp-gateway/mainview/effect-logs/buffer';
-import { LogsDom, LogsRpc } from '@mcp-gateway/mainview/effect-logs/services';
+import { LogsDom } from '@mcp-gateway/mainview/effect-logs/services';
 import {
-  buttonClasses,
+  button,
   INPUT_CLASSES,
-  iconCheck,
-  iconCircleHelp,
-  iconCopy,
-  iconEraser,
-  LocaleSchema,
+  icon,
+  PANEL_CLASSES,
   renderAlert,
   renderNativeSelect,
-  SELECT_OPTION_CLASSES,
-  SWITCH_ROOT_CLASSES,
-  SWITCH_THUMB_CLASSES,
+  renderSwitch,
 } from '@mcp-gateway/mainview/effect-ui';
-import { type Locale, translator } from '@mcp-gateway/shared/i18n';
-import { LOG_LEVELS, LOG_LIMITS, type LogEntry, type LogLevel } from '@mcp-gateway/shared/types';
+import { translator } from '@mcp-gateway/shared/i18n';
+import {
+  LOG_LEVELS,
+  LOG_LIMITS,
+  type LogEntry,
+  type LogLevel,
+  type LogPage,
+} from '@mcp-gateway/shared/types';
 
-export const LogLevelSchema = Schema.Literals(LOG_LEVELS);
-export const LogLevelFilterSchema = Schema.Union([LogLevelSchema, Schema.Literal('')]);
+const S = Schema;
+export const LogLevelSchema = S.Literals(LOG_LEVELS);
+export const LogLevelFilterSchema = S.Union([LogLevelSchema, S.Literal('')]);
 
-export const LogEntrySchema = Schema.Struct({
-  id: Schema.Number,
-  time: Schema.String,
-  server: Schema.NullOr(Schema.String),
+export const LogEntrySchema = S.Struct({
+  id: S.Number,
+  time: S.String,
+  server: S.NullOr(S.String),
   level: LogLevelSchema,
-  source: Schema.Literals(['logger', 'stderr', 'controller']),
-  text: Schema.String,
-  truncated: Schema.Boolean,
+  source: S.Literals(['logger', 'stderr', 'controller']),
+  text: S.String,
+  truncated: S.Boolean,
 });
 
-export const LogPageSchema = Schema.Struct({
-  entries: Schema.Array(LogEntrySchema),
-  cursor: Schema.Number,
-  generation: Schema.Number,
-  gap: Schema.Boolean,
-  hasMore: Schema.Boolean,
+export const LogPageSchema = S.Struct({
+  entries: S.Array(LogEntrySchema),
+  cursor: S.Number,
+  generation: S.Number,
+  gap: S.Boolean,
+  hasMore: S.Boolean,
 });
 
-export const PollPhaseSchema = Schema.Literals(['polling', 'clearing']);
+export const PollPhaseSchema = S.Literals(['polling', 'clearing']);
+export const LogsProps = S.Struct({ servers: S.Array(S.String), locale: LocaleSchema });
 
-export const LogsProps = Schema.Struct({
-  servers: Schema.Array(Schema.String),
-  locale: LocaleSchema,
-});
-
-export const LogsModel = Schema.Struct({
-  entries: Schema.Array(LogEntrySchema),
-  cursor: Schema.Number,
-  bufferGeneration: Schema.NullOr(Schema.Number),
-  gap: Schema.Boolean,
+export const LogsModel = S.Struct({
+  entries: S.Array(LogEntrySchema),
+  cursor: S.Number,
+  bufferGeneration: S.NullOr(S.Number),
+  gap: S.Boolean,
   level: LogLevelFilterSchema,
-  server: Schema.String,
-  text: Schema.String,
-  followTail: Schema.Boolean,
-  infoOpen: Schema.Boolean,
-  copiedId: Schema.NullOr(Schema.Number),
-  readError: Schema.NullOr(Schema.String),
-  clearError: Schema.NullOr(Schema.String),
+  server: S.String,
+  text: S.String,
+  followTail: S.Boolean,
+  infoOpen: S.Boolean,
+  copiedId: S.NullOr(S.Number),
+  readError: S.NullOr(S.String),
+  clearError: S.NullOr(S.String),
   pollPhase: PollPhaseSchema,
 });
+
+const LogErrorFields = { kind: S.Literals(['rpc', 'bridge']), message: S.String };
 
 export const LogsMessage = UiSchema.TaggedEnum({
   PollTicked: {},
   PollSucceeded: { page: LogPageSchema },
-  PollFailed: { kind: Schema.Literals(['rpc', 'bridge']), message: Schema.String },
+  PollFailed: LogErrorFields,
   ClickedClear: {},
   ClearSucceeded: {},
-  ClearFailed: { kind: Schema.Literals(['rpc', 'bridge']), message: Schema.String },
-  ChangedLevel: { level: Schema.String },
-  ChangedServer: { server: Schema.String },
-  ChangedSearch: { text: Schema.String },
+  ClearFailed: LogErrorFields,
+  ChangedLevel: { level: S.String },
+  ChangedServer: { server: S.String },
+  ChangedSearch: { text: S.String },
   ToggledFollowTail: {},
   ScrolledList: {},
-  MeasuredScrollBottom: { atBottom: Schema.Boolean },
+  MeasuredScrollBottom: { atBottom: S.Boolean },
   ToggledInfo: {},
   DismissedReadError: {},
   DismissedClearError: {},
-  ClickedCopy: { entryId: Schema.Number, text: Schema.String },
-  CopyCompleted: { entryId: Schema.Number, copied: Schema.Boolean },
-  CopyBadgeExpired: { entryId: Schema.Number },
+  ClickedCopy: { entryId: S.Number, text: S.String },
+  CopyCompleted: { entryId: S.Number, copied: S.Boolean },
+  CopyBadgeExpired: { entryId: S.Number },
   PressedFindShortcut: {},
 });
 
+const runLogRpc = (
+  effect: Effect.Effect<RpcOutcome<LogPage>>,
+  onSuccess: (page: LogPage) => typeof LogsMessage.Type,
+  onFailure: (error: { kind: 'rpc' | 'bridge'; message: string }) => typeof LogsMessage.Type,
+) =>
+  effect.pipe(
+    Effect.timeoutOption(`${LOG_LIMITS.requestTimeoutMs} millis`),
+    Effect.map((maybe) =>
+      Option.isNone(maybe)
+        ? onFailure({ kind: 'bridge', message: 'Local log request timed out.' })
+        : maybe.value.ok
+          ? onSuccess(maybe.value.value)
+          : onFailure({ kind: maybe.value.error.kind, message: formatRpcError(maybe.value.error) }),
+    ),
+  );
+
 export class ReadLogsPage extends Command.Service<ReadLogsPage>()('mcp-gateway/logs/ReadLogsPage', {
-  args: { after: Schema.Number },
+  args: { after: S.Number },
   success: LogsMessage,
   mode: 'switch',
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* LogsRpc;
-      return ({ after }) =>
-        rpc.readLogs({ after }).pipe(
-          Effect.match({
-            onSuccess: (page) => LogsMessage.PollSucceeded({ page }),
-            onFailure: (error) =>
-              LogsMessage.PollFailed({ kind: error.kind, message: error.message }),
-          }),
-        );
-    }),
+    Effect.map(
+      GatewayRpc,
+      (rpc) =>
+        ({ after }) =>
+          runLogRpc(
+            rpc.readLogs({ after }),
+            (page) => LogsMessage.PollSucceeded({ page }),
+            LogsMessage.PollFailed,
+          ),
+    ),
   );
 }
 
@@ -120,89 +140,68 @@ export class ClearLogs extends Command.Service<ClearLogs>()('mcp-gateway/logs/Cl
   mode: 'switch',
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* LogsRpc;
-      return () =>
-        rpc.clearLogs().pipe(
-          Effect.match({
-            onSuccess: () => LogsMessage.ClearSucceeded(),
-            onFailure: (error) =>
-              LogsMessage.ClearFailed({ kind: error.kind, message: error.message }),
-          }),
-        );
-    }),
+    Effect.map(
+      GatewayRpc,
+      (rpc) => () =>
+        runLogRpc(rpc.clearLogs(), () => LogsMessage.ClearSucceeded(), LogsMessage.ClearFailed),
+    ),
   );
 }
 
 export class CopyLogEntry extends Command.Service<CopyLogEntry>()('mcp-gateway/logs/CopyLogEntry', {
-  args: { entryId: Schema.Number, text: Schema.String },
+  args: { entryId: S.Number, text: S.String },
   success: LogsMessage,
   mode: 'switch',
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const dom = yield* LogsDom;
-      return ({ entryId, text }) =>
-        dom
-          .copyText(text)
-          .pipe(Effect.map((copied) => LogsMessage.CopyCompleted({ entryId, copied })));
-    }),
+    Effect.map(
+      LogsDom,
+      (dom) =>
+        ({ entryId, text }) =>
+          Effect.map(dom.copyText(text), (copied) =>
+            LogsMessage.CopyCompleted({ entryId, copied }),
+          ),
+    ),
   );
 }
 
 export class FocusSearch extends Command.Service<FocusSearch>()('mcp-gateway/logs/FocusSearch', {
   args: {},
 }) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const dom = yield* LogsDom;
-      return () => dom.focusSearchInput().pipe(Effect.as(Component.noop));
-    }),
-  );
+  static readonly layer = this.toLayer(Effect.map(LogsDom, (dom) => () => dom.focusSearchInput()));
 }
 
 export class ScrollToBottom extends Command.Service<ScrollToBottom>()(
   'mcp-gateway/logs/ScrollToBottom',
-  {
-    args: {},
-  },
+  { args: {} },
 ) {
-  static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const dom = yield* LogsDom;
-      return () => dom.scrollToBottom().pipe(Effect.as(Component.noop));
-    }),
-  );
+  static readonly layer = this.toLayer(Effect.map(LogsDom, (dom) => () => dom.scrollToBottom()));
 }
 
 export class CheckScrollBottom extends Command.Service<CheckScrollBottom>()(
   'mcp-gateway/logs/CheckScrollBottom',
-  {
-    args: {},
-    success: LogsMessage,
-    mode: 'switch',
-  },
+  { args: {}, success: LogsMessage, mode: 'switch' },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const dom = yield* LogsDom;
-      return () =>
-        dom
-          .isScrolledToBottom()
-          .pipe(Effect.map((atBottom) => LogsMessage.MeasuredScrollBottom({ atBottom })));
-    }),
+    Effect.map(
+      LogsDom,
+      (dom) => () =>
+        Effect.map(dom.isScrolledToBottom(), (atBottom) =>
+          LogsMessage.MeasuredScrollBottom({ atBottom }),
+        ),
+    ),
   );
 }
 
 export const SchedulePollWait = Command.make(
   'mcp-gateway/logs/SchedulePollWait',
-  { args: { delayMs: Schema.Number }, mode: 'switch' },
+  { args: { delayMs: S.Number }, mode: 'switch' },
   ({ delayMs }) => Effect.sleep(`${delayMs} millis`).pipe(Effect.as(LogsMessage.PollTicked())),
 );
 
 export const ExpireCopyBadge = Command.make(
   'mcp-gateway/logs/ExpireCopyBadge',
-  { args: { entryId: Schema.Number }, mode: 'switch' },
+  { args: { entryId: S.Number }, mode: 'switch' },
   ({ entryId }) =>
     Effect.sleep('1500 millis').pipe(Effect.as(LogsMessage.CopyBadgeExpired({ entryId }))),
 );
@@ -216,23 +215,33 @@ export const LogsCommandLayers = Layer.mergeAll(
   CheckScrollBottom.layer,
 );
 
-const resolveTranslator = (locale: Locale) => translator(locale);
+const LEVEL_PILL_BASE =
+  'rounded-[4px] px-1.5 py-[1px] text-center text-[10px] font-semibold uppercase whitespace-nowrap';
+const LEVEL_PILL_TONES: Record<LogLevel, string> = {
+  debug: 'bg-mac-fill-secondary text-mac-label',
+  info: 'bg-mac-blue/16 text-mac-link',
+  warn: 'bg-mac-orange/20 text-mac-orange',
+  error: 'bg-mac-red/18 text-mac-red-ink',
+};
 
-const initialModel = (): typeof LogsModel.Type => ({
-  entries: [...EMPTY_LOG_BUFFER.entries],
-  cursor: EMPTY_LOG_BUFFER.cursor,
-  bufferGeneration: EMPTY_LOG_BUFFER.bufferGeneration,
-  gap: EMPTY_LOG_BUFFER.gap,
-  level: '',
-  server: '',
-  text: '',
-  followTail: true,
-  infoOpen: false,
-  copiedId: null,
+const EMPTY_LOG_STATE = {
+  ...EMPTY_LOG_BUFFER,
+  entries: [] as LogEntry[],
   readError: null,
   clearError: null,
-  pollPhase: 'polling',
-});
+  pollPhase: 'polling' as const,
+};
+
+type LogsStep = Component.Step<typeof LogsModel.Type, typeof LogsMessage.Type, never, never>;
+
+const followTail = (
+  $: LogsStep,
+  patch: Partial<typeof LogsModel.Type>,
+  follow = $.model.followTail,
+) => {
+  const step = $.evolve(patch);
+  return follow ? step.run(ScrollToBottom.make()) : step;
+};
 
 export const LogsView = Html.component({
   name: 'LogsView',
@@ -240,7 +249,16 @@ export const LogsView = Html.component({
   model: LogsModel,
   message: LogsMessage,
 }).make({
-  init: ($) => $.set(initialModel()).run(ReadLogsPage.make({ after: 0 })),
+  init: ($) =>
+    $.set({
+      ...EMPTY_LOG_STATE,
+      level: '',
+      server: '',
+      text: '',
+      followTail: true,
+      infoOpen: false,
+      copiedId: null,
+    }).run(ReadLogsPage.make({ after: 0 })),
   update: {
     PollTicked: ($) =>
       $.model.pollPhase === 'polling'
@@ -248,79 +266,37 @@ export const LogsView = Html.component({
         : $.model,
     PollSucceeded: ($, { page }) => {
       if ($.model.pollPhase !== 'polling') return $.model;
-      const nextBuffer = applyLogPage(
-        {
-          entries: $.model.entries,
-          cursor: $.model.cursor,
-          bufferGeneration: $.model.bufferGeneration,
-          gap: $.model.gap,
-        },
-        page,
+      const next = $.evolve({ ...applyLogPage($.model, page), readError: null }).run(
+        SchedulePollWait.make({ delayMs: page.hasMore ? 0 : 2000 }),
       );
-      const nextStep = $.evolve({
-        entries: nextBuffer.entries,
-        cursor: nextBuffer.cursor,
-        bufferGeneration: nextBuffer.bufferGeneration,
-        gap: nextBuffer.gap,
-        readError: null,
-      }).run(SchedulePollWait.make({ delayMs: page.hasMore ? 0 : 2000 }));
-      return $.model.followTail && page.entries.length > 0
-        ? nextStep.run(ScrollToBottom.make())
-        : nextStep;
+      return $.model.followTail && page.entries.length > 0 ? next.run(ScrollToBottom.make()) : next;
     },
-    PollFailed: ($, { kind, message }) => {
-      if ($.model.pollPhase !== 'polling') return $.model;
-      const t = resolveTranslator($.props.locale);
-      return $.evolve({
-        readError: kind === 'rpc' ? message : t('logs.readFailed'),
-      }).run(SchedulePollWait.make({ delayMs: 2000 }));
-    },
-    ClickedClear: ($) => {
-      if ($.model.pollPhase === 'clearing') return $.model;
-      return $.evolve({
-        pollPhase: 'clearing' as const,
-        clearError: null,
-      }).run(
-        Command.interrupt(ReadLogsPage),
-        Command.interrupt(SchedulePollWait),
-        ClearLogs.make(),
-      );
-    },
-    ClearSucceeded: ($) =>
+    PollFailed: ($, { kind, message }) =>
+      $.model.pollPhase !== 'polling'
+        ? $.model
+        : $.evolve({
+            readError: kind === 'rpc' ? message : translator($.props.locale)('logs.readFailed'),
+          }).run(SchedulePollWait.make({ delayMs: 2000 })),
+    ClickedClear: ($) =>
+      $.model.pollPhase === 'clearing'
+        ? $.model
+        : $.evolve({ pollPhase: 'clearing' as const, clearError: null }).run(
+            Command.interrupt(ReadLogsPage),
+            Command.interrupt(SchedulePollWait),
+            ClearLogs.make(),
+          ),
+    ClearSucceeded: ($) => $.evolve(EMPTY_LOG_STATE).run(ReadLogsPage.make({ after: 0 })),
+    ClearFailed: ($, { kind, message }) =>
       $.evolve({
-        entries: [],
-        cursor: 0,
-        bufferGeneration: null,
-        gap: false,
-        readError: null,
-        clearError: null,
+        clearError: kind === 'rpc' ? message : translator($.props.locale)('logs.clearFailed'),
         pollPhase: 'polling' as const,
-      }).run(ReadLogsPage.make({ after: 0 })),
-    ClearFailed: ($, { kind, message }) => {
-      const t = resolveTranslator($.props.locale);
-      return $.evolve({
-        clearError: kind === 'rpc' ? message : t('logs.clearFailed'),
-        pollPhase: 'polling' as const,
-      }).run(ReadLogsPage.make({ after: $.model.cursor }));
-    },
-    ChangedLevel: ($, { level }) => {
-      const nextLevel: LogLevel | '' = LOG_LEVELS.find((item) => item === level) ?? '';
-      const step = $.evolve({ level: nextLevel });
-      return $.model.followTail ? step.run(ScrollToBottom.make()) : step;
-    },
-    ChangedServer: ($, { server }) => {
-      const step = $.evolve({ server });
-      return $.model.followTail ? step.run(ScrollToBottom.make()) : step;
-    },
-    ChangedSearch: ($, { text }) => {
-      const step = $.evolve({ text });
-      return $.model.followTail ? step.run(ScrollToBottom.make()) : step;
-    },
-    ToggledFollowTail: ($) => {
-      const next = !$.model.followTail;
-      const step = $.evolve({ followTail: next });
-      return next ? step.run(ScrollToBottom.make()) : step;
-    },
+      }).run(ReadLogsPage.make({ after: $.model.cursor })),
+    ChangedLevel: ($, { level }) =>
+      followTail($, { level: LOG_LEVELS.find((item) => item === level) ?? '' }),
+    ChangedServer: ($, { server }) => followTail($, { server }),
+    ChangedSearch: ($, { text }) => followTail($, { text }),
+    ToggledFollowTail: ($) =>
+      followTail($, { followTail: !$.model.followTail }, !$.model.followTail),
     ScrolledList: ($) => $.run(CheckScrollBottom.make()),
     MeasuredScrollBottom: ($, { atBottom }) =>
       atBottom === $.model.followTail ? $.model : $.evolve({ followTail: atBottom }),
@@ -337,191 +313,175 @@ export const LogsView = Html.component({
   subscriptions: () => [
     HtmlSubscription.onDocument(
       'keydown',
-      (event) =>
-        (event.meta || event.ctrl) && event.key.toLowerCase() === 'f'
+      (e) =>
+        (e.meta || e.ctrl) && e.key.toLowerCase() === 'f'
           ? LogsMessage.PressedFindShortcut()
           : undefined,
       { preventDefault: true },
     ),
   ],
   view: (h, model) => {
-    const t = resolveTranslator(h.props.locale);
-    const filtered = filterLogEntries(model.entries, {
-      level: model.level,
-      server: model.server,
-      text: model.text,
-    });
+    const t = translator(h.props.locale);
+    const filtered = filterLogEntries(model.entries, model);
     const serverOptions = availableLogServers(h.props.servers, model.entries);
     const clearing = model.pollPhase === 'clearing' || h.isRunning(ClearLogs);
+    const appSource = t('logs.appSource');
+
+    const filterSelect = (
+      value: string,
+      ariaLabel: string,
+      allLabel: string,
+      values: readonly string[],
+      wrapperClass: string,
+      onChange: (value: string) => typeof LogsMessage.Type,
+    ) =>
+      renderNativeSelect(h, {
+        value,
+        ariaLabel,
+        width: 'fit',
+        wrapperClass,
+        onChange,
+        options: [{ value: '', label: allLabel }, ...values.map((v) => ({ value: v, label: v }))],
+      });
+
+    const errorAlert = (content: string | null, onDismiss: typeof LogsMessage.Type) =>
+      content !== null &&
+      renderAlert(h, { dismissLabel: t('common.dismissError'), onDismiss, content });
+
+    const renderEntry = (entry: LogEntry) =>
+      h.div
+        .key(String(entry.id))
+        .class(
+          'flex flex-col gap-1 border-b border-mac-separator px-2.5 py-1.5 font-mono text-[11px] leading-[1.5] select-text last:border-b-0',
+        )
+        .children(
+          h.div.class('flex min-w-0 items-center gap-2').children(
+            h.time
+              .class('whitespace-nowrap text-mac-label-secondary tabular-nums')
+              .children(entry.time),
+            h.span
+              .class(`${LEVEL_PILL_BASE} ${LEVEL_PILL_TONES[entry.level]}`)
+              .children(entry.level),
+            h.span
+              .class('min-w-0 truncate text-mac-label-secondary')
+              .children(entry.server ?? appSource),
+            button(h, 'ghost', 'icon', 'ml-auto')
+              .attr('aria-label', 'Copy log entry')
+              .on(
+                'click',
+                LogsMessage.ClickedCopy({
+                  entryId: entry.id,
+                  text: formatLogEntryForCopy(entry, appSource),
+                }),
+              )
+              .children(icon(h, model.copiedId === entry.id ? 'check' : 'copy')),
+          ),
+          h.div
+            .class('min-w-0 whitespace-pre-wrap wrap-anywhere text-mac-label')
+            .children(entry.text, entry.truncated ? ` (${t('logs.truncated')})` : ''),
+        );
 
     return h.section
-      .class('panel logs-panel')
+      .class(`${PANEL_CLASSES} logs-panel flex min-w-0 flex-1 flex-col p-4`)
       .attr('aria-label', t('logs.title'))
       .children(
-        h.div.class('log-toolbar').children(
-          renderNativeSelect(h, {
-            value: model.level,
-            ariaLabel: t('logs.level'),
-            width: 'fit',
-            wrapperClass: 'shrink-0',
-            onChange: (level) => LogsMessage.ChangedLevel({ level }),
-            options: [
-              h.option.attr('value', '').class(SELECT_OPTION_CLASSES).children(t('logs.allLevels')),
-              ...LOG_LEVELS.map((value) =>
-                h.option
-                  .key(value)
-                  .attr('value', value)
-                  .class(SELECT_OPTION_CLASSES)
-                  .children(value),
-              ),
-            ],
-          }),
-          renderNativeSelect(h, {
-            value: model.server,
-            ariaLabel: t('logs.server'),
-            width: 'fit',
-            wrapperClass: 'max-w-44 shrink-0',
-            onChange: (server) => LogsMessage.ChangedServer({ server }),
-            options: [
-              h.option
-                .attr('value', '')
-                .class(SELECT_OPTION_CLASSES)
-                .children(t('logs.allServers')),
-              ...serverOptions.map((value) =>
-                h.option
-                  .key(value)
-                  .attr('value', value)
-                  .class(SELECT_OPTION_CLASSES)
-                  .children(value),
-              ),
-            ],
-          }),
+        h.div.class('mb-3 flex flex-wrap items-center gap-2').children(
+          filterSelect(
+            model.level,
+            t('logs.level'),
+            t('logs.allLevels'),
+            LOG_LEVELS,
+            'shrink-0',
+            (level) => LogsMessage.ChangedLevel({ level }),
+          ),
+          filterSelect(
+            model.server,
+            t('logs.server'),
+            t('logs.allServers'),
+            serverOptions,
+            'max-w-44 shrink-0',
+            (server) => LogsMessage.ChangedServer({ server }),
+          ),
           h.div.class('min-w-28 flex-1').children(
             h.input
               .class(INPUT_CLASSES)
-              .attr('data-slot', 'input')
-              .attr('aria-label', t('logs.search'))
-              .attr('placeholder', `${t('logs.search')} (⌘F)`)
-              .attr('maxlength', String(LOG_LIMITS.queryTextCharacters))
+              .attrs({
+                'data-slot': 'input',
+                'aria-label': t('logs.search'),
+                placeholder: `${t('logs.search')} (⌘F)`,
+                maxlength: String(LOG_LIMITS.queryTextCharacters),
+              })
               .value(model.text)
               .on('input', ({ value }) => LogsMessage.ChangedSearch({ text: value }))
               .on('change', ({ value }) => LogsMessage.ChangedSearch({ text: value })),
           ),
-          Switch(h, {
-            props: { checked: model.followTail, disabled: false },
-            onToggle: () => LogsMessage.ToggledFollowTail(),
-            view: (parts) =>
-              h.label
-                .class(
-                  'inline-flex shrink-0 cursor-pointer items-center gap-2 px-1 text-[13px] font-medium text-mac-label select-none',
-                )
-                .attr('for', 'logs-follow-tail')
-                .children(
-                  parts
-                    .root(
-                      h.button
-                        .attr('id', 'logs-follow-tail')
-                        .attr('data-slot', 'switch')
-                        .attr('data-size', 'sm')
-                        .attr('aria-label', 'Follow Tail')
-                        .class(SWITCH_ROOT_CLASSES),
-                    )
-                    .children(
-                      parts.thumb(
-                        h.span.attr('data-slot', 'switch-thumb').class(SWITCH_THUMB_CLASSES),
-                      ),
-                    ),
-                  h.span.children('Follow Tail'),
-                ),
-          }),
-          h.button
-            .attr('type', 'button')
-            .attr('data-slot', 'button')
-            .attr('aria-label', t('logs.clear'))
-            .attr('title', t('logs.clear'))
+          h.label
+            .class(
+              'inline-flex shrink-0 cursor-pointer items-center gap-2 px-1 text-[13px] font-medium text-mac-label select-none',
+            )
+            .attr('for', 'logs-follow-tail')
+            .children(
+              renderSwitch(h, {
+                id: 'logs-follow-tail',
+                ariaLabel: 'Follow Tail',
+                checked: model.followTail,
+                onToggle: () => LogsMessage.ToggledFollowTail(),
+              }),
+              h.span.children('Follow Tail'),
+            ),
+          button(h, 'ghost', 'icon')
+            .attrs({ 'aria-label': t('logs.clear'), title: t('logs.clear') })
             .disabled(clearing)
-            .class(buttonClasses('ghost', 'icon'))
             .on('click', LogsMessage.ClickedClear())
-            .children(iconEraser(h)),
-          h.button
-            .attr('type', 'button')
-            .attr('data-slot', 'button')
-            .attr('aria-label', t('logs.sensitiveTitle'))
-            .attr('aria-expanded', String(model.infoOpen))
-            .attr('title', `${t('logs.sensitiveTitle')} ${t('logs.sensitiveBody')}`)
-            .class(buttonClasses('ghost', 'icon'))
+            .children(icon(h, 'eraser')),
+          button(h, 'ghost', 'icon')
+            .attrs({
+              'aria-label': t('logs.sensitiveTitle'),
+              'aria-expanded': String(model.infoOpen),
+              title: `${t('logs.sensitiveTitle')} ${t('logs.sensitiveBody')}`,
+            })
             .on('click', LogsMessage.ToggledInfo())
-            .children(iconCircleHelp(h)),
+            .children(icon(h, 'circleHelp')),
         ),
         model.infoOpen &&
-          h.div.class('schema-popover mb-3').children(
-            h.p
-              .class('m-0 text-[12px] text-mac-label')
-              .children(h.strong.children(t('logs.sensitiveTitle')), ` ${t('logs.sensitiveBody')}`),
-            h.p.class('m-0 mt-1 text-[11px] text-mac-label-secondary').children(
-              t('logs.limits', {
-                entries: LOG_LIMITS.entries,
-                megabytes: LOG_LIMITS.bytes / 1024 / 1024,
-                kilobytes: LOG_LIMITS.entryBytes / 1024,
-              }),
+          h.div
+            .class('mb-3 rounded-mac-item border border-mac-border bg-mac-group px-3 py-2.5')
+            .children(
+              h.p
+                .class('m-0 text-[12px] text-mac-label')
+                .children(
+                  h.strong.children(t('logs.sensitiveTitle')),
+                  ` ${t('logs.sensitiveBody')}`,
+                ),
+              h.p.class('m-0 mt-1 text-[11px] text-mac-label-secondary').children(
+                t('logs.limits', {
+                  entries: LOG_LIMITS.entries,
+                  megabytes: LOG_LIMITS.bytes / 1024 / 1024,
+                  kilobytes: LOG_LIMITS.entryBytes / 1024,
+                }),
+              ),
             ),
-          ),
-        model.readError !== null &&
-          renderAlert(h, {
-            dismissLabel: t('common.dismissError'),
-            onDismiss: LogsMessage.DismissedReadError(),
-            content: model.readError,
-          }),
-        model.clearError !== null &&
-          renderAlert(h, {
-            dismissLabel: t('common.dismissError'),
-            onDismiss: LogsMessage.DismissedClearError(),
-            content: model.clearError,
-          }),
+        errorAlert(model.readError, LogsMessage.DismissedReadError()),
+        errorAlert(model.clearError, LogsMessage.DismissedClearError()),
         model.gap &&
           h.p
             .attr('role', 'status')
             .class('mb-2 text-[12px] text-mac-label-secondary')
             .children(t('logs.gap')),
         h.section
-          .class('log-entries')
-          .attr('tabindex', '0')
-          .attr('aria-label', t('logs.entries'))
+          .class(
+            'log-entries min-h-[200px] flex-1 overflow-auto rounded-mac-item border border-mac-border bg-mac-field select-text',
+          )
+          .attrs({ tabindex: '0', 'aria-label': t('logs.entries') })
           .on('scroll', LogsMessage.ScrolledList())
           .children(
             filtered.length > 0
-              ? h.div.class('log-table').children(
-                  ...filtered.map((entry: LogEntry) => {
-                    const copied = model.copiedId === entry.id;
-                    const copyText = formatLogEntryForCopy(entry, t('logs.appSource'));
-                    return h.div
-                      .key(String(entry.id))
-                      .class('log-row')
-                      .children(
-                        h.div.class('log-row-header').children(
-                          h.time.class('log-time').children(entry.time),
-                          h.span.class(`log-level-pill ${entry.level}`).children(entry.level),
-                          h.span.class('log-source').children(entry.server ?? t('logs.appSource')),
-                          h.button
-                            .attr('type', 'button')
-                            .attr('data-slot', 'button')
-                            .attr('aria-label', 'Copy log entry')
-                            .class(buttonClasses('ghost', 'icon', 'ml-auto'))
-                            .on(
-                              'click',
-                              LogsMessage.ClickedCopy({ entryId: entry.id, text: copyText }),
-                            )
-                            .children(copied ? iconCheck(h) : iconCopy(h)),
-                        ),
-                        h.div
-                          .class('log-message')
-                          .children(entry.text, entry.truncated ? ` (${t('logs.truncated')})` : ''),
-                      );
-                  }),
-                )
+              ? h.div.class('flex flex-col').children(...filtered.map(renderEntry))
               : h.p
-                  .class('empty-state')
-                  .children(model.entries.length > 0 ? t('logs.noMatches') : t('logs.empty')),
+                  .class(
+                    'flex flex-col items-center gap-3 px-6 py-10 text-center text-[13px] leading-[1.6] text-mac-label-secondary',
+                  )
+                  .children(t(model.entries.length > 0 ? 'logs.noMatches' : 'logs.empty')),
           ),
       );
   },

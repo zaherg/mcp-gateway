@@ -1,252 +1,145 @@
-import { Redacted, Schema } from 'effect';
+import { Redacted, Schema as S } from 'effect';
 
 import {
   DocumentSchema,
   ServerEditorStateSchema,
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
-import { LocaleSchema } from '@mcp-gateway/mainview/effect-ui';
-import type { AppSnapshot, UpdateStatus } from '@mcp-gateway/shared/rpc';
-import type { GatewayErrorCode } from '@mcp-gateway/shared/types';
+import { CATALOG_LOCALES } from '@mcp-gateway/shared/i18n';
+import {
+  APPEARANCE_PREFERENCES,
+  type AppSnapshot,
+  GATEWAY_ERROR_CODES,
+  MENU_COMMANDS,
+  NETWORK_KINDS,
+  SERVER_STATUSES,
+  SERVER_TYPES,
+  UPDATE_PHASES,
+} from '@mcp-gateway/shared/types';
 
-export const TabSchema = Schema.Literals(['overview', 'settings', 'logs']);
+const NullStr = S.NullOr(S.String);
+const OptNullNum = S.optional(S.NullOr(S.Number));
+
+export const LocaleSchema = S.Literals(CATALOG_LOCALES);
+export const TabSchema = S.Literals(['overview', 'settings', 'logs']);
 export type Tab = typeof TabSchema.Type;
+export const ConfigFormatSchema = S.Literals(['json', 'jsonc']);
+export const AppearancePreferenceSchema = S.Literals(APPEARANCE_PREFERENCES);
+export const MenuCommandSchema = S.Literals(MENU_COMMANDS);
+export const NetworkKindSchema = S.Literals(NETWORK_KINDS);
+const GatewayErrorCodeSchema = S.Literals(GATEWAY_ERROR_CODES);
 
-export const ConfigFormatSchema = Schema.Literals(['json', 'jsonc']);
-
-export const NetworkKindSchema = Schema.Literals(['loopback', 'lan', 'tailscale', 'tunnel']);
-
-export const GatewayErrorCodeSchema = Schema.Literals([
-  'InvalidConfig',
-  'KeyUnavailable',
-  'KeySetupFailed',
-  'AmbiguousConfig',
-  'UnsafeFile',
-  'ConfigIO',
-  'StaleRevision',
-  'ConfigLocked',
-  'NetworkPolicy',
-  'BackendFailure',
-  'ListenerFailure',
-  'ShutdownFailure',
-  'Cancelled',
-  'Closed',
-] satisfies readonly GatewayErrorCode[]);
-
-export const VisibleErrorSchema = Schema.Struct({
-  occurrenceId: Schema.String,
-  code: GatewayErrorCodeSchema,
-  message: Schema.String,
-});
-
-export type VisibleErrorValue = typeof VisibleErrorSchema.Type;
-
-export const InterfaceChoiceSchema = Schema.Struct({
-  name: Schema.String,
-  address: Schema.String,
-  netmask: Schema.String,
+export const InterfaceChoiceSchema = S.Struct({
+  name: S.String,
+  address: S.String,
   kind: NetworkKindSchema,
 });
-
-export const KeyMigrationSchema = Schema.Struct({
-  gateway: Schema.Boolean,
-  servers: Schema.Array(Schema.String),
+export const LoginStatusSchema = S.Struct({
+  supported: S.Boolean,
+  enabled: S.Boolean,
+  error: NullStr,
 });
-
+export const VisibleErrorSchema = S.Struct({
+  occurrenceId: S.String,
+  code: GatewayErrorCodeSchema,
+  message: S.String,
+});
+export type VisibleErrorValue = typeof VisibleErrorSchema.Type;
+export const OperationalErrorSchema = S.Struct({ code: S.String, message: S.String });
+export const KeyMigrationSchema = S.Struct({ gateway: S.Boolean, servers: S.Array(S.String) });
 export type KeyMigrationValue = typeof KeyMigrationSchema.Type;
 
-export const ServerSnapshotSchema = Schema.Struct({
-  name: Schema.String,
-  type: Schema.Literals(['stdio', 'http']),
-  endpoint: Schema.String,
-  enabled: Schema.Boolean,
-  status: Schema.Literals(['stopped', 'mounted', 'error', 'disabled']),
-  error: Schema.NullOr(VisibleErrorSchema),
-});
-
-export const GatewaySnapshotRedactedSchema = Schema.Struct({
-  configPath: Schema.String,
+export const GatewaySnapshotRedactedSchema = S.Struct({
+  configPath: S.String,
   configFormat: ConfigFormatSchema,
   /** Redacted so DevTools MCP state and event logs never expose plaintext credentials. */
-  configText: Schema.Redacted(Schema.String),
-  revision: Schema.String,
-  running: Schema.Boolean,
-  interfaces: Schema.Array(InterfaceChoiceSchema),
-  network: Schema.NullOr(NetworkKindSchema),
+  configText: S.Redacted(S.String),
+  revision: S.String,
+  running: S.Boolean,
+  interfaces: S.Array(S.Struct({ ...InterfaceChoiceSchema.fields, netmask: S.String })),
+  network: S.NullOr(NetworkKindSchema),
   keyMigration: KeyMigrationSchema,
-  servers: Schema.Array(ServerSnapshotSchema),
-  configError: Schema.NullOr(VisibleErrorSchema),
-  operationalError: Schema.NullOr(VisibleErrorSchema),
+  servers: S.Array(
+    S.Struct({
+      name: S.String,
+      type: S.Literals(SERVER_TYPES),
+      endpoint: S.String,
+      enabled: S.Boolean,
+      status: S.Literals(SERVER_STATUSES),
+      error: S.NullOr(VisibleErrorSchema),
+    }),
+  ),
+  configError: S.NullOr(VisibleErrorSchema),
+  operationalError: S.NullOr(VisibleErrorSchema),
 });
-
 export type GatewaySnapshotRedacted = typeof GatewaySnapshotRedactedSchema.Type;
 
-export const LoginStatusSchema = Schema.Struct({
-  occurrenceId: Schema.optional(Schema.String),
-  enabled: Schema.Boolean,
-  supported: Schema.Boolean,
-  error: Schema.NullOr(Schema.String),
+export const UpdateStatusSchema = S.Struct({
+  supported: S.Boolean,
+  automaticUpdates: S.Boolean,
+  installedVersion: NullStr,
+  availableVersion: NullStr,
+  phase: S.Literals(UPDATE_PHASES),
+  progressPercent: OptNullNum,
+  downloadedBytes: OptNullNum,
+  totalBytes: OptNullNum,
+  error: NullStr,
+  checkedAt: NullStr,
 });
-
-export const UpdatePhaseSchema = Schema.Literals([
-  'idle',
-  'checking',
-  'available',
-  'downloading',
-  'ready',
-  'restarting',
-  'error',
-]);
-
-export const UpdateDownloadProgressSchema = Schema.Struct({
-  percent: Schema.NullOr(Schema.Number),
-  bytesDownloaded: Schema.Number,
-  totalBytes: Schema.NullOr(Schema.Number),
-});
-
-export const UpdateStatusSchema = Schema.Struct({
-  supported: Schema.Boolean,
-  automaticUpdates: Schema.Boolean,
-  installedVersion: Schema.NullOr(Schema.String),
-  availableVersion: Schema.NullOr(Schema.String),
-  phase: UpdatePhaseSchema,
-  progressPercent: Schema.optional(Schema.NullOr(Schema.Number)),
-  downloadedBytes: Schema.optional(Schema.NullOr(Schema.Number)),
-  totalBytes: Schema.optional(Schema.NullOr(Schema.Number)),
-  downloadProgress: Schema.optional(Schema.NullOr(UpdateDownloadProgressSchema)),
-  error: Schema.NullOr(Schema.String),
-  checkedAt: Schema.NullOr(Schema.String),
-});
-
 export type UpdateStatusValue = typeof UpdateStatusSchema.Type;
 
-export const LanguageStateSchema = Schema.Struct({
-  preference: Schema.String,
-  locale: LocaleSchema,
-  available: Schema.Array(LocaleSchema),
-});
-
-export const AppearancePreferenceSchema = Schema.Literals(['system', 'light', 'dark']);
-
-export const AppSnapshotRedactedSchema = Schema.Struct({
+export const AppSnapshotRedactedSchema = S.Struct({
   gateway: GatewaySnapshotRedactedSchema,
-  login: LoginStatusSchema,
+  login: S.Struct({ occurrenceId: S.optional(S.String), ...LoginStatusSchema.fields }),
   update: UpdateStatusSchema,
-  whatsNew: Schema.NullOr(Schema.String),
-  keyReminder: Schema.Boolean,
-  language: LanguageStateSchema,
+  whatsNew: NullStr,
+  keyReminder: S.Boolean,
+  language: S.Struct({
+    preference: S.String,
+    locale: LocaleSchema,
+    available: S.Array(LocaleSchema),
+  }),
   appearance: AppearancePreferenceSchema,
 });
-
 export type AppSnapshotRedacted = typeof AppSnapshotRedactedSchema.Type;
 
-export const MenuCommandSchema = Schema.Literals([
-  'tab:overview',
-  'tab:logs',
-  'tab:settings',
-  'tab:raw-config',
-  'server:add',
-  'updates:open',
-  'gateway:reload',
-]);
-
-export const ActiveModalSchema = Schema.NullOr(
-  Schema.Union([
-    Schema.Struct({
-      kind: Schema.Literal('serverEditor'),
-      editor: ServerEditorStateSchema,
-    }),
-    Schema.Struct({
-      kind: Schema.Literal('keyMigration'),
-    }),
-    Schema.Struct({
-      kind: Schema.Literal('updates'),
-    }),
+export const ActiveModalSchema = S.NullOr(
+  S.Union([
+    S.Struct({ kind: S.Literal('serverEditor'), editor: ServerEditorStateSchema }),
+    S.Struct({ kind: S.Literal('keyMigration') }),
+    S.Struct({ kind: S.Literal('updates') }),
   ]),
 );
-
 export type ActiveModal = typeof ActiveModalSchema.Type;
 
-export const KeyMigrationStatusSchema = Schema.Literals(['idle', 'moving', 'done', 'failed']);
+export const KeyMigrationStatusSchema = S.Literals(['idle', 'moving', 'done', 'failed']);
 export type KeyMigrationStatus = typeof KeyMigrationStatusSchema.Type;
+export const ImportOutcomeSchema = S.Struct({ seq: S.Number, count: S.Number });
 
-export const ImportOutcomeSchema = Schema.Struct({
-  seq: Schema.Number,
-  count: Schema.Number,
-});
-
-export const AppModel = Schema.Struct({
+export const AppModel = S.Struct({
   locale: LocaleSchema,
-  title: Schema.String,
-  snapshot: Schema.NullOr(AppSnapshotRedactedSchema),
-  doc: Schema.NullOr(DocumentSchema),
-  editSequence: Schema.Number,
-  generation: Schema.Number,
-  error: Schema.NullOr(Schema.String),
-  dismissedOpErrorId: Schema.NullOr(Schema.String),
-  busy: Schema.Boolean,
-  updateBusy: Schema.Boolean,
+  title: S.String,
+  snapshot: S.NullOr(AppSnapshotRedactedSchema),
+  doc: S.NullOr(DocumentSchema),
+  editSequence: S.Number,
+  generation: S.Number,
+  error: NullStr,
+  dismissedOpErrorId: NullStr,
+  busy: S.Boolean,
+  updateBusy: S.Boolean,
   activeModal: ActiveModalSchema,
-  serverEditorOpenSeq: Schema.Number,
-  editorError: Schema.NullOr(Schema.String),
+  serverEditorOpenSeq: S.Number,
+  editorError: NullStr,
   keyMigrationStatus: KeyMigrationStatusSchema,
-  lastImport: Schema.NullOr(ImportOutcomeSchema),
-  showToken: Schema.Boolean,
-  rawOpen: Schema.Boolean,
-  whatsNewClosed: Schema.Boolean,
-  updatesRequested: Schema.Boolean,
+  lastImport: S.NullOr(ImportOutcomeSchema),
+  showToken: S.Boolean,
+  rawOpen: S.Boolean,
+  whatsNewClosed: S.Boolean,
+  updatesRequested: S.Boolean,
   tab: TabSchema,
 });
-
 export type AppModelValue = typeof AppModel.Type;
 
 export const toRedactedSnapshot = (snapshot: AppSnapshot): AppSnapshotRedacted => ({
-  gateway: {
-    configPath: snapshot.gateway.configPath,
-    configFormat: snapshot.gateway.configFormat,
-    configText: Redacted.make(snapshot.gateway.configText),
-    revision: snapshot.gateway.revision,
-    running: snapshot.gateway.running,
-    interfaces: snapshot.gateway.interfaces.map((item) => ({ ...item })),
-    network: snapshot.gateway.network,
-    keyMigration: {
-      gateway: snapshot.gateway.keyMigration.gateway,
-      servers: [...snapshot.gateway.keyMigration.servers],
-    },
-    servers: snapshot.gateway.servers.map((server) => ({
-      ...server,
-      error: server.error ? { ...server.error } : null,
-    })),
-    configError: snapshot.gateway.configError ? { ...snapshot.gateway.configError } : null,
-    operationalError: snapshot.gateway.operationalError
-      ? { ...snapshot.gateway.operationalError }
-      : null,
-  },
-  login: { ...snapshot.login },
-  update: toUpdateStatusValue(snapshot.update),
-  whatsNew: snapshot.whatsNew,
-  keyReminder: snapshot.keyReminder,
-  language: {
-    preference: snapshot.language.preference,
-    locale: snapshot.language.locale,
-    available: [...snapshot.language.available],
-  },
-  appearance: snapshot.appearance,
-});
-
-export const toUpdateStatusValue = (update: UpdateStatus): UpdateStatusValue => ({
-  supported: update.supported,
-  automaticUpdates: update.automaticUpdates,
-  installedVersion: update.installedVersion,
-  availableVersion: update.availableVersion,
-  phase: update.phase,
-  ...(update.progressPercent !== undefined ? { progressPercent: update.progressPercent } : {}),
-  ...(update.downloadedBytes !== undefined ? { downloadedBytes: update.downloadedBytes } : {}),
-  ...(update.totalBytes !== undefined ? { totalBytes: update.totalBytes } : {}),
-  ...(update.downloadProgress !== undefined
-    ? {
-        downloadProgress: update.downloadProgress ? { ...update.downloadProgress } : null,
-      }
-    : {}),
-  error: update.error,
-  checkedAt: update.checkedAt,
+  ...snapshot,
+  gateway: { ...snapshot.gateway, configText: Redacted.make(snapshot.gateway.configText) },
 });

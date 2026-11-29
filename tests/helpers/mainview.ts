@@ -2,12 +2,11 @@ import type { Locale } from '@mcp-gateway/shared/i18n';
 import type {
   AppClient,
   AppearancePreference,
-  AppResult,
   AppSnapshot,
+  GatewaySnapshot,
   MenuCommand,
   UpdateStatus,
-} from '@mcp-gateway/shared/rpc';
-import type { GatewaySnapshot } from '@mcp-gateway/shared/types';
+} from '@mcp-gateway/shared/types';
 import { fireEvent } from './dom';
 
 export const DEFAULT_REVISION = 'rev-1';
@@ -141,7 +140,6 @@ export interface MockClientBundle {
     setLanguage: Array<{ preference: string }>;
     setAppearance: Array<{ preference: AppearancePreference }>;
     updatesCheck: number;
-    updatesDownload: number;
     updatesInstall: number;
     updatesRestart: number;
     updatesSetAutomatic: Array<{ automatic: boolean }>;
@@ -173,7 +171,6 @@ export const createMockAppClient = (
     setLanguage: [],
     setAppearance: [],
     updatesCheck: 0,
-    updatesDownload: 0,
     updatesInstall: 0,
     updatesRestart: 0,
     updatesSetAutomatic: [],
@@ -183,11 +180,6 @@ export const createMockAppClient = (
     currentSnapshot = next;
     for (const listener of snapshotListeners) listener(next);
   };
-
-  const unusedError = async <T>(method: string): Promise<AppResult<T>> => ({
-    ok: false,
-    error: { code: 'Unimplemented', message: `Unexpected call to ${method}` },
-  });
 
   const baseClient: AppClient = {
     snapshot: async () => {
@@ -225,8 +217,6 @@ export const createMockAppClient = (
       ok: true,
       value: { entries: [], cursor: 0, generation: 2, gap: false, hasMore: false },
     }),
-    quit: () => unusedError('quit'),
-    quitStatus: () => unusedError('quitStatus'),
     start: async () => {
       const next = {
         ...currentSnapshot,
@@ -299,10 +289,6 @@ export const createMockAppClient = (
           checkedAt: '2026-11-27T08:00:00.000Z',
         },
       };
-    },
-    updatesDownload: async () => {
-      calls.updatesDownload += 1;
-      return { ok: true, value: currentSnapshot.update };
     },
     updatesInstall: async () => {
       calls.updatesInstall += 1;

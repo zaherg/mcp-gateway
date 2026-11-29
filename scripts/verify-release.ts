@@ -14,7 +14,10 @@ import {
 } from './build-config';
 import { withDmgMount } from './release-dmg';
 import { compareBundleInventories, inventoryBundle, inventoryDigest } from './release-inventory';
+import { PROJECT_ROOT } from './toolchain';
 import {
+  APPLE_SECRET_ENV_NAMES,
+  assertPlainFile,
   hashFile,
   readUpdateArtifacts,
   redactedUrl,
@@ -26,37 +29,34 @@ import {
 
 if (process.env.SIGN_VERIFY_SKIP)
   throw new Error('SIGN_VERIFY_SKIP is forbidden during release verification.');
-const options = parseArgs({
+const { positionals, values } = parseArgs({
   args: process.argv.slice(2),
   allowPositionals: true,
   options: { feed: { type: 'string' }, identifier: { type: 'string' } },
 });
-if (options.positionals.length > 1) throw new Error('Expected at most one wrapper path.');
-const IDENTIFIER = options.values.identifier ?? PRODUCTION_IDENTIFIER;
+if (positionals.length > 1) throw new Error('Expected at most one wrapper path.');
+const IDENTIFIER = values.identifier ?? PRODUCTION_IDENTIFIER;
 const testBuild = IDENTIFIER === TEST_IDENTIFIER;
 if (IDENTIFIER !== PRODUCTION_IDENTIFIER && !testBuild)
   throw new Error('Unsupported release identifier.');
-if (testBuild && !options.values.feed)
-  throw new Error('Test verification requires an explicit --feed.');
-const FEED_URL = validateFeedUrl(options.values.feed ?? PRODUCTION_FEED);
+if (testBuild && !values.feed) throw new Error('Test verification requires an explicit --feed.');
+const FEED_URL = validateFeedUrl(values.feed ?? PRODUCTION_FEED);
 if (!testBuild && FEED_URL !== PRODUCTION_FEED)
   throw new Error('Production releases require the fixed GitHub feed.');
-const root = resolve(import.meta.dir, '..');
-const environment = releaseOutputEnvironment(
+
+const env = releaseOutputEnvironment(
   packageInfo.version,
   process.env,
   testBuild ? 'test' : 'production',
 );
-const artifacts = resolve(root, environment.MCP_GATEWAY_ARTIFACTS_DIR);
+const artifacts = resolve(PROJECT_ROOT, env.MCP_GATEWAY_ARTIFACTS_DIR);
 const verificationOutput = resolve(
   process.env.MCP_GATEWAY_VERIFICATION_OUTPUT ?? join(artifacts, 'release-verification.json'),
 );
 const { bundle, dmg: DMG_FILE, updates: UPDATE_FILES } = releaseFiles(IDENTIFIER);
 const wrapper = resolve(
-  options.positionals[0] ??
-    join(root, environment.MCP_GATEWAY_BUILD_ROOT, 'stable-macos-arm64', bundle),
+  positionals[0] ?? join(PROJECT_ROOT, env.MCP_GATEWAY_BUILD_ROOT, 'stable-macos-arm64', bundle),
 );
-const CHANNEL = 'stable';
 const dmg = join(artifacts, DMG_FILE);
 const archive = join(artifacts, UPDATE_FILES.archive);
 const checks: Array<{ name: string; exitCode: number; output: string }> = [];
@@ -73,111 +73,87 @@ const evidence: Record<string, unknown> = {
 const cancellation = watchCancelSignals('Release verification cancelled.', (signal) => {
   evidence.cancelledBy = signal;
 });
-process.env.TMPDIR = join(root, '.cache/tmp');
-const check = async (name: string, args: [string, ...string[]]) => {
-  const { stdout, stderr, exitCode } = await runCommand(
-    args[0],
-    args.slice(1),
-    120_000,
-    cancellation.signal,
-  );
+process.env.TMPDIR = join(PROJECT_ROOT, '.cache/tmp');
+
+const check = async (name: string, cmd: string, args: string[]) => {
+  const { stdout, stderr, exitCode } = await runCommand(cmd, args, 120_000, cancellation.signal);
   checks.push({ name, exitCode, output: redactSecrets(`${stdout}\n${stderr}`).trim() });
   if (exitCode !== 0) throw new Error(`${name} failed; inspect the redacted verification record.`);
   return stdout;
 };
 const hash = (path: string) => hashFile(path, cancellation.signal);
-// Evidence names are `${label} signature`, `${label} ticket`, `${label} Gatekeeper` and
-// `${label} version`; callers keep today's per-site order so the `checks` array is unchanged.
-const verifySignature = async (label: string, path: string, deep = true) =>
-  check(`${label} signature`, [
-    '/usr/bin/codesign',
-    '--verify',
-    ...(deep ? ['--deep'] : []),
-    '--strict',
-    '--verbose=2',
-    path,
-  ]);
-// Test builds are signed but not notarized: no ticket or Gatekeeper check runs for them.
-const verifyTicket = async (label: string, path: string) => {
+const verifyArtifact = async (
+  label: string,
+  path: string,
+  gatekeeper?: 'execute' | 'open',
+  deep = true,
+) => {
+  const csArgs = ['--verify', ...(deep ? ['--deep'] : []), '--strict', '--verbose=2', path];
+  await check(`${label} signature`, '/usr/bin/codesign', csArgs);
   if (testBuild) return;
-  await check(`${label} ticket`, ['/usr/bin/xcrun', 'stapler', 'validate', path]);
-};
-const verifyGatekeeper = async (label: string, path: string, type: 'execute' | 'open') => {
-  if (testBuild) return;
-  await check(`${label} Gatekeeper`, [
-    '/usr/sbin/spctl',
-    '--assess',
-    '--type',
-    type,
-    ...(type === 'open' ? ['--context', 'context:primary-signature'] : []),
-    '--verbose=4',
-    path,
-  ]);
+  await check(`${label} ticket`, '/usr/bin/xcrun', ['stapler', 'validate', path]);
+  if (gatekeeper)
+    await check(`${label} Gatekeeper`, '/usr/sbin/spctl', [
+      '--assess',
+      '--type',
+      gatekeeper,
+      ...(gatekeeper === 'open' ? ['--context', 'context:primary-signature'] : []),
+      '--verbose=4',
+      path,
+    ]);
 };
 const verifyBundleVersion = async (label: string, path: string, subject: string) => {
-  const version = (
-    await check(`${label} version`, [
-      '/usr/bin/plutil',
+  const ver = (
+    await check(`${label} version`, '/usr/bin/plutil', [
       '-extract',
       'CFBundleVersion',
       'raw',
       join(path, 'Contents/Info.plist'),
     ])
   ).trim();
-  if (version !== packageInfo.version)
+  if (ver !== packageInfo.version)
     throw new Error(`${subject} version does not match package.json.`);
-  return version;
+  return ver;
 };
+const verifyMeta = async (dir: string, file: string, extra: Record<string, string>) =>
+  verifyEmbeddedMetadata(await readFile(join(dir, 'Contents/Resources', file), 'utf8'), {
+    identifier: IDENTIFIER,
+    channel: 'stable',
+    ...extra,
+  });
+
 try {
-  if (process.env.SIGN_VERIFY_SKIP)
-    throw new Error('SIGN_VERIFY_SKIP is forbidden during release verification.');
   await mkdir(process.env.TMPDIR, { recursive: true });
-  const dmgInfo = await lstat(dmg);
-  if (dmgInfo.isSymbolicLink() || !dmgInfo.isFile() || dmgInfo.size <= 0)
-    throw new Error(`DMG is missing or unsafe: ${dmg}`);
-  const { manifest, expanded: archiveIntegrity } = await readUpdateArtifacts(
+  await assertPlainFile(dmg, Infinity, `DMG is missing or unsafe: ${dmg}`);
+  const { manifest, expanded } = await readUpdateArtifacts(
     artifacts,
     { identifier: IDENTIFIER, version: packageInfo.version },
     cancellation.signal,
   );
-  evidence.manifest = {
-    file: UPDATE_FILES.manifest,
-    version: manifest.version,
-    hash: manifest.hash,
-    artifact: UPDATE_FILES.archive,
-  };
-  evidence.archive = {
-    file: UPDATE_FILES.archive,
-    sha256: archiveIntegrity.sha256,
-    size: archiveIntegrity.size,
-  };
-  evidence.assets = {
-    dmg: DMG_FILE,
-    manifest: UPDATE_FILES.manifest,
-    integrity: UPDATE_FILES.integrity,
-    runtimeArchive: UPDATE_FILES.archive,
-  };
-  await verifySignature('wrapper', wrapper);
+  Object.assign(evidence, {
+    manifest: {
+      file: UPDATE_FILES.manifest,
+      version: manifest.version,
+      hash: manifest.hash,
+      artifact: UPDATE_FILES.archive,
+    },
+    archive: { file: UPDATE_FILES.archive, sha256: expanded.sha256, size: expanded.size },
+    assets: {
+      dmg: DMG_FILE,
+      manifest: UPDATE_FILES.manifest,
+      integrity: UPDATE_FILES.integrity,
+      runtimeArchive: UPDATE_FILES.archive,
+    },
+  });
+  await verifyArtifact('wrapper', wrapper, 'execute');
   await verifyBundleVersion('wrapper', wrapper, 'Wrapper');
-  await verifyTicket('wrapper', wrapper);
-  await verifyGatekeeper('wrapper', wrapper, 'execute');
-  // A disk image is not a bundle, so its signature check omits --deep.
-  await verifySignature('DMG', dmg, false);
-  await verifyTicket('DMG', dmg);
-  await verifyGatekeeper('DMG', dmg, 'open');
+  await verifyArtifact('DMG', dmg, 'open', false);
   const wrapperInventory = await inventoryBundle(wrapper, cancellation.signal);
   evidence.wrapperInventory = {
     entries: wrapperInventory.length,
     digest: inventoryDigest(wrapperInventory),
   };
-  verifyEmbeddedMetadata(
-    await readFile(join(wrapper, 'Contents/Resources/metadata.json'), 'utf8'),
-    {
-      identifier: IDENTIFIER,
-      channel: CHANNEL,
-      hash: manifest.hash,
-    },
-  );
+  await verifyMeta(wrapper, 'metadata.json', { hash: manifest.hash });
   const payloadEntryPath = `Contents/Resources/${manifest.hash}.tar.zst`;
   const digest = await hash(archive);
   const wrapperPayloadDigest =
@@ -188,49 +164,34 @@ try {
   evidence.dmgSha256 = await hash(dmg);
   await withDmgMount(
     dmg,
-    join(root, '.cache'),
+    join(PROJECT_ROOT, '.cache'),
     async (dmgMount) => {
       const dmgApps = (await readdir(dmgMount)).filter((name) => name.endsWith('.app'));
       if (dmgApps.length !== 1 || dmgApps[0] !== bundle)
         throw new Error(`DMG must contain ${bundle} as its only application bundle.`);
       const dmgApp = join(dmgMount, bundle);
-      // The DMG app has no Gatekeeper check on purpose; the extracted payload gets one below.
-      await verifySignature('DMG app', dmgApp);
-      await verifyTicket('DMG app', dmgApp);
-      verifyEmbeddedMetadata(
-        await readFile(join(dmgApp, 'Contents/Resources/metadata.json'), 'utf8'),
-        {
-          identifier: IDENTIFIER,
-          channel: CHANNEL,
-          hash: manifest.hash,
-        },
-      );
+      await verifyArtifact('DMG app', dmgApp);
+      await verifyMeta(dmgApp, 'metadata.json', { hash: manifest.hash });
       const dmgVersion = await verifyBundleVersion('DMG app', dmgApp, 'DMG application');
       const dmgInventory = await inventoryBundle(dmgApp, cancellation.signal);
       if (dmgInventory.find((entry) => entry.path === payloadEntryPath)?.sha256 !== digest)
         throw new Error('DMG application update payload does not match the runtime archive.');
-      try {
-        compareBundleInventories(wrapperInventory, dmgInventory, {
-          expected: 'verified wrapper',
-          actual: 'DMG wrapper',
-        });
-      } catch (error) {
-        evidence.dmgApp = {
-          name: dmgApps[0],
-          version: dmgVersion,
-          payloadMatched: true,
-          inventoryMatched: false,
-        };
-        throw error;
-      }
-      evidence.dmgApp = {
+      const dmgRecord: Record<string, unknown> = {
         name: dmgApps[0],
         version: dmgVersion,
         payloadMatched: true,
+        inventoryMatched: false,
+      };
+      evidence.dmgApp = dmgRecord;
+      compareBundleInventories(wrapperInventory, dmgInventory, {
+        expected: 'verified wrapper',
+        actual: 'DMG wrapper',
+      });
+      Object.assign(dmgRecord, {
         inventoryMatched: true,
         inventoryEntries: dmgInventory.length,
         inventoryDigest: inventoryDigest(dmgInventory),
-      };
+      });
     },
     {
       signal: cancellation.signal,
@@ -239,39 +200,32 @@ try {
       },
     },
   );
-  const destination = await mkdtemp(join(root, '.cache/signed-payload-'));
-  // The wrapper replaces itself on first launch; execute a separate signed payload
-  // for local verification without changing the deliverable or using Launch Services.
-  await check('extract signed payload', ['/usr/bin/tar', '-xf', archive, '-C', destination]);
+  const destination = await mkdtemp(join(PROJECT_ROOT, '.cache/signed-payload-'));
+  await check('extract signed payload', '/usr/bin/tar', ['-xf', archive, '-C', destination]);
   const payload = join(destination, bundle);
   evidence.payloadPath = payload;
-  await verifySignature('payload', payload);
-  await verifyTicket('payload', payload);
-  await verifyGatekeeper('payload', payload, 'execute');
+  await verifyArtifact('payload', payload, 'execute');
   await verifyBundleVersion('payload', payload, 'Payload');
-  verifyEmbeddedMetadata(await readFile(join(payload, 'Contents/Resources/version.json'), 'utf8'), {
-    identifier: IDENTIFIER,
-    channel: CHANNEL,
+  await verifyMeta(payload, 'version.json', {
     version: manifest.version,
     hash: manifest.hash,
     baseUrl: FEED_URL,
   });
-  await check('payload signing metadata', [
-    '/usr/bin/codesign',
+  await check('payload signing metadata', '/usr/bin/codesign', [
     '--display',
     '--verbose=4',
     payload,
   ]);
-  await check('payload entitlements', [
-    '/usr/bin/codesign',
+  await check('payload entitlements', '/usr/bin/codesign', [
     '--display',
     '--entitlements',
     ':-',
     payload,
   ]);
   const knownSecrets = [process.env.APPLE_ID, process.env.APPLE_APP_PASSWORD]
-    .filter((value): value is string => !!value)
-    .map((value) => Buffer.from(value));
+    .filter((v): v is string => !!v)
+    .map((v) => Buffer.from(v));
+  const overlap = Math.max(1, ...knownSecrets.map((s) => s.length)) - 1;
   let files = 0;
   const scan = async (path: string) => {
     cancellation.signal.throwIfAborted();
@@ -283,8 +237,8 @@ try {
     }
     if (!info.isFile()) return;
     files++;
+    if (knownSecrets.length === 0) return;
     let tail = Buffer.alloc(0);
-    const overlap = Math.max(1, ...knownSecrets.map((secret) => secret.length)) - 1;
     for await (const chunk of createReadStream(path)) {
       cancellation.signal.throwIfAborted();
       const bytes = Buffer.concat([tail, Buffer.from(chunk)]);
@@ -301,58 +255,40 @@ try {
     accountPasswordMatches: 0,
     publicSigningCertificateMetadataExcluded: true,
   };
-  const keys = ['APPLE_ID', 'APPLE_TEAM_ID', 'APPLE_APP_PASSWORD'] as const;
   if (!testBuild) {
-    const requiredchecks = [
-      'wrapper signature',
-      'wrapper ticket',
-      'wrapper Gatekeeper',
-      'DMG signature',
-      'DMG ticket',
-      'DMG Gatekeeper',
-      'DMG app signature',
-      'DMG app ticket',
-      'payload signature',
-      'payload ticket',
-      'payload Gatekeeper',
-    ];
-    for (const requiredName of requiredchecks) {
-      if (!checks.some((item) => item.name === requiredName && item.exitCode === 0))
-        throw new Error(`Missing required production release check: ${requiredName}.`);
-    }
-    const configuredKeys = keys.filter((key) => Boolean(process.env[key]));
-    if (configuredKeys.length > 0 && configuredKeys.length < keys.length) {
-      const missingKey = keys.find((key) => !process.env[key]);
-      throw new Error(`Incomplete Apple notarization credentials; missing ${missingKey}.`);
-    }
-    if (configuredKeys.length === keys.length) {
-      const output = await check('Apple notarization history', [
-        '/usr/bin/xcrun',
-        'notarytool',
-        'history',
-        '--apple-id',
-        process.env.APPLE_ID ?? '',
-        '--team-id',
-        process.env.APPLE_TEAM_ID ?? '',
-        '--password',
-        process.env.APPLE_APP_PASSWORD ?? '',
-        '--output-format',
-        'json',
-      ]);
-      const history = JSON.parse(output);
+    const required = ['wrapper', 'DMG', 'DMG app', 'payload'].flatMap((s) => [
+      `${s} signature`,
+      `${s} ticket`,
+      ...(s === 'DMG app' ? [] : [`${s} Gatekeeper`]),
+    ]);
+    for (const name of required)
+      if (!checks.some((item) => item.name === name && item.exitCode === 0))
+        throw new Error(`Missing required production release check: ${name}.`);
+    const configuredKeys = APPLE_SECRET_ENV_NAMES.filter((key) => Boolean(process.env[key]));
+    if (configuredKeys.length > 0 && configuredKeys.length < APPLE_SECRET_ENV_NAMES.length)
+      throw new Error(
+        `Incomplete Apple notarization credentials; missing ${APPLE_SECRET_ENV_NAMES.find((k) => !process.env[k])}.`,
+      );
+    if (configuredKeys.length === APPLE_SECRET_ENV_NAMES.length) {
+      const { APPLE_ID = '', APPLE_TEAM_ID = '', APPLE_APP_PASSWORD = '' } = process.env;
+      const history = JSON.parse(
+        await check('Apple notarization history', '/usr/bin/xcrun', [
+          'notarytool',
+          'history',
+          '--output-format',
+          'json',
+          '--apple-id',
+          APPLE_ID,
+          '--team-id',
+          APPLE_TEAM_ID,
+          '--password',
+          APPLE_APP_PASSWORD,
+        ]),
+      ) as { history: Record<string, string>[] };
       evidence.notarization = history.history
-        .filter(
-          (entry: { name?: string }) =>
-            entry.name === 'MCP Gateway.app.zip' || entry.name === 'MCPGateway.dmg',
-        )
+        .filter((e) => e.name === 'MCP Gateway.app.zip' || e.name === 'MCPGateway.dmg')
         .slice(0, 3)
-        .map((entry: { id: string; name: string; status: string; createdDate: string }) => ({
-          id: entry.id,
-          name: entry.name,
-          status: entry.status,
-          createdDate: entry.createdDate,
-        }));
-      // Preserve only the relevant redacted, structured receipt rather than account history.
+        .map(({ id, name, status, createdDate }) => ({ id, name, status, createdDate }));
       checks.pop();
     }
   }
@@ -370,8 +306,6 @@ try {
   console.error(evidence.error);
 } finally {
   await mkdir(dirname(verificationOutput), { recursive: true });
-  await writeFile(verificationOutput, `${JSON.stringify(evidence, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  await writeFile(verificationOutput, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
   cancellation.dispose();
 }

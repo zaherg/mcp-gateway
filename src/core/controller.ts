@@ -25,7 +25,6 @@ import {
 } from '@mcp-gateway/core/network';
 import { createSerialQueue } from '@mcp-gateway/core/serial-queue';
 import {
-  type ConfigFormat,
   editConfigDocument,
   isRecord,
   parseConfigDocument,
@@ -51,179 +50,25 @@ const createKeyRef = async (keys: KeyStore, token: string) => {
   return ref;
 };
 
-// Resolved mode: the only parse that reads Keychain, once per load and within one deadline.
-const resolveGatewayKeys = async (
-  text: string,
-  format: ConfigFormat,
-  keys: KeyStore | undefined,
-) => {
-  const { file, slots } = parseConfigWithSlots(text, process.env, format);
-  const refs = keyRefs(file);
-  if (refs.length === 0) return { config: resolveKeys(file, new Map()), slots };
-  if (!keys)
-    throw failure(
-      'KeyUnavailable',
-      'Keys stored in Keychain need the signed MCP Gateway app. Generate a new key to use this build.',
-    );
-  return { config: resolveKeys(file, await keys.get(refs)), slots };
-};
-
-const performKeyMigration = async (
-  document: ConfigDocument,
-  format: ConfigFormat,
-  keys: KeyStore,
-  slots: KeyMigration,
-  eligible: KeyMigration,
-  expectedRevision: string,
-) => {
-  if (expectedRevision !== document.revision)
-    throw failure('StaleRevision', 'Configuration changed on disk; review the keys again.');
-  if (
-    (!slots.gateway && slots.servers.length === 0) ||
-    (slots.gateway && !eligible.gateway) ||
-    slots.servers.some((name) => !eligible.servers.includes(name))
-  )
-    throw failure('InvalidConfig', 'These keys can no longer be moved; review them again.');
-  const file = parseConfigDocument(document.text, format);
-  if (!isRecord(file) || !isRecord(file.mcpServers))
-    throw failure('InvalidConfig', 'Configuration does not match the supported schema.');
-  const servers = file.mcpServers;
-  const chosen = [
-    ...(slots.gateway ? [file.gateway] : []),
-    ...slots.servers.map((name) => servers[name]),
-  ];
-  // Every item is created and read back before the file changes. A failure leaves the file
-  // as it was; created items stay as unused copies because the app never deletes one.
-  for (const slot of chosen) {
-    if (!isRecord(slot) || typeof slot.token !== 'string')
-      throw failure('InvalidConfig', 'These keys can no longer be moved; review them again.');
-    slot.tokenRef = await createKeyRef(keys, slot.token);
-    delete slot.token;
-  }
-  return editConfigDocument(document.text, file, format);
-};
-
-class KeySlotCache {
-  private revision = '';
-  private slots: KeyMigration = { gateway: false, servers: [] };
-
-  record(revision: string, slots: KeyMigration) {
-    this.revision = revision;
-    this.slots = slots;
-  }
-
-  eligible(document: ConfigDocument, format: ConfigFormat, enabled: boolean) {
-    if (!enabled) return { gateway: false, servers: [] };
-    if (this.revision !== document.revision) {
-      this.revision = document.revision;
-      this.slots = literalKeySlots(document.text, format);
-    }
-    return { gateway: this.slots.gateway, servers: [...this.slots.servers] };
-  }
-}
-
-class ConfigDirectoryWatch {
-  private watcher: FSWatcher | undefined;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-  healthy = false;
-
-  constructor(
-    private readonly directory: string,
-    private readonly isInactive: () => boolean,
-    private readonly captureLifetime: () => AbortSignal,
-    private readonly onChanged: (signal: AbortSignal, verify: () => Promise<boolean>) => void,
-    private readonly onFailed: () => void,
-  ) {}
-
-  start() {
-    try {
-      const identity = lstatSync(this.directory);
-      if (!identity.isDirectory() || identity.isSymbolicLink())
-        throw failure('UnsafeFile', 'The configuration directory is unsafe.');
-      const verify = async () => {
-        try {
-          const current = await lstat(this.directory);
-          if (
-            !current.isDirectory() ||
-            current.isSymbolicLink() ||
-            current.dev !== identity.dev ||
-            current.ino !== identity.ino
-          ) {
-            this.fail();
-            return false;
-          }
-          return true;
-        } catch {
-          this.fail();
-          return false;
-        }
-      };
-      this.watcher = watch(this.directory, () => {
-        if (this.isInactive() || !this.healthy) return;
-        // Capture cancellation ownership when the event is admitted, before the
-        // debounce and controller queue. A Stop that arrives while this event
-        // waits must cancel it instead of letting it start a fresh lifetime.
-        const signal = this.captureLifetime();
-        if (this.timer) clearTimeout(this.timer);
-        this.timer = setTimeout(() => {
-          this.timer = undefined;
-          this.onChanged(signal, verify);
-        }, 20);
-      });
-      this.healthy = true;
-      this.watcher.on('error', this.fail);
-      this.watcher.on('close', this.fail);
-      return null;
-    } catch {
-      this.healthy = false;
-      this.watcher?.close();
-      return visible(failure('ConfigIO', 'The configuration directory could not be watched.'));
-    }
-  }
-
-  private fail = () => {
-    if (!this.healthy || this.isInactive()) return;
-    this.healthy = false;
-    this.onFailed();
-  };
-
-  close() {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-    this.healthy = false;
-    this.watcher?.close();
-    this.watcher = undefined;
-  }
-}
-
 /** Local native/UI API. Snapshots contain explicit config credentials; do not log them. */
 export class McpGatewayController implements GatewayController {
   private readonly queue = createSerialQueue();
   private readonly store: ConfigStore;
-  private readonly keySlots = new KeySlotCache();
-  private readonly directoryWatch: ConfigDirectoryWatch;
+  private readonly logs = new LogBuffer();
   private document: ConfigDocument = { text: '', revision: '' };
+  private slotCache: { revision: string; slots: KeyMigration } = {
+    revision: '',
+    slots: { gateway: false, servers: [] },
+  };
+  private watcher: FSWatcher | undefined;
+  private watchTimer: ReturnType<typeof setTimeout> | undefined;
+  private watchHealthy = false;
   private config: GatewayConfig | undefined;
   private ingress: GatewayIngress | undefined;
-  // The lifetime the running listener was started with; Stop aborts it.
   private ingressSignal: AbortSignal | undefined;
   private closingIngress: GatewayIngress | undefined;
   private configError: VisibleError | null = null;
   private operationalError: VisibleError | null = null;
-  private readonly logs = new LogBuffer();
-  readLogs(query: LogQuery) {
-    return this.logs.read(query);
-  }
-  clearLogs() {
-    return this.logs.clear();
-  }
-  recordLocalError(error: unknown) {
-    this.logs.append({ server: null, level: 'error', source: 'controller' }, [
-      'Local application operation failed:',
-      error,
-    ]);
-  }
-
   private closed = false;
   private closing = false;
   private validation = new AbortController();
@@ -233,31 +78,17 @@ export class McpGatewayController implements GatewayController {
   private constructor(
     configPath: string,
     private readonly preventIdleSleep?: PreventIdleSleep,
-    // Development builds pass none: their items would be unreadable by the signed app.
     private readonly keys?: KeyStore,
   ) {
     this.store = new ConfigStore(configPath);
-    this.directoryWatch = new ConfigDirectoryWatch(
-      dirname(this.store.path),
-      () => this.closed || this.closing,
-      () => this.validationLifetime(),
-      (signal, verify) => {
-        void this.cancellable(signal, async (control) => {
-          if (this.closed || this.closing || !this.directoryWatch.healthy) return;
-          if (!(await verify())) return;
-          await this.refresh(control);
-        }).catch((error) => {
-          if (!isSelfProxyCancelled(error)) this.report(visible(error));
-        });
-      },
-      () => {
-        void this.serial(async () => {
-          this.configError = visible(this.watchFailure());
-          await this.stopOwned();
-        }).catch((error) => this.report(visible(error)));
-      },
-    );
   }
+
+  readLogs = (query: LogQuery) => this.logs.read(query);
+  clearLogs = () => this.logs.clear();
+  recordLocalError = (error: unknown) =>
+    this.logController('error', 'Local application operation failed:', error);
+  activeConfig = () => this.config;
+  operation = () => ({ signal: this.validationLifetime() });
 
   static async open(
     configPath: string,
@@ -265,49 +96,96 @@ export class McpGatewayController implements GatewayController {
     keys: KeyStore | undefined,
     port: number,
   ) {
-    const controller = new McpGatewayController(configPath, preventIdleSleep, keys);
-    await controller.cancellable(controller.validationLifetime(), async (control) => {
+    const ctrl = new McpGatewayController(configPath, preventIdleSleep, keys);
+    await ctrl.cancellable(ctrl.validationLifetime(), async (control) => {
       try {
-        controller.document = await controller.store.initialize(async () => {
+        ctrl.document = await ctrl.store.initialize(async () => {
           const token = randomBytes(32).toString('hex');
           if (!keys) return { port, token };
           try {
             return { port, tokenRef: await createKeyRef(keys, token) };
           } catch (error) {
-            // Keep the store or read-back reason in Logs; the visible error gives the remedy.
-            controller.logs.append({ server: null, level: 'error', source: 'controller' }, [error]);
+            ctrl.logController('error', error);
             throw failure(
               'KeySetupFailed',
               'The first gateway key could not be stored in Keychain. Unlock Keychain, allow access, and reopen the app.',
             );
           }
         });
-        const parsed = await controller.parse(controller.document.text);
-        controller.config = await controller.validate(parsed.config, control);
-        controller.keySlots.record(controller.document.revision, parsed.slots);
-        controller.event('info', 'Configuration loaded.');
+        const parsed = await ctrl.parse(ctrl.document.text);
+        ctrl.config = await ctrl.validate(parsed.config, control);
+        ctrl.slotCache = { revision: ctrl.document.revision, slots: parsed.slots };
+        ctrl.logController('info', 'Configuration loaded.');
       } catch (error) {
-        controller.logs.append({ server: null, level: 'error', source: 'controller' }, [error]);
-        controller.configError = visible(error);
-        controller.event('error', 'Configuration could not be loaded.');
-        // No file exists to watch; preference writes must not replace the setup error.
-        if (controller.configError.code === 'KeySetupFailed') return;
+        ctrl.logController('error', error);
+        ctrl.configError = visible(error);
+        ctrl.logController('error', 'Configuration could not be loaded.');
+        if (ctrl.configError.code === 'KeySetupFailed') return;
       }
-      const watchError = controller.directoryWatch.start();
-      if (watchError) controller.configError = watchError;
-      if (controller.config?.gateway.autoStart && !controller.configError) {
+      ctrl.configError = ctrl.startWatch() ?? ctrl.configError;
+      if (ctrl.config?.gateway.autoStart && !ctrl.configError) {
         try {
-          await controller.startOwned(control);
+          await ctrl.startOwned(control);
         } catch (error) {
-          controller.operationalError = visible(error);
+          ctrl.operationalError = visible(error);
         }
       }
     });
-    return controller;
+    return ctrl;
+  }
+
+  private startWatch() {
+    const directory = dirname(this.store.path);
+    const failWatch = () => {
+      if (!this.watchHealthy || this.closed || this.closing) return;
+      this.watchHealthy = false;
+      void this.serial(async () => {
+        this.configError = visible(failure('ConfigIO', WATCH_UNAVAILABLE));
+        await this.stopOwned();
+      }).catch((error) => this.report(visible(error)));
+    };
+    try {
+      const id = lstatSync(directory);
+      if (!id.isDirectory() || id.isSymbolicLink())
+        throw failure('UnsafeFile', 'The configuration directory is unsafe.');
+      const verify = async () => {
+        try {
+          const cur = await lstat(directory);
+          if (
+            cur.isDirectory() &&
+            !cur.isSymbolicLink() &&
+            cur.dev === id.dev &&
+            cur.ino === id.ino
+          )
+            return true;
+        } catch {}
+        failWatch();
+        return false;
+      };
+      this.watcher = watch(directory, () => {
+        if (this.closed || this.closing || !this.watchHealthy) return;
+        const signal = this.validationLifetime();
+        clearTimeout(this.watchTimer);
+        this.watchTimer = setTimeout(() => {
+          this.watchTimer = undefined;
+          void this.cancellable(signal, async (control) => {
+            if (this.closed || this.closing || !this.watchHealthy || !(await verify())) return;
+            await this.refresh(control);
+          }).catch((e) => !isSelfProxyCancelled(e) && this.report(visible(e)));
+        }, 20);
+      });
+      this.watchHealthy = true;
+      this.watcher.on('error', failWatch).on('close', failWatch);
+      return null;
+    } catch {
+      this.watchHealthy = false;
+      this.watcher?.close();
+      return visible(failure('ConfigIO', 'The configuration directory could not be watched.'));
+    }
   }
 
   snapshot() {
-    const config = this.config;
+    const { config } = this;
     const running = this.ingress?.running ?? false;
     const interfaces = interfaceChoices();
     return {
@@ -317,16 +195,16 @@ export class McpGatewayController implements GatewayController {
       revision: this.document.revision,
       running,
       interfaces,
-      network: interfaces.find((entry) => entry.address === config?.gateway.host)?.kind ?? null,
+      network: interfaces.find((e) => e.address === config?.gateway.host)?.kind ?? null,
       keyMigration: this.keyMigration(),
       servers:
         (running ? this.ingress?.snapshots() : undefined) ??
-        Object.entries(config?.mcpServers ?? {}).map(([name, server]) => ({
+        Object.entries(config?.mcpServers ?? {}).map(([name, s]) => ({
           name,
-          type: isHttpServer(server) ? ('http' as const) : ('stdio' as const),
+          type: isHttpServer(s) ? ('http' as const) : ('stdio' as const),
           endpoint: `http://${config?.gateway.host}:${config?.gateway.port}/mcp/${name}`,
-          enabled: !server.disabled,
-          status: server.disabled ? ('disabled' as const) : ('stopped' as const),
+          enabled: !s.disabled,
+          status: s.disabled ? ('disabled' as const) : ('stopped' as const),
           error: null,
         })),
       configError: this.configError ? { ...this.configError } : null,
@@ -334,20 +212,26 @@ export class McpGatewayController implements GatewayController {
     };
   }
 
-  activeConfig() {
-    return this.config;
-  }
-
-  private parse(text: string) {
-    return resolveGatewayKeys(text, this.store.format, this.keys);
+  private async parse(text: string) {
+    const { file, slots } = parseConfigWithSlots(text, process.env, this.store.format);
+    const refs = keyRefs(file);
+    if (refs.length === 0) return { config: resolveKeys(file, new Map()), slots };
+    if (!this.keys)
+      throw failure(
+        'KeyUnavailable',
+        'Keys stored in Keychain need the signed MCP Gateway app. Generate a new key to use this build.',
+      );
+    return { config: resolveKeys(file, await this.keys.get(refs)), slots };
   }
 
   private keyMigration() {
-    return this.keySlots.eligible(
-      this.document,
-      this.store.format,
-      Boolean(this.keys && this.config && !this.configError),
-    );
+    if (!this.keys || !this.config || this.configError) return { gateway: false, servers: [] };
+    if (this.slotCache.revision !== this.document.revision)
+      this.slotCache = {
+        revision: this.document.revision,
+        slots: literalKeySlots(this.document.text, this.store.format),
+      };
+    return { gateway: this.slotCache.slots.gateway, servers: [...this.slotCache.slots.servers] };
   }
 
   private async validate(config: GatewayConfig, control: SelfProxyOptions) {
@@ -356,16 +240,15 @@ export class McpGatewayController implements GatewayController {
     return config;
   }
 
-  private event(level: 'info' | 'error', message: string) {
-    this.logs.append({ server: null, level, source: 'controller' }, [message]);
-  }
+  private logController = (level: 'info' | 'error', ...args: unknown[]) =>
+    this.logs.append({ server: null, level, source: 'controller' }, args);
 
   private serial<A>(work: () => Promise<A>) {
     return this.queue(async () => {
       try {
         return await work();
       } catch (error) {
-        this.logs.append({ server: null, level: 'error', source: 'controller' }, [error]);
+        this.logController('error', error);
         throw error instanceof GatewayError
           ? error
           : failure('BackendFailure', 'The gateway operation failed.');
@@ -373,72 +256,57 @@ export class McpGatewayController implements GatewayController {
     });
   }
 
-  // Operations capture their lifetime when they are requested, so a Stop that
-  // arrives while they wait for the queue still cancels them. An operation
-  // requested after a Stop starts a fresh lifetime; close stays terminal.
   private validationLifetime() {
     if (this.validation.signal.aborted) this.validation = new AbortController();
     return this.validation.signal;
   }
 
-  operation() {
-    return { signal: this.validationLifetime() };
-  }
-
-  // An explicitly captured operation keeps the lifetime it was requested with;
-  // only calls without one capture a fresh lifetime now.
-  private operationSignal(operation?: GatewayOperation) {
-    return operation?.signal ?? this.validationLifetime();
-  }
-
-  // Queued work runs under the lifetime captured when it was requested. A Stop requested
-  // after it aborts that lifetime, so the work refuses at dequeue, before any side effect.
-  // The deadline bounds validation, not time spent waiting for the queue.
-  private cancellable<A>(signal: AbortSignal, work: (control: SelfProxyOptions) => Promise<A>) {
+  private cancellable<A>(
+    signal: AbortSignal | undefined,
+    work: (control: SelfProxyOptions) => Promise<A>,
+  ) {
+    const activeSignal = signal ?? this.validationLifetime();
     return this.serial(async () => {
-      if (signal.aborted)
+      if (activeSignal.aborted)
         throw failure('Cancelled', 'The request was cancelled because the gateway stopped.');
-      return work({ signal, deadline: Date.now() + SELF_PROXY_DEADLINE_MS });
+      return work({ signal: activeSignal, deadline: Date.now() + SELF_PROXY_DEADLINE_MS });
     });
   }
 
-  private cancelValidation() {
-    this.validation.abort();
-  }
-
-  private ensureOpen() {
+  private ensureOpen = () => {
     if (this.closed || this.closing) throw failure('Closed', 'The controller is closed.');
-  }
-
-  private watchFailure() {
-    return failure('ConfigIO', WATCH_UNAVAILABLE);
-  }
-
-  private requireWatchHealthy() {
-    if (!this.directoryWatch.healthy) throw this.watchFailure();
-  }
-
-  private report = (error: VisibleError) => {
-    this.logs.append({ server: null, level: 'error', source: 'controller' }, [error]);
-    this.operationalError = error;
-    this.event('error', error.message);
   };
+  private requireWatchHealthy = () => {
+    if (!this.watchHealthy) throw failure('ConfigIO', WATCH_UNAVAILABLE);
+  };
+  private report = (error: VisibleError) => {
+    this.logController('error', error);
+    this.operationalError = error;
+    this.logController('error', error.message);
+  };
+  private saveWithRefresh = (
+    text: string,
+    expectedRevision: string,
+    preValidated: boolean,
+    control: SelfProxyOptions,
+  ) =>
+    this.store.save(text, expectedRevision, preValidated).catch(async (error) => {
+      await this.refresh(control);
+      throw error;
+    });
 
   private async startOwned(control: SelfProxyOptions) {
     this.ensureOpen();
     this.requireWatchHealthy();
     if (this.ingress?.running) return;
-    // Read the authoritative bytes again, even if a watch notification is delayed.
     await this.refresh(control);
-    // A still-unreadable key reports its own reason instead of asking to correct the file.
     if (this.configError?.code === 'KeyUnavailable') throw new GatewayError(this.configError);
     if (!this.config || this.configError)
       throw failure('InvalidConfig', 'Correct the on-disk configuration before starting.');
     await this.stopOwned();
-    const config = this.config;
     try {
       const ingress = await GatewayIngress.open(
-        config,
+        this.config,
         this.report,
         this.logs,
         control,
@@ -457,7 +325,10 @@ export class McpGatewayController implements GatewayController {
       this.closingIngress = undefined;
       this.cancelInterfaceRecovery();
       this.operationalError = null;
-      this.event('info', 'Gateway listener started; backends initialize on client requests.');
+      this.logController(
+        'info',
+        'Gateway listener started; backends initialize on client requests.',
+      );
     } catch (error) {
       await this.stopOwned();
       throw error;
@@ -466,25 +337,22 @@ export class McpGatewayController implements GatewayController {
 
   private async stopOwned() {
     const ingress = this.ingress ?? this.closingIngress;
-    this.ingress = undefined;
-    this.ingressSignal = undefined;
+    this.ingress = this.ingressSignal = undefined;
     if (!ingress) return;
-    // Stopped/config snapshots must not expose old routes, but a deadline does
-    // not release ownership. No replacement can start until this close succeeds.
     this.closingIngress = ingress;
     try {
       await ingress.close();
       if (this.closingIngress === ingress) this.closingIngress = undefined;
       if (this.operationalError?.code === 'ShutdownFailure') this.operationalError = null;
-      this.event('info', 'Gateway listener stopped.');
+      this.logController('info', 'Gateway listener stopped.');
     } catch (error) {
       this.report(visible(error));
       throw error;
     }
   }
 
-  start(operation?: GatewayOperation) {
-    return this.cancellable(this.operationSignal(operation), async (control) => {
+  start = (operation?: GatewayOperation) =>
+    this.cancellable(operation?.signal, async (control) => {
       try {
         await this.startOwned(control);
         return this.snapshot();
@@ -493,21 +361,13 @@ export class McpGatewayController implements GatewayController {
         throw error;
       }
     });
-  }
 
-  // The listener closes when its address disappears (fail closed). The user
-  // still wants it running, so reopen it once the configured address returns.
-  // A Stop or close aborts the listener's lifetime and ends the wait. A fresh lifetime
-  // must not be taken here: it would outlive a Stop that is still waiting in the queue.
   private awaitInterface = (lost: GatewayIngress) => {
     const signal = this.ingressSignal;
     if (this.closed || this.closing || this.ingress !== lost || !signal || signal.aborted) return;
     this.cancelInterfaceRecovery();
     const timer = setInterval(() => {
-      if (signal.aborted) {
-        this.cancelInterfaceRecovery();
-        return;
-      }
+      if (signal.aborted) return this.cancelInterfaceRecovery();
       try {
         selectInterface(this.config?.gateway.host ?? '');
       } catch {
@@ -517,22 +377,23 @@ export class McpGatewayController implements GatewayController {
       void this.cancellable(signal, async (control) => {
         if (this.ingress?.running) return;
         await this.startOwned(control);
-        this.event('info', 'The selected interface returned; the gateway listener restarted.');
-      }).catch((error) => {
-        if (!isSelfProxyCancelled(error)) this.report(visible(error));
-      });
+        this.logController(
+          'info',
+          'The selected interface returned; the gateway listener restarted.',
+        );
+      }).catch((e) => !isSelfProxyCancelled(e) && this.report(visible(e)));
     }, 1_000);
     timer.unref();
     this.interfaceRecovery = timer;
   };
 
   private cancelInterfaceRecovery() {
-    if (this.interfaceRecovery) clearInterval(this.interfaceRecovery);
+    clearInterval(this.interfaceRecovery);
     this.interfaceRecovery = undefined;
   }
 
   stop() {
-    this.cancelValidation();
+    this.validation.abort();
     this.cancelInterfaceRecovery();
     return this.serial(async () => {
       this.ensureOpen();
@@ -541,8 +402,6 @@ export class McpGatewayController implements GatewayController {
     });
   }
 
-  // Not queued: Stop, a reload or a save must not wait behind a slow backend. Stop and
-  // reconciliation reach the test through the ingress, which aborts it.
   async testServer(name: string, expectedRevision: string) {
     this.ensureOpen();
     this.requireWatchHealthy();
@@ -555,116 +414,108 @@ export class McpGatewayController implements GatewayController {
     return this.ingress.testServer(name);
   }
 
-  saveConfig(text: string, expectedRevision: string, operation?: GatewayOperation) {
-    return this.cancellable(this.operationSignal(operation), async (control) => {
+  saveConfig = (text: string, expectedRevision: string, operation?: GatewayOperation) =>
+    this.cancellable(operation?.signal, async (control) => {
       this.ensureOpen();
-      // No file exists yet; a failed save would replace the setup remedy with a generic error.
       if (this.configError?.code === 'KeySetupFailed') throw new GatewayError(this.configError);
       const parsed = await this.parse(text);
       const next = await this.validate(parsed.config, control);
-      const document = await this.store.save(text, expectedRevision, true).catch(async (error) => {
-        await this.refresh(control);
-        throw error;
-      });
-      this.keySlots.record(document.revision, parsed.slots);
+      const document = await this.saveWithRefresh(text, expectedRevision, true, control);
+      this.slotCache = { revision: document.revision, slots: parsed.slots };
       await this.apply(document, next, control);
       return this.snapshot();
     });
-  }
 
-  migrateKeys(slots: KeyMigration, expectedRevision: string, operation?: GatewayOperation) {
-    return this.cancellable(this.operationSignal(operation), async (control) => {
+  migrateKeys = (slots: KeyMigration, expectedRevision: string, operation?: GatewayOperation) =>
+    this.cancellable(operation?.signal, async (control) => {
       this.ensureOpen();
       if (!this.keys || !this.config)
         throw failure('InvalidConfig', 'Keys can move to Keychain only in the signed app.');
-      const text = await performKeyMigration(
-        this.document,
-        this.store.format,
-        this.keys,
-        slots,
-        this.keyMigration(),
-        expectedRevision,
-      );
-      const document = await this.store.save(text, expectedRevision).catch(async (error) => {
-        await this.refresh(control);
-        throw error;
-      });
-      // Same keys, new references: no fingerprint or listener setting changes, so open
-      // sessions continue and nothing is read back from Keychain.
+      if (expectedRevision !== this.document.revision)
+        throw failure('StaleRevision', 'Configuration changed on disk; review the keys again.');
+      const eligible = this.keyMigration();
+      if (
+        (!slots.gateway && slots.servers.length === 0) ||
+        (slots.gateway && !eligible.gateway) ||
+        slots.servers.some((name) => !eligible.servers.includes(name))
+      )
+        throw failure('InvalidConfig', 'These keys can no longer be moved; review them again.');
+      const file = parseConfigDocument(this.document.text, this.store.format);
+      if (!isRecord(file) || !isRecord(file.mcpServers))
+        throw failure('InvalidConfig', 'Configuration does not match the supported schema.');
+      const servers = file.mcpServers;
+      const chosen = [
+        ...(slots.gateway ? [file.gateway] : []),
+        ...slots.servers.map((name) => servers[name]),
+      ];
+      for (const slot of chosen) {
+        if (!isRecord(slot) || typeof slot.token !== 'string')
+          throw failure('InvalidConfig', 'These keys can no longer be moved; review them again.');
+        slot.tokenRef = await createKeyRef(this.keys, slot.token);
+        delete slot.token;
+      }
+      const text = editConfigDocument(this.document.text, file, this.store.format);
+      const document = await this.saveWithRefresh(text, expectedRevision, false, control);
       await this.apply(document, this.config, control);
-      this.event('info', 'Keys were moved to Keychain.');
+      this.logController('info', 'Keys were moved to Keychain.');
       return this.snapshot();
     });
-  }
 
   private async apply(document: ConfigDocument, next: GatewayConfig, control: SelfProxyOptions) {
-    const previous = this.config;
+    const prev = this.config?.gateway;
     const running = this.ingress?.running ?? false;
     this.document = document;
     this.config = next;
-    this.configError = this.directoryWatch.healthy ? null : visible(this.watchFailure());
+    this.configError = this.watchHealthy ? null : visible(failure('ConfigIO', WATCH_UNAVAILABLE));
     if (!running) return;
     try {
+      const ng = next.gateway;
       if (
-        previous?.gateway.host !== next.gateway.host ||
-        previous?.gateway.port !== next.gateway.port ||
-        previous?.gateway.token !== next.gateway.token ||
-        // Narrowed ranges must also end streams and sessions opened by excluded peers.
-        JSON.stringify(previous?.gateway.allowedPeers) !== JSON.stringify(next.gateway.allowedPeers)
+        prev?.host !== ng.host ||
+        prev?.port !== ng.port ||
+        prev?.token !== ng.token ||
+        JSON.stringify(prev?.allowedPeers) !== JSON.stringify(ng.allowedPeers)
       ) {
         await this.stopOwned();
         await this.startOwned(control);
       } else await this.ingress?.reconcile(next, control);
     } catch (error) {
-      // The document is already accepted, so a failure to apply it is the gateway's error,
-      // not the caller's: a save must not report a file it wrote as unsaved.
       this.report(visible(error));
-      // stopOwned reports its own failure and keeps the listener owned for the next Stop.
       await this.stopOwned().catch(() => undefined);
     }
   }
 
   private async refresh(control: SelfProxyOptions) {
-    const candidate = await this.validated(control);
-    if (!candidate) return;
-    // A valid document that cannot be applied (for example a busy port) is an
-    // operational error; apply() reports it and stops the listener.
-    this.keySlots.record(candidate.document.revision, candidate.slots);
-    await this.apply(candidate.document, candidate.config, control);
-  }
-
-  private async validated(control: SelfProxyOptions) {
     let document: ConfigDocument | undefined;
     try {
       document = await this.store.read();
-      if (document.revision === this.document.revision && !this.configError) return null;
-      // Validate the candidate before publishing its text/revision. A cancelled
-      // refresh must leave document/config consistent so the next Start retries it.
+      if (document.revision === this.document.revision && !this.configError) return;
       const parsed = await this.parse(document.text);
       const next = await this.validate(parsed.config, control);
-      return { document, config: next, slots: parsed.slots };
+      this.slotCache = { revision: document.revision, slots: parsed.slots };
+      await this.apply(document, next, control);
     } catch (error) {
-      // A superseded operation leaves the authoritative config and configError alone.
       if (control.signal?.aborted || isSelfProxyCancelled(error)) throw error;
-      // Invalid external source stays visible for repair, while the validated
-      // config retains the last accepted state.
       if (document) this.document = document;
-      this.logs.append({ server: null, level: 'error', source: 'controller' }, [error]);
+      this.logController('error', error);
       this.configError = visible(error);
-      this.event('error', 'Invalid external configuration; listener stopped.');
+      this.logController('error', 'Invalid external configuration; listener stopped.');
       await this.stopOwned();
-      return null;
     }
   }
 
   close() {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
-    this.cancelValidation();
+    this.validation.abort();
     this.cancelInterfaceRecovery();
     this.closePromise = this.serial(async () => {
       try {
-        this.directoryWatch.close();
+        clearTimeout(this.watchTimer);
+        this.watchTimer = undefined;
+        this.watchHealthy = false;
+        this.watcher?.close();
+        this.watcher = undefined;
         await this.stopOwned();
       } finally {
         this.closed = true;

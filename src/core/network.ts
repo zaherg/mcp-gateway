@@ -1,5 +1,4 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 
 import { isHttpServer } from '@mcp-gateway/core/config';
@@ -15,35 +14,12 @@ import type { GatewayConfig, InterfaceChoice, NetworkKind } from '@mcp-gateway/s
 
 export type CompiledPeerRange = NonNullable<ReturnType<typeof parseIpv4Range>>;
 
-export const compileAllowedPeers = (allowedPeers?: readonly string[]) => {
-  if (!allowedPeers) return undefined;
-  return allowedPeers.flatMap((text) => {
-    const range = parseIpv4Range(text);
-    return range ? [range] : [];
-  });
-};
+export const compileAllowedPeers = (allowedPeers?: readonly string[]) =>
+  allowedPeers?.flatMap((text) => parseIpv4Range(text) ?? []);
 
-const ipv4 = (value: string) => {
-  if (isIP(value) === 4) return value;
-  if (/^::ffff:/i.test(value)) {
-    const suffix = value.slice(7);
-    if (isIP(suffix) === 4) return suffix;
-    if (/^[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(suffix)) {
-      const [high = 0, low = 0] = suffix.split(':').map((part) => Number.parseInt(part, 16));
-      return `${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`;
-    }
-  }
-  return null;
-};
 const isLoopback = (address: string) =>
-  address === '::1' || ipv4(address)?.startsWith('127.') === true;
-const isLocal = (address: string) => {
-  const value = ipv4Number(address);
-  return value !== null && isLocalIpv4(value);
-};
+  address === '::1' || (ipv4Number(address) ?? 0) >>> 24 === 127;
 
-// macOS names Tailscale, WireGuard and other VPN tunnel interfaces utunN. Tailscale
-// assigns shared-space addresses; other tunnels in that space are reported as Tailscale too.
 const networkKind = (name: string, address: string): NetworkKind => {
   if (isLoopback(address)) return 'loopback';
   if (!name.startsWith('utun')) return 'lan';
@@ -51,20 +27,15 @@ const networkKind = (name: string, address: string): NetworkKind => {
   return value !== null && isSharedIpv4(value) ? 'tailscale' : 'tunnel';
 };
 
-export const interfaceChoices = () => {
-  return Object.entries(networkInterfaces()).flatMap(([name, entries]) =>
-    (entries ?? [])
-      .filter(
-        (entry) => entry.family === 'IPv4' && (isLocal(entry.address) || isLoopback(entry.address)),
-      )
-      .map((entry) => ({
-        name,
-        address: entry.address,
-        netmask: entry.netmask,
-        kind: networkKind(name, entry.address),
-      })),
+export const interfaceChoices = () =>
+  Object.entries(networkInterfaces()).flatMap(([name, entries]) =>
+    (entries ?? []).flatMap(({ family, address, netmask }) => {
+      const v4 = family === 'IPv4' ? ipv4Number(address) : null;
+      return v4 !== null && (isLocalIpv4(v4) || v4 >>> 24 === 127)
+        ? [{ name, address, netmask, kind: networkKind(name, address) }]
+        : [];
+    }),
   );
-};
 
 export const selectInterface = (host: string) => {
   const choice = interfaceChoices().find((entry) => entry.address === host);
@@ -82,13 +53,10 @@ export const peerAllowed = (
   allowedPeers?: readonly (string | CompiledPeerRange)[],
 ) => {
   if (peer === '::1') return selected.kind === 'loopback';
-  const ip = ipv4(peer);
-  if (!ip) return false;
-  if (isLoopback(ip)) return true;
-  const value = ipv4Number(ip);
-  // A broad local netmask must not admit public addresses or other networks.
-  if (value === null || selected.kind === 'loopback' || !isLocalIpv4(value)) return false;
-  // Configured ranges replace the interface netmask, which a tunnel may report as /32.
+  const value = ipv4Number(peer);
+  if (value === null) return false;
+  if (value >>> 24 === 127) return true;
+  if (selected.kind === 'loopback' || !isLocalIpv4(value)) return false;
   if (allowedPeers) {
     return allowedPeers.some((entry) => {
       const range = typeof entry === 'string' ? parseIpv4Range(entry) : entry;
@@ -97,8 +65,11 @@ export const peerAllowed = (
   }
   const mask = ipv4Number(selected.netmask);
   const selectedAddress = ipv4Number(selected.address);
-  if (mask === null || selectedAddress === null) return false;
-  return (value & mask) >>> 0 === (selectedAddress & mask) >>> 0;
+  return (
+    mask !== null &&
+    selectedAddress !== null &&
+    (value & mask) >>> 0 === (selectedAddress & mask) >>> 0
+  );
 };
 
 export const validateHostHeader = (
@@ -106,40 +77,30 @@ export const validateHostHeader = (
   listenHost: string,
   listenPort: number,
 ) => {
-  if (typeof hostHeader !== 'string' || hostHeader.length === 0) return false;
-  const bracketedHost =
+  if (!hostHeader) return false;
+  const bracketed =
     listenHost.includes(':') && !listenHost.startsWith('[') ? `[${listenHost}]` : listenHost;
-  const expectedWithPort = `${bracketedHost}:${listenPort}`;
-  if (bracketedHost.startsWith('[')) {
+  const withPort = `${bracketed}:${listenPort}`;
+  if (bracketed.startsWith('[')) {
+    const lower = hostHeader.toLowerCase();
     return (
-      hostHeader.toLowerCase() === expectedWithPort.toLowerCase() ||
-      (listenPort === 80 && hostHeader.toLowerCase() === bracketedHost.toLowerCase())
+      lower === withPort.toLowerCase() || (listenPort === 80 && lower === bracketed.toLowerCase())
     );
   }
-  return hostHeader === expectedWithPort || (listenPort === 80 && hostHeader === listenHost);
+  return hostHeader === withPort || (listenPort === 80 && hostHeader === listenHost);
 };
 
 export const validateOriginHeader = (
   originHeader: string | undefined,
   listenHost: string,
   listenPort: number,
-) => {
-  if (originHeader === undefined) return true;
-  const expectedOrigin =
-    listenPort === 80 ? `http://${listenHost}` : `http://${listenHost}:${listenPort}`;
-  return originHeader === expectedOrigin;
-};
+) =>
+  originHeader === undefined ||
+  originHeader ===
+    (listenPort === 80 ? `http://${listenHost}` : `http://${listenHost}:${listenPort}`);
 
-/** One budget for every self-proxy hostname lookup an operation performs. */
 export const SELF_PROXY_DEADLINE_MS = 5_000;
-
-export interface SelfProxyOptions {
-  /** Stops the application's wait; a lookup already in flight is left unobserved. */
-  signal?: AbortSignal;
-  /** Absolute epoch-millisecond deadline shared by an operation's validation passes. */
-  deadline?: number;
-}
-
+export type SelfProxyOptions = { signal?: AbortSignal; deadline?: number };
 export const isSelfProxyCancelled = (error: unknown) =>
   error instanceof GatewayError && error.code === 'Cancelled';
 
@@ -150,85 +111,66 @@ const timedOut = () =>
 const unchecked = () =>
   failure('NetworkPolicy', 'An upstream hostname could not be checked for self-proxy recursion.');
 
-type LookupOutcome =
-  | { kind: 'resolved'; addresses: readonly { address: string }[] }
-  | { kind: 'failed' }
-  | { kind: 'timeout' }
-  | { kind: 'cancelled' };
-
-// DNS lookup itself cannot be cancelled. This bounds the wait, removes its
-// timer and listener when it ends either way, and observes later settlement so
-// a late answer cannot resolve or reject an invocation that already refused.
 const boundedLookup = (
   work: Promise<readonly { address: string }[]>,
   signal: AbortSignal | undefined,
   timeoutMs: number,
-): Promise<LookupOutcome> => {
-  return new Promise((settle) => {
+) =>
+  new Promise<readonly { address: string }[]>((resolve, reject) => {
     let finished = false;
-    const finish = (outcome: LookupOutcome) => {
+    const finish = (err: Error | null, addresses?: readonly { address: string }[]) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      settle(outcome);
+      signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(addresses ?? []);
     };
-    const abort = () => finish({ kind: 'cancelled' });
-    const timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs);
-    // Observe settlement even when the wait is already cancelled, so a rejected
-    // resolver cannot become an unhandled rejection.
+    const onAbort = () => finish(cancelled());
+    const timer = setTimeout(() => finish(timedOut()), timeoutMs);
     work.then(
-      (addresses) => finish({ kind: 'resolved', addresses }),
-      () => finish({ kind: 'failed' }),
+      (addresses) => finish(null, addresses),
+      () => finish(unchecked()),
     );
-    if (signal?.aborted) {
-      finish({ kind: 'cancelled' });
-      return;
-    }
-    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) return finish(cancelled());
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
-};
 
 export const rejectSelfProxy = async (config: GatewayConfig, options: SelfProxyOptions = {}) => {
   const deadline = options.deadline ?? Date.now() + SELF_PROXY_DEADLINE_MS;
-  // A superseded or already-expired operation refuses even when a stdio-only,
-  // disabled or different-port configuration needs no hostname lookup.
-  if (options.signal?.aborted) throw cancelled();
-  if (Date.now() >= deadline) throw timedOut();
+  const checkBudget = () => {
+    if (options.signal?.aborted) throw cancelled();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw timedOut();
+    return remaining;
+  };
+  checkBudget();
+  const hostIp = ipv4Number(config.gateway.host);
   const hostnames: string[] = [];
   for (const server of Object.values(config.mcpServers)) {
     if (server.disabled || !isHttpServer(server)) continue;
     const url = URL.parse(server.url);
     if (!url) throw unchecked();
-    if (Number(url.port || (url.protocol === 'https:' ? 443 : 80)) !== config.gateway.port)
-      continue;
-    hostnames.push(url.hostname.replace(/^\[|\]$/g, ''));
+    if (Number(url.port || (url.protocol === 'https:' ? 443 : 80)) === config.gateway.port)
+      hostnames.push(url.hostname.replace(/^\[|\]$/g, ''));
   }
   for (const hostname of hostnames) {
-    const remaining = deadline - Date.now();
-    if (options.signal?.aborted) throw cancelled();
-    if (remaining <= 0) throw timedOut();
+    const remaining = checkBudget();
     let work: Promise<readonly { address: string }[]>;
     try {
       work = lookup(hostname, { all: true });
     } catch {
       throw unchecked();
     }
-    const outcome = await boundedLookup(work, options.signal, remaining);
-    // Recheck after the wait: the signal may have been cancelled or the shared
-    // deadline may have passed while the lookup was settling.
-    if (options.signal?.aborted) throw cancelled();
-    if (Date.now() >= deadline) throw timedOut();
-    if (outcome.kind === 'cancelled') throw cancelled();
-    if (outcome.kind === 'timeout') throw timedOut();
-    if (outcome.kind === 'failed') throw unchecked();
-    const addresses = outcome.addresses.map((entry) => entry.address);
-    if (addresses.length === 0) throw unchecked();
+    const resolved = await boundedLookup(work, options.signal, remaining);
+    checkBudget();
+    if (resolved.length === 0) throw unchecked();
     if (
-      addresses.some(
-        (address) =>
-          address === '::' || ipv4(address) === '0.0.0.0' || ipv4(address) === config.gateway.host,
-      )
+      resolved.some(({ address }) => {
+        if (address === '::') return true;
+        const ip = ipv4Number(address);
+        return ip === 0 || (hostIp !== null ? ip === hostIp : address === config.gateway.host);
+      })
     )
       throw failure('NetworkPolicy', 'An upstream must not point back to this gateway listener.');
   }

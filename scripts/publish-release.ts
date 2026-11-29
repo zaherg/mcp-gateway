@@ -4,45 +4,43 @@ import { join, resolve } from 'node:path';
 import { changelogSection } from '@mcp-gateway/shared/changelog';
 import packageInfo from '../package.json';
 import { PRODUCTION_FEED, PRODUCTION_IDENTIFIER, releaseOutputEnvironment } from './build-config';
-import { captureCommand, runCheckedCommand, runForeground } from './toolchain';
+import {
+  captureCommand,
+  PROJECT_ROOT,
+  runCheckedCommand,
+  runForeground,
+  validateBuildHost,
+} from './toolchain';
 import {
   hashFile,
+  MAX_ARCHIVE_BYTES,
+  MAX_MANIFEST_BYTES,
+  parseJsonObject,
   redactedUrl,
   redactSecrets,
   releaseFiles,
   verifyEmbeddedMetadata,
 } from './update-artifacts';
 
-// Builds, verifies, checksums and publishes the version in package.json, in that order.
-// Every step refuses to continue once an earlier one has failed or left the tree dirty.
-
-const root = resolve(import.meta.dir, '..');
 const tag = packageInfo.version;
-const environment = releaseOutputEnvironment(tag, process.env);
-const artifacts = resolve(root, environment.MCP_GATEWAY_ARTIFACTS_DIR);
+const artifacts = resolve(
+  PROJECT_ROOT,
+  releaseOutputEnvironment(tag, process.env).MCP_GATEWAY_ARTIFACTS_DIR,
+);
 const CHECKSUMS = 'SHA256SUMS';
 const { dmg: DMG, updates: UPDATE_FILES } = releaseFiles(PRODUCTION_IDENTIFIER);
-// The integrity manifest goes first, so a feed still serving an older release is named as such.
+// Integrity manifest first, so a feed still serving an older release is named as such.
 const RELEASE_ASSETS = [UPDATE_FILES.integrity, UPDATE_FILES.manifest, UPDATE_FILES.archive, DMG];
 const PUBLISHED_ASSETS = [...RELEASE_ASSETS, CHECKSUMS];
-const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
+const git = (...args: string[]) => runCheckedCommand(['git', ...args]);
+const gh = (...args: string[]) => runCheckedCommand(['gh', ...args]);
+const run = (cmd: string[]) => runForeground(cmd, process.env, 'inherit');
 
-interface Release {
-  assets: Array<{ name: string }>;
-  isDraft: boolean;
-  isPrerelease: boolean;
-  tagName: string;
-  url: string;
-}
-
-/** The remote that already has the tag, so an existing tag cannot surface inside `gh`. */
 const remoteWithTag = async () => {
-  const remotes = (await runCheckedCommand(['git', 'remote']))
+  for (const remote of (await git('remote'))
     .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-  for (const remote of remotes) {
+    .map((l) => l.trim())
+    .filter(Boolean)) {
     const listed = await captureCommand(['git', 'ls-remote', '--tags', remote, `refs/tags/${tag}`]);
     const text = `${listed.stdout}${listed.stderr}`.trim();
     if (listed.exitCode !== 0)
@@ -54,66 +52,56 @@ const remoteWithTag = async () => {
   return null;
 };
 
-const stage = (name: string) => console.log(`\n== ${name}`);
-
-/** Everything that must hold before minutes of signing, or the release must not be published. */
 const preflight = async () => {
-  if (process.platform !== 'darwin' || process.arch !== 'arm64')
-    throw new Error('A signed release builds only on macOS arm64.');
+  validateBuildHost();
   if (process.env.MCP_GATEWAY_TEST_FEED)
     throw new Error(
       'Unset MCP_GATEWAY_TEST_FEED; a production release always uses the GitHub feed.',
     );
-  const status = await runCheckedCommand(['git', 'status', '--porcelain']);
-  if (status.trim())
+  if ((await git('status', '--porcelain')).trim())
     throw new Error(
       'Commit the working tree first; the release is built from the committed files.',
     );
-  const containing = await runCheckedCommand(['git', 'branch', '-r', '--contains', 'HEAD']);
-  if (!containing.trim())
+  if (!(await git('branch', '-r', '--contains', 'HEAD')).trim())
     throw new Error('Push HEAD to a remote branch first; the release points at that commit.');
-  const changelog = await readFile(join(root, 'CHANGELOG.md'), 'utf8');
-  const notes = changelogSection(changelog, tag);
+  const notes = changelogSection(await readFile(join(PROJECT_ROOT, 'CHANGELOG.md'), 'utf8'), tag);
   if (notes === null)
     throw new Error(
       `CHANGELOG.md has no dated section for ${tag}. Run: bun run changelog --tag ${tag}`,
     );
-  await runCheckedCommand(['gh', 'auth', 'status']);
-  const localTag = await captureCommand(['git', 'rev-parse', '-q', '--verify', `refs/tags/${tag}`]);
-  if (localTag.exitCode === 0) throw new Error(`Tag ${tag} already exists.`);
+  await gh('auth', 'status');
+  if (
+    (await captureCommand(['git', 'rev-parse', '-q', '--verify', `refs/tags/${tag}`])).exitCode ===
+    0
+  )
+    throw new Error(`Tag ${tag} already exists.`);
   const remote = await remoteWithTag();
   if (remote) throw new Error(`Tag ${tag} already exists on ${remote}.`);
-  // Published assets are never replaced, so a second run needs its own version.
-  const release = await captureCommand(['gh', 'release', 'view', tag]);
-  if (release.exitCode === 0) throw new Error(`Release ${tag} already exists.`);
-  const commit = (await runCheckedCommand(['git', 'rev-parse', 'HEAD'])).trim();
-  return { commit, notes };
+  if ((await captureCommand(['gh', 'release', 'view', tag])).exitCode === 0)
+    throw new Error(`Release ${tag} already exists.`);
+  return { commit: (await git('rev-parse', 'HEAD')).trim(), notes };
 };
 
-/** The release description `gh` returns, or an error instead of a partial read. */
 const parseRelease = (text: string) => {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    throw new Error('The release description from gh is not JSON.');
-  }
-  if (typeof value !== 'object' || value === null)
-    throw new Error('The release description from gh is not an object.');
-  const release = value as Partial<Release> & { assets?: Array<{ name?: unknown }> };
+  const r = parseJsonObject(text, 'The release description from gh is not JSON.');
   if (
-    !Array.isArray(release.assets) ||
-    !release.assets.every((asset) => typeof asset?.name === 'string') ||
-    typeof release.isDraft !== 'boolean' ||
-    typeof release.isPrerelease !== 'boolean' ||
-    typeof release.tagName !== 'string' ||
-    typeof release.url !== 'string'
+    !Array.isArray(r.assets) ||
+    !r.assets.every((a) => typeof (a as { name?: unknown })?.name === 'string') ||
+    typeof r.isDraft !== 'boolean' ||
+    typeof r.isPrerelease !== 'boolean' ||
+    typeof r.tagName !== 'string' ||
+    typeof r.url !== 'string'
   )
     throw new Error('The release description from gh is missing fields.');
-  return release as Release;
+  return r as {
+    assets: { name: string }[];
+    isDraft: boolean;
+    isPrerelease: boolean;
+    tagName: string;
+    url: string;
+  };
 };
 
-/** `shasum -a 256` compatible, because the release notes tell readers to check with it. */
 const writeChecksums = async () => {
   const localHashes = new Map<string, string>();
   const lines: string[] = [];
@@ -128,87 +116,33 @@ const writeChecksums = async () => {
   return localHashes;
 };
 
-const publish = async (commit: string, notesPath: string) => {
-  await runForeground(
-    [
-      'gh',
-      'release',
-      'create',
-      tag,
-      ...PUBLISHED_ASSETS.map((file) => join(artifacts, file)),
-      '--target',
-      commit,
-      '--title',
-      tag,
-      '--notes-file',
-      notesPath,
-    ],
-    process.env,
-    'inherit',
-  );
-};
-
-/** Reads back the published release, its asset names and the bytes the update feed serves. */
 const confirmPublished = async (localHashes: ReadonlyMap<string, string>) => {
   const release = parseRelease(
-    await runCheckedCommand([
-      'gh',
-      'release',
-      'view',
-      tag,
-      '--json',
-      'assets,isDraft,isPrerelease,tagName,url',
-    ]),
+    await gh('release', 'view', tag, '--json', 'assets,isDraft,isPrerelease,tagName,url'),
   );
   if (release.tagName !== tag || release.isDraft || release.isPrerelease)
     throw new Error('The release is not live, or its tag differs from the version.');
   const names = new Set(release.assets.map((asset) => asset.name));
   for (const file of PUBLISHED_ASSETS)
     if (!names.has(file)) throw new Error(`The release is missing ${file}.`);
-  await mkdir(join(root, '.cache'), { recursive: true });
-  const scratch = await mkdtemp(join(root, '.cache/release-download-'));
+  await mkdir(join(PROJECT_ROOT, '.cache'), { recursive: true });
+  const scratch = await mkdtemp(join(PROJECT_ROOT, '.cache/release-download-'));
+  const curl = (...args: string[]) =>
+    runCheckedCommand(['curl', '--proto', '=https', '--tlsv1.2', ...args]);
   try {
     for (const file of PUBLISHED_ASSETS) {
       const url = `${PRODUCTION_FEED}/${file}`;
-      // GitHub answers the feed URL with a redirect to a CDN host.
-      const answer = await runCheckedCommand([
-        'curl',
-        '--proto',
-        '=https',
-        '--tlsv1.2',
-        '-s',
-        '-o',
-        '/dev/null',
-        '-w',
-        '%{http_code}',
-        url,
-      ]);
-      if (answer.trim() !== '302')
-        throw new Error(`${redactedUrl(url)} answered ${answer.trim()}, not 302.`);
+      const answer = (await curl('-s', '-o', '/dev/null', '-w', '%{http_code}', url)).trim();
+      if (answer !== '302') throw new Error(`${redactedUrl(url)} answered ${answer}, not 302.`);
       const target = join(scratch, file);
       const maxBytes =
-        file === DMG || file === UPDATE_FILES.archive || file.endsWith('.patch')
-          ? MAX_ARCHIVE_BYTES
-          : MAX_MANIFEST_BYTES;
-      await runCheckedCommand([
-        'curl',
-        '--proto',
-        '=https',
-        '--tlsv1.2',
-        '--max-filesize',
-        String(maxBytes),
-        '-sSfL',
-        '-o',
-        target,
-        url,
-      ]);
-      // The feed URL always answers with the latest release, which may not be this one.
-      if (file === UPDATE_FILES.integrity) {
+        file === DMG || file === UPDATE_FILES.archive ? MAX_ARCHIVE_BYTES : MAX_MANIFEST_BYTES;
+      await curl('--max-filesize', String(maxBytes), '-sSfL', '-o', target, url);
+      if (file === UPDATE_FILES.integrity)
         verifyEmbeddedMetadata(await readFile(target, 'utf8'), {
           identifier: PRODUCTION_IDENTIFIER,
           version: tag,
         });
-      }
       const want = localHashes.get(file);
       if (!want || (await hashFile(target)) !== want)
         throw new Error(`The downloaded ${file} does not match the built file.`);
@@ -220,36 +154,42 @@ const confirmPublished = async (localHashes: ReadonlyMap<string, string>) => {
 };
 
 let published = false;
-
-const main = async () => {
-  stage(`Preflight for ${tag}`);
+try {
+  console.log(`\n== Preflight for ${tag}`);
   const { commit, notes } = await preflight();
-  stage('Build, sign and notarize');
-  await runForeground([process.execPath, 'scripts/build.ts', 'stable'], process.env, 'inherit');
-  stage('Verify signatures, notarization, payload and DMG');
-  await runForeground([process.execPath, 'scripts/verify-release.ts'], process.env, 'inherit');
-  stage('Write checksums and release notes');
+  console.log('\n== Build, sign and notarize');
+  await run([process.execPath, 'scripts/build.ts', 'stable']);
+  console.log('\n== Verify signatures, notarization, payload and DMG');
+  await run([process.execPath, 'scripts/verify-release.ts']);
+  console.log('\n== Write checksums and release notes');
   const localHashes = await writeChecksums();
-  const notesPath = join(root, '.cache', `release-notes-${tag}.md`);
-  await mkdir(join(root, '.cache'), { recursive: true });
+  const notesPath = join(PROJECT_ROOT, '.cache', `release-notes-${tag}.md`);
+  await mkdir(join(PROJECT_ROOT, '.cache'), { recursive: true });
   await writeFile(notesPath, `${notes}\n`);
-  // Signing takes minutes; the files built and read since preflight must still be that commit's.
   if (
-    (await runCheckedCommand(['git', 'status', '--porcelain'])).trim() ||
-    (await runCheckedCommand(['git', 'rev-parse', 'HEAD'])).trim() !== commit
+    (await git('status', '--porcelain')).trim() ||
+    (await git('rev-parse', 'HEAD')).trim() !== commit
   )
     throw new Error(
       'The checkout changed during the build; it no longer matches the release commit.',
     );
-  stage('Publish the GitHub release');
-  await publish(commit, notesPath);
+  console.log('\n== Publish the GitHub release');
+  await run([
+    'gh',
+    'release',
+    'create',
+    tag,
+    ...PUBLISHED_ASSETS.map((f) => join(artifacts, f)),
+    '--target',
+    commit,
+    '--title',
+    tag,
+    '--notes-file',
+    notesPath,
+  ]);
   published = true;
-  stage('Read the release and the update feed back');
+  console.log('\n== Read the release and the update feed back');
   await confirmPublished(localHashes);
-};
-
-try {
-  await main();
 } catch (error) {
   const message = redactSecrets(error instanceof Error ? error.message : String(error));
   console.error(

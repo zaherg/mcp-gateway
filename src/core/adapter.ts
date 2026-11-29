@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, type SpawnOptions, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { constants } from 'node:os';
@@ -33,10 +33,10 @@ import {
 import { LogBuffer } from '@mcp-gateway/core/logs';
 import { BackendProcesses, childEnvironment } from '@mcp-gateway/core/process';
 import {
+  type Command,
   createSessions,
   type GatewayLogger,
   type GatewayRequest,
-  type GatewayResponse,
   type Source,
   type Upstream,
 } from '@mcp-gateway/core/sessions';
@@ -46,11 +46,6 @@ import type { HttpServerConfig, LogLevel, StdioServerConfig } from '@mcp-gateway
 export interface GatewayMount {
   handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
   close(): Promise<void>;
-}
-
-interface DeclaredSession {
-  version: string | undefined;
-  params: Record<string, string>;
 }
 
 const SHUTDOWN_MS = 8_000;
@@ -63,23 +58,25 @@ const HEADER_MISMATCH = -32020;
 const SERVER_ERROR = -32000;
 const METHOD_NOT_FOUND = -32601;
 const INTERNAL_ERROR = -32603;
-const FRAMING_ERRORS = [HEADER_MISMATCH, -32021, -32022];
-const PROCESS_FAILED = {
-  code: INTERNAL_ERROR,
-  message: 'MCP server process failed',
-};
-
-/** Session-based (pre-2026-07-28) MCP is served only by endpoints that opt in. */
+const FRAMING_ERRORS = new Set([HEADER_MISMATCH, -32021, -32022]);
+const PROCESS_FAILED = { code: INTERNAL_ERROR, message: 'MCP server process failed' };
 const UNSUPPORTED_PROTOCOL_ERROR = {
   code: -32600,
   message: 'Only MCP protocol version 2026-07-28 is supported.',
 };
+const SSE_HEADERS = {
+  'Content-Type': 'text/event-stream',
+  'Cache-Control': 'no-cache, no-transform',
+  Connection: 'keep-alive',
+  'X-Accel-Buffering': 'no',
+};
+const SUPPRESSED_STDERR =
+  'Child stderr output suppressed (enable traffic logging or inspect redacted diagnostics).';
 
 const ENCODED_PREFIX = '=?base64?';
 const ENCODED_SUFFIX = '?=';
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const isEncoded = (value: string) =>
-  value.startsWith(ENCODED_PREFIX) && value.endsWith(ENCODED_SUFFIX);
+const isEncoded = (v: string) => v.startsWith(ENCODED_PREFIX) && v.endsWith(ENCODED_SUFFIX);
 
 const decodedHeader = (value: string | undefined) => {
   if (value === undefined || !isEncoded(value)) return value;
@@ -109,25 +106,22 @@ type HeaderValue = (name: string) => string | undefined;
 const headerValue =
   (req: IncomingMessage): HeaderValue =>
   (name) => {
-    const header = req.headers[name];
-    return Array.isArray(header) ? header.join(', ') : header;
+    const h = req.headers[name];
+    return Array.isArray(h) ? h.join(', ') : h;
   };
 
 const paramHeaders = (req: IncomingMessage) => {
   const value = headerValue(req);
   const headers: Record<string, string> = {};
   for (const name of Object.keys(req.headers)) {
-    if (name.startsWith('mcp-param-')) {
-      const header = value(name);
-      if (header !== undefined) headers[name] = header;
-    }
+    const header = name.startsWith('mcp-param-') ? value(name) : undefined;
+    if (header !== undefined) headers[name] = header;
   }
   return headers;
 };
 
 const requestIdOf = (body: unknown) => {
-  if (!isRecord(body)) return null;
-  const id = body.id;
+  const id = isRecord(body) ? body.id : undefined;
   return typeof id === 'string' || typeof id === 'number' ? id : null;
 };
 
@@ -136,9 +130,73 @@ const rejectWith = (
   res: ServerResponse,
   status: number,
   error: JsonRpcErrorBody,
-) => {
-  writeJsonRpcError(res, status, error, requestIdOf(req.body));
+) => writeJsonRpcError(res, status, error, requestIdOf(req.body));
+
+const endStatus = (res: ServerResponse, status: number) => {
+  res.statusCode = status;
+  res.end();
 };
+
+export function writeText(res: ServerResponse, status: number, body: string) {
+  if (res.headersSent || res.destroyed) return;
+  const payload = Buffer.from(body, 'utf8');
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Length', String(payload.byteLength));
+  res.end(payload);
+}
+
+export function untilDrained(res: ServerResponse): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off('drain', done).off('close', done);
+      resolve();
+    };
+    res.on('drain', done).on('close', done);
+  });
+}
+
+export function drained(responses: Iterable<ServerResponse>): Promise<void> | undefined {
+  const full = [...responses].filter((res) => res.writableNeedDrain);
+  return full.length ? Promise.all(full.map(untilDrained)).then(() => {}) : undefined;
+}
+
+export function spawnStdio(
+  cmd: Command,
+  spawnOptions: SpawnOptions,
+  logTraffic: boolean,
+  onStderr: (text: string) => void,
+): ChildProcessWithoutNullStreams {
+  const child = spawn(cmd.command, cmd.args, {
+    ...spawnOptions,
+    cwd: cmd.cwd,
+    env: childEnvironment(cmd.env),
+    stdio: 'pipe',
+    shell: false,
+  });
+  let reported = false;
+  child.stderr.on('data', (chunk: Buffer) => {
+    if (logTraffic) onStderr(chunk.toString('utf8'));
+    else if (!reported) {
+      reported = true;
+      onStderr(SUPPRESSED_STDERR);
+    }
+  });
+  return child;
+}
+
+export function createBoundedSseParser(maxBytes: number, onData: (data: string) => void) {
+  return createParser({
+    maxBufferSize: maxBytes,
+    onError: (error) => {
+      if (error.type === 'max-buffer-size-exceeded') throw new BackendOutputLimitError();
+    },
+    onEvent: ({ data }) => {
+      if (Buffer.byteLength(data) > maxBytes) throw new BackendOutputLimitError();
+      if (data) onData(data);
+    },
+  });
+}
 
 const NAME_FIELDS = new Map([
   ['tools/call', 'name'],
@@ -151,8 +209,7 @@ const mirroredHeaders = (message: JSONRPCMessage) => {
   if (!('method' in message)) return headers;
   headers['mcp-method'] = encodedHeader(message.method);
   const field = NAME_FIELDS.get(message.method);
-  const params = isRecord(message.params) ? message.params : undefined;
-  const name = field && params ? params[field] : undefined;
+  const name = field && isRecord(message.params) ? message.params[field] : undefined;
   if (typeof name === 'string') headers['mcp-name'] = encodedHeader(name);
   return headers;
 };
@@ -161,16 +218,15 @@ const validateModernHeaders = (message: JSONRPCMessage, header: HeaderValue) => 
   if (!('id' in message) || !('method' in message)) return;
   const params = isRecord(message.params) ? message.params : undefined;
   const meta = params && isRecord(params._meta) ? params._meta : undefined;
+  const nameField = NAME_FIELDS.get(message.method);
   const mirrored: Array<[string, unknown]> = [
     ['mcp-protocol-version', meta?.['io.modelcontextprotocol/protocolVersion']],
     ['mcp-method', message.method],
+    ...(nameField ? [['mcp-name', params?.[nameField]] as [string, unknown]] : []),
   ];
-  const nameField = NAME_FIELDS.get(message.method);
-  if (nameField) mirrored.push(['mcp-name', params?.[nameField]]);
-  for (const [key, expected] of mirrored) {
+  for (const [key, expected] of mirrored)
     if (typeof expected === 'string' && decodedHeader(header(key)) !== expected)
       throw new HeaderMismatch(key);
-  }
 };
 
 const asRecord = (value: unknown) => (isRecord(value) ? value : {});
@@ -183,25 +239,17 @@ const mirrors = (field: Record<string, unknown>, value: unknown, received: strin
     ? Number(received) === value
     : received === String(value);
 
-const checkMirroredHeader = (
-  field: Record<string, unknown>,
-  value: unknown,
-  header: HeaderValue,
-) => {
-  const name = field['x-mcp-header'];
-  if (typeof name !== 'string' || value === undefined || value === null) return;
-  const headerName = `mcp-param-${name.toLowerCase()}`;
-  if (!mirrors(field, value, decodedHeader(header(headerName))))
-    throw new HeaderMismatch(headerName);
-};
-
 const validateToolHeaders = (schema: unknown, args: unknown, header: HeaderValue) => {
   const values = asRecord(args);
-  const properties = asRecord(asRecord(schema).properties);
-  for (const [key, property] of Object.entries(properties)) {
+  for (const [key, property] of Object.entries(asRecord(asRecord(schema).properties))) {
     const field = asRecord(property);
     const value = Object.hasOwn(values, key) ? values[key] : undefined;
-    checkMirroredHeader(field, value, header);
+    const name = field['x-mcp-header'];
+    if (typeof name === 'string' && value !== undefined && value !== null) {
+      const headerName = `mcp-param-${name.toLowerCase()}`;
+      if (!mirrors(field, value, decodedHeader(header(headerName))))
+        throw new HeaderMismatch(headerName);
+    }
     validateToolHeaders(field, value, header);
   }
 };
@@ -226,24 +274,10 @@ const findToolSchema = async (
   return undefined;
 };
 
-interface ModernClassification {
-  readonly era: 'modern' | 'legacy';
-  readonly revision: string | undefined;
-}
-
-type ModernRoute =
-  | {
-      readonly kind: 'modern';
-      readonly messageKind: 'request';
-      readonly message: JSONRPCRequest;
-      readonly classification: ModernClassification;
-    }
-  | {
-      readonly kind: 'modern';
-      readonly messageKind: 'notification';
-      readonly message: JSONRPCNotification;
-      readonly classification: ModernClassification;
-    };
+type ModernRoute = { readonly kind: 'modern'; readonly revision: string } & (
+  | { readonly messageKind: 'request'; readonly message: JSONRPCRequest }
+  | { readonly messageKind: 'notification'; readonly message: JSONRPCNotification }
+);
 
 type InboundRoute =
   | { readonly kind: 'legacy' }
@@ -255,149 +289,68 @@ type InboundRoute =
     }
   | ModernRoute;
 
-const stripOws = (value: string) => value.replace(/^[\t ]+|[\t ]+$/g, '');
+const stripOws = (v: string | undefined) => v?.replace(/^[\t ]+|[\t ]+$/g, '');
+const rejectRoute = (code: number, message: string): InboundRoute => ({
+  kind: 'reject',
+  httpStatus: 400,
+  code,
+  message,
+});
 
 const classifyInbound = (req: GatewayRequest, value: HeaderValue): InboundRoute => {
   if ((req.method ?? '').toUpperCase() !== 'POST') return { kind: 'legacy' };
   const body = req.body;
   if (Array.isArray(body) || isJSONRPCResultResponse(body) || isJSONRPCErrorResponse(body))
     return { kind: 'legacy' };
-  const rawVersion = value('mcp-protocol-version');
-  const headerVersion = rawVersion !== undefined ? stripOws(rawVersion) : undefined;
-  const rawMethod = value('mcp-method');
-  const headerMethod = rawMethod !== undefined ? stripOws(rawMethod) : undefined;
-
-  if (isJSONRPCRequest(body)) {
-    const params = isRecord(body.params) ? body.params : undefined;
-    const meta = params && isRecord(params._meta) ? params._meta : undefined;
-    const hasClaim =
-      meta !== undefined && Object.hasOwn(meta, 'io.modelcontextprotocol/protocolVersion');
-    if (hasClaim && meta) {
-      const claimed = meta['io.modelcontextprotocol/protocolVersion'];
-      if (typeof claimed !== 'string' || !claimed.length) {
-        return {
-          kind: 'reject',
-          httpStatus: 400,
-          code: -32602,
-          message:
-            'Invalid _meta envelope for protocol revision 2026-07-28: io.modelcontextprotocol/protocolVersion: expected a protocol version string',
+  const isReq = isJSONRPCRequest(body);
+  if (!isReq && !isJSONRPCNotification(body))
+    return rejectRoute(-32600, 'Bad Request: the request body is not a valid JSON-RPC message');
+  const headerVersion = stripOws(value('mcp-protocol-version'));
+  const headerMethod = stripOws(value('mcp-method'));
+  const params = isRecord(body.params) ? body.params : undefined;
+  const meta = params && isRecord(params._meta) ? params._meta : undefined;
+  const checkNotif = (revision: string): InboundRoute =>
+    revision >= MODERN_VERSION &&
+    headerMethod !== undefined &&
+    decodedHeader(headerMethod) !== body.method
+      ? rejectRoute(HEADER_MISMATCH, 'Request header mcp-method does not match the request body')
+      : {
+          kind: 'modern',
+          messageKind: 'notification',
+          message: body as JSONRPCNotification,
+          revision,
         };
-      }
-      if (headerVersion !== undefined && decodedHeader(headerVersion) !== claimed) {
-        return {
-          kind: 'reject',
-          httpStatus: 400,
-          code: HEADER_MISMATCH,
-          message: `Request header mcp-protocol-version does not match the request body`,
-        };
-      }
-      if (claimed === MODERN_VERSION) {
-        const clientInfo = meta['io.modelcontextprotocol/clientInfo'];
-        const clientCaps = meta['io.modelcontextprotocol/clientCapabilities'];
-        if (
-          !isRecord(clientInfo) ||
-          typeof clientInfo.name !== 'string' ||
-          typeof clientInfo.version !== 'string' ||
-          !isRecord(clientCaps)
-        ) {
-          return {
-            kind: 'reject',
-            httpStatus: 400,
-            code: -32602,
-            message: 'Invalid _meta envelope for protocol revision 2026-07-28',
-          };
-        }
-      }
-      return {
-        kind: 'modern',
-        messageKind: 'request',
-        message: body,
-        classification: { era: claimed >= MODERN_VERSION ? 'modern' : 'legacy', revision: claimed },
-      };
-    }
-    if (headerVersion !== undefined && headerVersion >= MODERN_VERSION) {
-      return {
-        kind: 'reject',
-        httpStatus: 400,
-        code: -32602,
-        message: 'Modern request requires _meta envelope',
-      };
-    }
-    return { kind: 'legacy' };
-  }
-
-  if (isJSONRPCNotification(body)) {
-    const params = isRecord(body.params) ? body.params : undefined;
-    const meta = params && isRecord(params._meta) ? params._meta : undefined;
-    const hasClaim =
-      meta !== undefined && Object.hasOwn(meta, 'io.modelcontextprotocol/protocolVersion');
-    if (hasClaim && meta) {
-      const claimed = meta['io.modelcontextprotocol/protocolVersion'];
-      if (typeof claimed !== 'string' || !claimed.length) {
-        return {
-          kind: 'reject',
-          httpStatus: 400,
-          code: -32602,
-          message:
-            'Invalid _meta envelope for protocol revision 2026-07-28: io.modelcontextprotocol/protocolVersion: expected a protocol version string',
-        };
-      }
-      if (headerVersion !== undefined && decodedHeader(headerVersion) !== claimed) {
-        return {
-          kind: 'reject',
-          httpStatus: 400,
-          code: HEADER_MISMATCH,
-          message: 'Request header mcp-protocol-version does not match the request body',
-        };
-      }
+  if (meta && Object.hasOwn(meta, 'io.modelcontextprotocol/protocolVersion')) {
+    const claimed = meta['io.modelcontextprotocol/protocolVersion'];
+    if (typeof claimed !== 'string' || !claimed.length)
+      return rejectRoute(
+        -32602,
+        'Invalid _meta envelope for protocol revision 2026-07-28: io.modelcontextprotocol/protocolVersion: expected a protocol version string',
+      );
+    if (headerVersion !== undefined && decodedHeader(headerVersion) !== claimed)
+      return rejectRoute(
+        HEADER_MISMATCH,
+        'Request header mcp-protocol-version does not match the request body',
+      );
+    if (!isReq) return checkNotif(claimed);
+    if (claimed === MODERN_VERSION) {
+      const info = meta['io.modelcontextprotocol/clientInfo'];
       if (
-        claimed >= MODERN_VERSION &&
-        headerMethod !== undefined &&
-        decodedHeader(headerMethod) !== body.method
-      ) {
-        return {
-          kind: 'reject',
-          httpStatus: 400,
-          code: HEADER_MISMATCH,
-          message: 'Request header mcp-method does not match the request body',
-        };
-      }
-      return {
-        kind: 'modern',
-        messageKind: 'notification',
-        message: body,
-        classification: { era: claimed >= MODERN_VERSION ? 'modern' : 'legacy', revision: claimed },
-      };
+        !isRecord(info) ||
+        typeof info.name !== 'string' ||
+        typeof info.version !== 'string' ||
+        !isRecord(meta['io.modelcontextprotocol/clientCapabilities'])
+      )
+        return rejectRoute(-32602, 'Invalid _meta envelope for protocol revision 2026-07-28');
     }
-    if (headerVersion !== undefined && headerVersion >= MODERN_VERSION) {
-      if (headerMethod !== undefined && decodedHeader(headerMethod) !== body.method) {
-        return {
-          kind: 'reject',
-          httpStatus: 400,
-          code: HEADER_MISMATCH,
-          message: 'Request header mcp-method does not match the request body',
-        };
-      }
-      return {
-        kind: 'modern',
-        messageKind: 'notification',
-        message: body,
-        classification: { era: 'modern', revision: headerVersion },
-      };
-    }
-    return { kind: 'legacy' };
+    return { kind: 'modern', messageKind: 'request', message: body, revision: claimed };
   }
-
-  return {
-    kind: 'reject',
-    httpStatus: 400,
-    code: -32600,
-    message: 'Bad Request: the request body is not a valid JSON-RPC message',
-  };
+  if (headerVersion !== undefined && headerVersion >= MODERN_VERSION)
+    return isReq
+      ? rejectRoute(-32602, 'Modern request requires _meta envelope')
+      : checkNotif(headerVersion);
+  return { kind: 'legacy' };
 };
-
-const acceptsBoth = (accept: string) =>
-  accept.includes('application/json') && accept.includes('text/event-stream');
 
 const admit = async (
   req: GatewayRequest,
@@ -405,39 +358,22 @@ const admit = async (
   value: HeaderValue,
   speaks: () => boolean | Promise<boolean>,
 ) => {
-  const reject = (status: number, error: JsonRpcErrorBody) => {
-    rejectWith(req, res, status, error);
+  const reject = (status: number, code: number, message: string) => {
+    rejectWith(req, res, status, { code, message });
     return true;
   };
   const route = classifyInbound(req, value);
-  if (route.kind === 'legacy') return false;
-  if (!(await speaks())) return false;
-  const contentType = value('content-type') ?? '';
-  if (!contentType.toLowerCase().includes('application/json')) {
-    return reject(415, {
-      code: SERVER_ERROR,
-      message: 'Content-Type must be application/json',
-    });
-  }
-  if (route.kind === 'reject') {
-    return reject(route.httpStatus, {
-      code: route.code,
-      message: route.message,
-    });
-  }
-  if (!acceptsBoth(value('accept') ?? '')) {
-    return reject(406, {
-      code: SERVER_ERROR,
-      message: 'Client must accept application/json and text/event-stream',
-    });
-  }
+  if (route.kind === 'legacy' || !(await speaks())) return false;
+  if (!(value('content-type') ?? '').toLowerCase().includes('application/json'))
+    return reject(415, SERVER_ERROR, 'Content-Type must be application/json');
+  if (route.kind === 'reject') return reject(route.httpStatus, route.code, route.message);
+  const accept = value('accept') ?? '';
+  if (!accept.includes('application/json') || !accept.includes('text/event-stream'))
+    return reject(406, SERVER_ERROR, 'Client must accept application/json and text/event-stream');
   try {
     validateModernHeaders(route.message, value);
   } catch (error) {
-    return reject(400, {
-      code: HEADER_MISMATCH,
-      message: error instanceof Error ? error.message : 'Header mismatch',
-    });
+    return reject(400, HEADER_MISMATCH, error instanceof Error ? error.message : 'Header mismatch');
   }
   return route;
 };
@@ -454,18 +390,10 @@ interface ModernChild {
   close(): Promise<void>;
 }
 
-interface ReusedChild {
-  child: ModernChild;
-  state: unknown;
-}
-
-const isContinuationHandle = (state: unknown): state is string =>
-  typeof state === 'string' && state.startsWith('sgw:');
+type ReusedChild = { child: ModernChild; state: unknown };
 
 const detachChild = (child: ModernChild) => {
-  child.onmessage = undefined;
-  child.onerror = undefined;
-  child.onclose = undefined;
+  child.onmessage = child.onerror = child.onclose = undefined;
 };
 
 interface RetainedFlow {
@@ -500,7 +428,7 @@ class RetainedChildren {
       this.entries.delete(oldest);
       if (previous) {
         previous.flow.handles.delete(oldest);
-        this.wake(previous.flow);
+        for (const done of previous.flow.waiters) done();
         if (!previous.flow.busy && previous.flow.handles.size === 0)
           void this.discard(previous.flow.child);
       }
@@ -512,7 +440,7 @@ class RetainedChildren {
     for (;;) {
       const binding = this.entries.get(handle);
       if (!binding || this.closed || signal?.aborted) return undefined;
-      const flow = binding.flow;
+      const { flow } = binding;
       if (!flow.busy) {
         flow.busy = true;
         clearTimeout(flow.timer);
@@ -535,21 +463,13 @@ class RetainedChildren {
 
   async release(child: ModernChild) {
     const flow = this.flows.get(child);
-    if (this.closed || !flow || flow.handles.size === 0) {
-      await this.discard(child);
-      return;
-    }
+    if (this.closed || !flow || flow.handles.size === 0) return this.discard(child);
     flow.busy = false;
     clearTimeout(flow.timer);
     child.onmessage = () => {};
-    child.onerror = () => {
-      void this.discard(child);
-    };
-    child.onclose = () => {
-      void this.discard(child);
-    };
+    child.onerror = child.onclose = () => void this.discard(child);
     flow.timer = setTimeout(() => void this.discard(child), this.options.idleMs);
-    this.wake(flow);
+    for (const done of flow.waiters) done();
   }
 
   async discard(child: ModernChild) {
@@ -559,12 +479,12 @@ class RetainedChildren {
       for (const handle of flow.handles) this.entries.delete(handle);
       flow.handles.clear();
       this.flows.delete(child);
-      this.wake(flow);
+      for (const done of flow.waiters) done();
     }
     detachChild(child);
-    const closing = child.close().catch((error) => {
-      this.options.logger.error('Failed to close retained MCP child:', error);
-    });
+    const closing = child
+      .close()
+      .catch((e) => this.options.logger.error('Failed to close retained MCP child:', e));
     this.closing.add(closing);
     try {
       await closing;
@@ -575,52 +495,14 @@ class RetainedChildren {
 
   async close() {
     this.closed = true;
-    const children = new Set([...this.entries.values()].map((binding) => binding.flow.child));
-    await Promise.all([...children].map((child) => this.discard(child)));
+    const children = new Set([...this.entries.values()].map((b) => b.flow.child));
+    await Promise.all([...children].map((c) => this.discard(c)));
     await Promise.all(this.closing);
-  }
-
-  private wake(flow: RetainedFlow) {
-    for (const done of flow.waiters) done();
   }
 }
 
-const untilDrained = (res: ServerResponse): Promise<void> =>
-  new Promise((resolve) => {
-    const done = () => {
-      res.off('drain', done);
-      res.off('close', done);
-      resolve();
-    };
-    res.on('drain', done);
-    res.on('close', done);
-  });
-
-const drained = (responses: readonly ServerResponse[]) => {
-  const full = responses.filter((res) => res.writableNeedDrain);
-  if (full.length) return Promise.all(full.map(untilDrained)).then(() => {});
-  return undefined;
-};
-
-/**
- * Normalizes SSE line endings across chunks.
- * A terminal CR is normalised immediately: the pinned parser otherwise defers it.
- */
-const createLineFeed = (push: (text: string) => void): ((text: string) => void) => {
-  let afterCR = false;
-  return (text) => {
-    if (!text) return;
-    const normalized = afterCR && text.startsWith('\n') ? text.slice(1) : text;
-    afterCR = text.endsWith('\r');
-    push(normalized.replace(/\r\n?/g, '\n'));
-  };
-};
-
 class CapacityError extends Error {}
 
-// These are logged at error level, but the client caused them: its own HTTP
-// transport failed, or its headers did not mirror the body.
-// They stay in Logs and never mark the backend as failed, as in sessions.ts.
 const CLIENT_TRANSPORT_ERRORS = new Set([
   'Modern HTTP transport error:',
   'Modern HTTP adapter error:',
@@ -628,243 +510,28 @@ const CLIENT_TRANSPORT_ERRORS = new Set([
 ]);
 const clientCaused = (args: readonly unknown[]) =>
   (typeof args[0] === 'string' && CLIENT_TRANSPORT_ERRORS.has(args[0])) ||
-  args.some((value) => value instanceof HeaderMismatch);
-
-// Only the owned close promise proves that backend work ended.
-const cleanupConfirmed = (child: ModernChild) => child.cleanedUp === true;
-
-class ChildQuery {
-  private pending:
-    | {
-        id: string;
-        resolve: (message: JSONRPCMessage) => void;
-        reject: (error: unknown) => void;
-      }
-    | undefined;
-
-  get waiting() {
-    return this.pending !== undefined;
-  }
-
-  ask(child: ModernChild, method: string, params: Record<string, unknown>) {
-    const id = randomUUID();
-    let rejectReply: ((error: unknown) => void) | undefined;
-    const reply = new Promise<JSONRPCMessage>((resolve, reject) => {
-      rejectReply = reject;
-      this.pending = { id, resolve, reject };
-    });
-    void child.send({ jsonrpc: '2.0', id, method, params }).catch((error) => rejectReply?.(error));
-    return reply;
-  }
-
-  receive(message: JSONRPCMessage) {
-    if (this.pending && 'id' in message && message.id === this.pending.id) {
-      const resolve = this.pending.resolve;
-      this.pending = undefined;
-      resolve(message);
-    }
-  }
-}
-
-const restoredState = <T extends JSONRPCMessage>(message: T, reused?: ReusedChild) => {
-  if (!reused || !('params' in message) || !isRecord(message.params)) return message;
-  const params: Record<string, unknown> = { ...message.params };
-  delete params.requestState;
-  if (reused.state !== undefined) params.requestState = reused.state;
-  return { ...message, params };
-};
-
-const withoutProgressToken = (callMeta: unknown) => {
-  const meta = { ...asRecord(callMeta) };
-  delete meta.progressToken;
-  return meta;
-};
+  args.some((v) => v instanceof HeaderMismatch);
 
 const statusForError = (code: number) =>
-  code === METHOD_NOT_FOUND ? 404 : FRAMING_ERRORS.includes(code) ? 400 : 200;
-
-const mintedState = (result: unknown) => {
-  if (!isRecord(result)) return undefined;
-  const { resultType, requestState } = result;
-  return resultType === 'input_required' &&
-    (requestState === undefined || typeof requestState === 'string')
-    ? { value: requestState }
-    : undefined;
-};
-
-class WorkTransport {
-  onclose?: () => void;
-  onerror?: (error: Error) => void;
-  onmessage?: (message: JSONRPCMessage) => void;
-  private started = false;
-  private used = false;
-  private closed = false;
-  private terminalDelivered = false;
-  private requestId: string | number | undefined;
-  private deferred:
-    | {
-        promise: Promise<Response>;
-        resolve: (res: Response) => void;
-        reject: (err: Error) => void;
-        settled: boolean;
-      }
-    | undefined;
-  private sse:
-    | {
-        controller: ReadableStreamDefaultController<Uint8Array>;
-        encoder: TextEncoder;
-        closed: boolean;
-      }
-    | undefined;
-
-  constructor(private readonly replied: (message: JSONRPCMessage) => void) {}
-
-  async start() {
-    if (this.started) throw new Error('WorkTransport is already started');
-    this.started = true;
-  }
-
-  async handleMessage(message: JSONRPCMessage) {
-    if (this.used) throw new Error('WorkTransport serves one exchange');
-    if (!this.started || !this.onmessage) throw new Error('WorkTransport is not connected');
-    if (this.closed) throw new Error('WorkTransport is closed');
-    this.used = true;
-    if (isJSONRPCRequest(message)) {
-      this.requestId = message.id;
-      let resolve!: (res: Response) => void;
-      let reject!: (err: Error) => void;
-      const promise = new Promise<Response>((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      this.deferred = { promise, resolve, reject, settled: false };
-      this.onmessage(message);
-      return promise;
-    }
-    this.onmessage(message);
-    return new Response(null, { status: 202 });
-  }
-
-  async send(message: JSONRPCMessage, options?: { relatedRequestId?: string | number }) {
-    if (!('method' in message) && 'id' in message) this.replied(message);
-    if (this.closed) return;
-    const isResponse = isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message);
-    const relatedId = isResponse ? message.id : options?.relatedRequestId;
-    if (this.requestId === undefined || relatedId === undefined || relatedId !== this.requestId) {
-      if (isResponse)
-        this.onerror?.(
-          new Error(`Received a response for an unknown request id: ${String(message.id)}`),
-        );
-      return;
-    }
-    if (isResponse) {
-      if (this.terminalDelivered) return;
-      this.terminalDelivered = true;
-      if (this.sse !== undefined) {
-        this.writeMessageFrame(message);
-        this.finalizeStream();
-        return;
-      }
-      this.settleResponse(
-        Response.json(message, {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-      );
-      queueMicrotask(() => void this.close());
-      return;
-    }
-    if (this.sse === undefined) this.upgradeToSse();
-    this.writeMessageFrame(message);
-  }
-
-  async close() {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.sse !== undefined && !this.sse.closed) {
-      this.sse.closed = true;
-      try {
-        this.sse.controller.close();
-      } catch {}
-    }
-    if (this.deferred !== undefined && !this.deferred.settled) {
-      this.deferred.settled = true;
-      this.deferred.reject(new Error('Connection closed before a response was produced'));
-    }
-    this.onclose?.();
-  }
-
-  private settleResponse(response: Response) {
-    if (this.deferred === undefined || this.deferred.settled) return;
-    this.deferred.settled = true;
-    this.deferred.resolve(response);
-  }
-
-  private upgradeToSse() {
-    let controller!: ReadableStreamDefaultController<Uint8Array>;
-    const readable = new ReadableStream<Uint8Array>({
-      start: (streamController) => {
-        controller = streamController;
-      },
-      cancel: () => {
-        void this.close();
-      },
-    });
-    this.sse = { controller, encoder: new TextEncoder(), closed: false };
-    this.settleResponse(
-      new Response(readable, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no',
-        },
-      }),
-    );
-  }
-
-  private finalizeStream() {
-    if (this.sse !== undefined && !this.sse.closed) {
-      this.sse.closed = true;
-      try {
-        this.sse.controller.close();
-      } catch {}
-    }
-    queueMicrotask(() => void this.close());
-  }
-
-  private writeMessageFrame(message: JSONRPCMessage) {
-    if (this.sse === undefined || this.sse.closed) return;
-    try {
-      this.sse.controller.enqueue(
-        this.sse.encoder.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`),
-      );
-    } catch (error) {
-      this.onerror?.(new Error(`Failed to write to the response stream: ${String(error)}`));
-    }
-  }
-}
+  code === METHOD_NOT_FOUND ? 404 : FRAMING_ERRORS.has(code) ? 400 : 200;
 
 class ModernRequest {
   private awaitingReply = false;
   private readonly message: JSONRPCMessage;
-  private readonly query = new ChildQuery();
-  private responseStatus = 200;
-  private dispatched: Promise<void> | undefined;
+  private pendingQuery?: { id: string; resolve: (m: JSONRPCMessage) => void };
+  private readonly done = Promise.withResolvers<void>();
+  private sse = false;
+  private terminalDelivered = false;
   private failed = false;
   private stopPromise: Promise<void> | undefined;
-  private readonly closed = () => {
-    void this.stop();
-  };
+  private readonly closed = () => void this.stop();
 
   constructor(
     private readonly at: {
-      req: GatewayRequest;
       res: ServerResponse;
       route: ModernRoute;
       value: HeaderValue;
-      transport: WorkTransport;
+      releaseWork: () => void;
       reused?: ReusedChild;
       child: ModernChild;
       retained: RetainedChildren;
@@ -873,122 +540,172 @@ class ModernRequest {
       logger: GatewayLogger;
     },
   ) {
-    const { route, reused, child, transport, logger } = at;
-    this.message = restoredState(route.message, reused);
-    child.onerror = (error) => {
-      void this.fail(error);
-    };
-    child.onclose = () => {
-      void this.fail(new Error('Child stdout closed'));
-    };
+    const { route, reused, child } = at;
+    if (reused && 'params' in route.message && isRecord(route.message.params)) {
+      const { requestState: _, ...rest } = route.message.params;
+      this.message = {
+        ...route.message,
+        params: reused.state !== undefined ? { ...rest, requestState: reused.state } : rest,
+      };
+    } else this.message = route.message;
+    child.onerror = (error) => void this.fail(error);
+    child.onclose = () => void this.fail(new Error('Child stdout closed'));
     child.onmessage = (message) => this.fromChild(message);
-    transport.onerror = (error) => logger.error('Modern HTTP transport error:', error);
-    transport.onclose = () => {
-      void this.stop();
-    };
-    transport.onmessage = () => {
-      this.dispatched = this.dispatch().catch(this.fail);
-    };
-  }
-
-  private get stopped() {
-    return this.stopPromise !== undefined;
   }
 
   readonly stop = () => {
-    const { res, logger } = this.at;
     if (!this.stopPromise) {
-      res.off('close', this.closed);
+      this.at.res.off('close', this.closed);
       this.stopPromise = Promise.resolve()
         .then(() => this.cleanUp())
-        .catch((error) => {
-          logger.error('Modern request cleanup failed:', error);
-        });
+        .catch((e) => this.at.logger.error('Modern request cleanup failed:', e));
     }
     return this.stopPromise;
   };
 
-  private async cleanUp() {
-    const { transport, active, retained, child } = this.at;
+  private writeSse(message: JSONRPCMessage) {
     try {
-      await transport.close();
-    } finally {
-      try {
-        await (!this.failed && !this.awaitingReply
-          ? retained.release(child)
-          : retained.discard(child));
-      } finally {
-        active.delete(this.stop);
-      }
+      this.at.res.write(`event: message\ndata: ${JSON.stringify(message)}\n\n`);
+    } catch (error) {
+      this.at.logger.error(
+        'Modern HTTP transport error:',
+        new Error(`Failed to write to the response stream: ${String(error)}`),
+      );
     }
   }
 
-  private readonly fail = async (error: unknown) => {
-    const { route, transport, logger } = this.at;
-    if (this.stopped || this.failed) return;
-    this.failed = true;
-    logger.error('MCP child request failed:', error);
-    const mismatch = error instanceof HeaderMismatch;
-    if (mismatch) this.responseStatus = 400;
-    if (route.messageKind === 'request') {
-      await transport
-        .send({
-          jsonrpc: '2.0',
-          id: route.message.id,
-          error: mismatch ? { code: error.code, message: error.message } : PROCESS_FAILED,
-        })
-        .catch((sendError) => logger.error('Failed to send MCP error:', sendError));
-    }
-    await this.stop();
-  };
-
-  private repliesToRequest(message: JSONRPCMessage) {
-    const { route } = this.at;
-    return 'id' in message && route.messageKind === 'request' && message.id === route.message.id;
-  }
-
-  private fromChild(message: JSONRPCMessage) {
-    const { route, transport, child, res, retained } = this.at;
-    if (this.stopped) return;
-    if ('method' in message && 'id' in message) {
-      void this.fail(new Error('Unexpected server request on a modern connection'));
-      return;
-    }
-    if (this.query.waiting) {
-      this.query.receive(message);
-      return;
-    }
-    let outbound = message;
-    if (this.repliesToRequest(outbound)) {
-      if ('error' in outbound) this.responseStatus = statusForError(outbound.error.code);
-      this.awaitingReply = false;
-      if ('result' in outbound) {
-        const state = mintedState(outbound.result);
-        if (state && isRecord(outbound.result)) {
-          outbound = {
-            ...outbound,
-            result: {
-              ...outbound.result,
-              requestState: retained.retain(state.value, child),
-            },
-          };
+  private async cleanUp() {
+    const { res, route, active, retained, child, logger } = this.at;
+    if (route.messageKind === 'request' && !this.terminalDelivered) {
+      this.terminalDelivered = true;
+      if (!res.destroyed && !res.writableEnded) {
+        if (this.sse) res.end();
+        else {
+          logger.error(
+            'Modern HTTP adapter error:',
+            new Error('Connection closed before a response was produced'),
+          );
+          writeJsonRpcError(
+            res,
+            500,
+            { code: INTERNAL_ERROR, message: 'Internal server error' },
+            route.message.id,
+          );
         }
       }
+      this.done.resolve();
     }
-    void transport
-      .send(outbound, {
-        relatedRequestId: route.messageKind === 'request' ? route.message.id : undefined,
-      })
-      .catch(this.fail);
+    try {
+      await (!this.failed && !this.awaitingReply
+        ? retained.release(child)
+        : retained.discard(child));
+    } finally {
+      active.delete(this.stop);
+    }
+  }
+
+  private sendOutbound(message: JSONRPCMessage, status = 200) {
+    const { route, res, child, releaseWork, logger } = this.at;
+    const isResponse = isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message);
+    const requestId = route.messageKind === 'request' ? route.message.id : undefined;
+    if (isResponse && requestId !== undefined && message.id === requestId) releaseWork();
+    if (this.terminalDelivered || res.destroyed || res.writableEnded) return;
+    if (requestId === undefined || (isResponse && message.id !== requestId)) {
+      if (isResponse)
+        logger.error(
+          'Modern HTTP transport error:',
+          new Error(`Received a response for an unknown request id: ${String(message.id)}`),
+        );
+      return;
+    }
+    if (isResponse) {
+      this.terminalDelivered = true;
+      if (this.sse) {
+        this.writeSse(message);
+        res.end();
+      } else {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(message));
+      }
+      return this.done.resolve();
+    }
+    if (!this.sse) {
+      this.sse = true;
+      res.writeHead(200, SSE_HEADERS);
+    }
+    this.writeSse(message);
     child.hold(drained([res]));
   }
 
+  private readonly fail = async (error: unknown) => {
+    const { route, logger } = this.at;
+    if (this.stopPromise || this.failed) return;
+    this.failed = true;
+    logger.error('MCP child request failed:', error);
+    const mismatch = error instanceof HeaderMismatch;
+    if (route.messageKind === 'request')
+      this.sendOutbound(
+        {
+          jsonrpc: '2.0',
+          id: route.message.id,
+          error: mismatch ? { code: error.code, message: error.message } : PROCESS_FAILED,
+        },
+        mismatch ? 400 : 200,
+      );
+    await this.stop();
+  };
+
+  private fromChild(message: JSONRPCMessage) {
+    const { route, child, retained } = this.at;
+    if (this.stopPromise) return;
+    if ('method' in message && 'id' in message)
+      return void this.fail(new Error('Unexpected server request on a modern connection'));
+    if (this.pendingQuery) {
+      if ('id' in message && message.id === this.pendingQuery.id) {
+        const resolve = this.pendingQuery.resolve;
+        this.pendingQuery = undefined;
+        resolve(message);
+      }
+      return;
+    }
+    let outbound = message;
+    let status = 200;
+    if ('id' in outbound && route.messageKind === 'request' && outbound.id === route.message.id) {
+      if ('error' in outbound) status = statusForError(outbound.error.code);
+      this.awaitingReply = false;
+      if (
+        'result' in outbound &&
+        isRecord(outbound.result) &&
+        outbound.result.resultType === 'input_required' &&
+        (outbound.result.requestState === undefined ||
+          typeof outbound.result.requestState === 'string')
+      )
+        outbound = {
+          ...outbound,
+          result: {
+            ...outbound.result,
+            requestState: retained.retain(outbound.result.requestState, child),
+          },
+        };
+    }
+    this.sendOutbound(outbound, status);
+  }
+
   private async listToolsPage(callMeta: unknown, cursor?: string) {
-    if (this.stopped) throw new Error('Request closed');
-    const result = await this.query.ask(this.at.child, 'tools/list', {
-      _meta: withoutProgressToken(callMeta),
-      ...(cursor === undefined ? {} : { cursor }),
-    });
+    if (this.stopPromise) throw new Error('Request closed');
+    const id = randomUUID();
+    const { promise, resolve, reject } = Promise.withResolvers<JSONRPCMessage>();
+    this.pendingQuery = { id, resolve };
+    const { progressToken: _, ...meta } = asRecord(callMeta);
+    void this.at.child
+      .send({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/list',
+        params: { _meta: meta, ...(cursor === undefined ? {} : { cursor }) },
+      })
+      .catch(reject);
+    const result = await promise;
     if ('error' in result) throw new Error(`tools/list failed: ${result.error.message}`);
     if (!('result' in result) || !isRecord(result.result))
       throw new Error('Invalid tools/list response');
@@ -997,123 +714,42 @@ class ModernRequest {
 
   private async dispatch() {
     const { route, reused, child, children, value } = this.at;
-    if (this.stopped || children.closing) throw new Error('Gateway is shutting down');
+    if (this.stopPromise || children.closing) throw new Error('Gateway is shutting down');
     if (!reused) {
       await child.start();
-      if (this.stopped) {
-        await child.close();
-        return;
-      }
+      if (this.stopPromise) return child.close();
     }
-    const message = this.message;
-    if (route.messageKind === 'request' && 'method' in message && message.method === 'tools/call') {
-      const params = asRecord(message.params);
+    if (
+      route.messageKind === 'request' &&
+      'method' in this.message &&
+      this.message.method === 'tools/call'
+    ) {
+      const params = asRecord(this.message.params);
       const name = typeof params.name === 'string' ? params.name : '';
-      const schema = await findToolSchema(name, (cursor) =>
-        this.listToolsPage(params._meta, cursor),
-      );
+      const schema = await findToolSchema(name, (c) => this.listToolsPage(params._meta, c));
       validateToolHeaders(schema, params.arguments, value);
     }
-    if (this.stopped) return;
+    if (this.stopPromise) return;
     this.awaitingReply = route.messageKind === 'request';
-    await child.send(message);
+    await child.send(this.message);
     if (route.messageKind === 'notification') await child.finish();
   }
 
-  private async respond() {
-    const { route, transport } = this.at;
-    const response = await transport.handleMessage(route.message);
-    if (route.messageKind === 'notification') {
-      await this.dispatched;
-      if (this.failed) {
-        return Response.json(
-          { jsonrpc: '2.0', id: null, error: PROCESS_FAILED },
-          { status: 500, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-    }
-    if (
-      response.headers.get('content-type')?.includes('application/json') &&
-      this.responseStatus !== response.status
-    ) {
-      return new Response(response.body, {
-        status: this.responseStatus,
-        headers: response.headers,
-      });
-    }
-    return response;
-  }
-
   async serve() {
-    const { req, res, transport, active, logger } = this.at;
+    const { res, route, active } = this.at;
     active.add(this.stop);
     res.once('close', this.closed);
-    if (res.destroyed) {
-      await this.stop();
-      return true;
-    }
-    await transport.start();
+    if (res.destroyed) return this.stop();
     try {
-      await this.writeResponse(req, res, logger);
+      const dispatched = this.dispatch().catch(this.fail);
+      if (route.messageKind === 'notification') {
+        await dispatched;
+        if (this.failed) writeJsonRpcError(res, 500, PROCESS_FAILED, null);
+        else if (!res.headersSent && !res.destroyed) endStatus(res, 202);
+      } else await this.done.promise;
     } finally {
       await this.stop();
     }
-    return true;
-  }
-
-  private async writeResponse(req: GatewayRequest, res: ServerResponse, logger: GatewayLogger) {
-    let finished = false;
-    const abort = new AbortController();
-    res.on('close', () => {
-      if (!finished) abort.abort();
-    });
-    if (res.destroyed) abort.abort();
-    let response: Response;
-    try {
-      response = await this.respond();
-    } catch (error) {
-      logger.error('Modern HTTP adapter error:', error);
-      response = Response.json(
-        {
-          jsonrpc: '2.0',
-          id: requestIdOf(req.body),
-          error: { code: -32603, message: 'Internal server error' },
-        },
-        { status: 500, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
-    const headers: Record<string, string> = {};
-    for (const [name, value] of response.headers) headers[name] = value;
-    res.writeHead(response.status, headers);
-    if (response.body === null) {
-      finished = true;
-      res.end();
-      return;
-    }
-    let drainResolve: (() => void) | undefined;
-    const releaseDrainWait = () => {
-      drainResolve?.();
-      drainResolve = undefined;
-    };
-    res.on('drain', releaseDrainWait);
-    const closed = new Promise<void>((resolve) => {
-      abort.signal.addEventListener('abort', () => resolve(), { once: true });
-    });
-    try {
-      for await (const chunk of response.body) {
-        if (abort.signal.aborted) break;
-        if (res.write(chunk) === false) {
-          await Promise.race([
-            new Promise<void>((resolve) => {
-              drainResolve = resolve;
-            }),
-            closed,
-          ]);
-        }
-      }
-    } catch {}
-    finished = true;
-    res.end();
   }
 }
 
@@ -1127,24 +763,18 @@ export const createMount = (
   logs = new LogBuffer(),
 ): GatewayMount => {
   let closing = false;
-  const serverSecrets: string[] = [];
-  if (server.token) serverSecrets.push(server.token);
-  if (isHttpServer(server)) {
-    if (server.headers) serverSecrets.push(...Object.values(server.headers));
-  } else {
-    if (server.env) serverSecrets.push(...Object.values(server.env));
-  }
+  const http = isHttpServer(server);
+  const serverSecrets = [
+    ...(server.token ? [server.token] : []),
+    ...Object.values((http ? server.headers : server.env) ?? {}),
+  ];
   if (serverSecrets.length > 0) logs.registerSecrets?.(serverSecrets);
-  const logTraffic =
-    'logTraffic' in server && Boolean((server as { logTraffic?: boolean }).logTraffic);
+  const logTraffic = Boolean((server as { logTraffic?: boolean }).logTraffic);
 
   const capture = (level: LogLevel, args: unknown[], diagnose = true) => {
     const stderr = typeof args[0] === 'string' && args[0].startsWith('Child stderr:');
     logs.append({ server: name, level, source: stderr ? 'stderr' : 'logger' }, args);
-    // Upstream HTTP transports also report a synthetic null/null "child" exit
-    // on close. Preserve that log without replacing the actual HTTP failure.
-    const upstreamClosed =
-      isHttpServer(server) && args[0] === 'Child exited: code=null, signal=null';
+    const upstreamClosed = http && args[0] === 'Child exited: code=null, signal=null';
     if (
       diagnose &&
       !closing &&
@@ -1162,11 +792,10 @@ export const createMount = (
     debug: (...args) => capture('debug', args),
     warn: (...args) => capture('warn', args),
   };
-  // Configuration parsing already validated this URL; refuse rather than throw if that ever changes.
-  const upstreamUrl = isHttpServer(server) ? URL.parse(server.url) : null;
-  if (isHttpServer(server) && !upstreamUrl)
+  const upstreamUrl = http ? URL.parse(server.url) : null;
+  if (http && !upstreamUrl)
     throw failure('BackendFailure', 'The backend mount could not be created.');
-  const source: Source = isHttpServer(server)
+  const source: Source = http
     ? { upstream: { type: 'streamableHttp', url: upstreamUrl as URL, headers: server.headers } }
     : {
         stdioCmd: {
@@ -1184,75 +813,83 @@ export const createMount = (
     return lease;
   };
 
-  class LeasedStdio implements ModernChild {
+  abstract class LeasedChild implements ModernChild {
     onmessage?: (message: JSONRPCMessage) => void;
     onerror?: (error: Error) => void;
     onclose?: () => void;
-    child?: ChildProcessWithoutNullStreams;
-    stop?: () => Promise<void>;
-    private closed = false;
-    close: () => Promise<void>;
+    protected closed = false;
     cleanedUp = false;
+    readonly close: () => Promise<void>;
 
-    async start() {
-      if (!source.stdioCmd) throw new Error('Expected stdio source');
-      const child = spawn(source.stdioCmd.command, source.stdioCmd.args, {
-        ...children.spawnOptions,
-        cwd: source.stdioCmd.cwd,
-        env: childEnvironment(source.stdioCmd.env),
-        stdio: 'pipe',
-      });
-      this.child = child;
-      this.stop = children.own(child);
-      this.watch(child);
-      if (logTraffic) {
-        child.stderr.on('data', (chunk) => logger.error('Child stderr:', chunk.toString('utf8')));
-      } else {
-        let stderrReported = false;
-        child.stderr.on('data', () => {
-          if (stderrReported) return;
-          stderrReported = true;
-          logger.error(
-            'Child stderr: Child stderr output suppressed (enable traffic logging or inspect redacted diagnostics).',
-          );
-        });
-      }
-      readBackendLines(
-        child.stdout,
-        (line) => this.deliver(line),
-        (error) => {
-          child.stdout.destroy(error);
-        },
-        () => undefined,
+    constructor(lease: ResourceLease, stop: () => Promise<void>) {
+      this.close = children.track(() =>
+        releaseAfterCleanup(
+          (async () => {
+            if (!this.closed) {
+              this.closed = true;
+              this.onClosing();
+              this.onclose?.();
+            }
+            await stop();
+          })(),
+          () => {
+            lease.release();
+            this.cleanedUp = true;
+          },
+        ),
       );
     }
 
-    watch(child: ChildProcessWithoutNullStreams) {
-      const fail = (error: Error) => {
-        if (this.closed) return;
-        logger.error('MCP child failed:', error);
-        this.onerror?.(error);
-        void this.close();
-      };
-      child.on('error', fail);
-      child.stdin.on('error', fail);
-      child.stdout.on('error', fail);
-      child.stdout.on('end', () => fail(new Error('Child stdout closed')));
-      child.on('exit', (code, signal) => {
-        fail(new Error(`Child exited: code=${code}, signal=${signal}`));
-      });
+    protected onClosing() {}
+    protected reportFailure(label: string, error: unknown) {
+      if (this.closed) return;
+      logger.error(label, error);
+      this.onerror?.(error instanceof Error ? error : new Error(String(error)));
+      void this.close();
     }
 
-    deliver(line: string) {
-      if (!line.trim()) return;
-      let message: JSONRPCMessage;
-      try {
-        message = JSONRPCMessageSchema.parse(JSON.parse(line));
-      } catch {
-        logger.error('Child non-JSON message:', line);
-        return;
-      }
-      this.onmessage?.(message);
+    abstract start(): Promise<void>;
+    abstract send(message: JSONRPCMessage): Promise<void>;
+    abstract hold(drainedPromise: Promise<void> | undefined): void;
+    abstract finish(): Promise<void>;
+  }
+
+  class LeasedStdio extends LeasedChild {
+    private child?: ChildProcessWithoutNullStreams;
+    private stop?: () => Promise<void>;
+
+    constructor(lease: ResourceLease) {
+      if (!source.stdioCmd) throw new Error('Expected stdio source');
+      super(lease, async () => void (await this.stop?.()));
+    }
+
+    async start() {
+      if (!source.stdioCmd) throw new Error('Expected stdio source');
+      const child = spawnStdio(source.stdioCmd, children.spawnOptions, logTraffic, (text) =>
+        logger.error(`Child stderr: ${text}`),
+      );
+      this.child = child;
+      this.stop = children.own(child);
+      const fail = (error: Error) => this.reportFailure('MCP child failed:', error);
+      child.on('error', fail);
+      child.stdin.on('error', fail);
+      child.stdout.on('error', fail).on('end', () => fail(new Error('Child stdout closed')));
+      child.on('exit', (code, signal) =>
+        fail(new Error(`Child exited: code=${code}, signal=${signal}`)),
+      );
+      readBackendLines(
+        child.stdout,
+        (line) => {
+          if (!line.trim()) return;
+          try {
+            this.onmessage?.(JSONRPCMessageSchema.parse(JSON.parse(line)));
+          } catch {
+            logger.error('Child non-JSON message:', line);
+          }
+        },
+        (error) => child.stdout.destroy(error),
+        () => undefined,
+      );
     }
 
     hold(drainedPromise: Promise<void> | undefined) {
@@ -1265,12 +902,9 @@ export const createMount = (
     async send(message: JSONRPCMessage) {
       const child = this.child;
       if (this.closed || !child) throw new Error('MCP child is closed');
-      await new Promise<void>((resolve, reject) => {
-        child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
+      await new Promise<void>((resolve, reject) =>
+        child.stdin.write(`${JSON.stringify(message)}\n`, (e) => (e ? reject(e) : resolve())),
+      );
     }
 
     async finish() {
@@ -1290,53 +924,44 @@ export const createMount = (
         child.stdin.end();
       });
     }
-
-    constructor(lease: ResourceLease) {
-      if (!source.stdioCmd) throw new Error('Expected stdio source');
-      this.close = children.track(() =>
-        releaseAfterCleanup(
-          (async () => {
-            if (!this.closed) {
-              this.closed = true;
-              this.onclose?.();
-            }
-            await this.stop?.();
-          })(),
-          () => {
-            lease.release();
-            this.cleanedUp = true;
-          },
-        ),
-      );
-    }
   }
 
-  class LeasedUpstream implements ModernChild {
-    onmessage?: (message: JSONRPCMessage) => void;
-    onerror?: (error: Error) => void;
-    onclose?: () => void;
+  class LeasedUpstream extends LeasedChild {
     private readonly aborting = new AbortController();
-    private readonly sending = new Set<Promise<void>>();
-    private readonly reading = new Set<Promise<void>>();
+    private readonly inflight = new Set<Promise<void>>();
     private held: Promise<void> | undefined;
-    private closed = false;
-    close: () => Promise<void>;
-    cleanedUp = false;
 
+    constructor(
+      lease: ResourceLease,
+      private readonly declared: { version: string | undefined; params: Record<string, string> },
+    ) {
+      if (!source.upstream) throw new Error('Expected upstream source');
+      super(lease, async () => void (await Promise.allSettled(this.inflight)));
+    }
+
+    protected override onClosing() {
+      this.aborting.abort();
+    }
     async start() {}
-
     hold(drainedPromise: Promise<void> | undefined) {
       this.held = drainedPromise;
     }
+    async finish() {
+      await Promise.all(this.inflight);
+    }
 
-    async send(message: JSONRPCMessage) {
-      const pending = this.sendInternal(message);
-      this.sending.add(pending);
-      try {
-        await pending;
-      } finally {
-        this.sending.delete(pending);
-      }
+    private track<T>(work: Promise<T>) {
+      const entry = work.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.inflight.add(entry);
+      void entry.finally(() => this.inflight.delete(entry));
+      return work;
+    }
+
+    send(message: JSONRPCMessage) {
+      return this.track(this.sendInternal(message));
     }
 
     private async sendInternal(message: JSONRPCMessage) {
@@ -1359,23 +984,11 @@ export const createMount = (
         body: JSON.stringify(message),
       });
       const awaited = 'id' in message && 'method' in message ? message.id : undefined;
-      const reading = this.read(boundedBackendResponse(response), awaited)
-        .catch((error: unknown) => this.fail(error))
-        .finally(() => {
-          this.reading.delete(reading);
-        });
-      this.reading.add(reading);
-    }
-
-    async finish() {
-      await Promise.all(this.reading);
-    }
-
-    private fail(error: unknown) {
-      if (this.closed) return;
-      logger.error('Upstream request failed:', error);
-      this.onerror?.(error instanceof Error ? error : new Error(String(error)));
-      void this.close();
+      void this.track(
+        this.read(boundedBackendResponse(response), awaited).catch((e: unknown) =>
+          this.reportFailure('Upstream request failed:', e),
+        ),
+      );
     }
 
     private async read(response: Response, awaited?: string | number) {
@@ -1386,87 +999,20 @@ export const createMount = (
         if ('id' in message && !('method' in message) && message.id === awaited) answered = true;
         this.onmessage?.(message);
       };
-      if (type.includes('text/event-stream')) await this.events(response, deliver);
-      else if (type.includes('application/json')) deliver(await response.json());
+      if (type.includes('text/event-stream')) {
+        if (!response.body) throw new Error('Upstream event stream has no body');
+        const parser = createBoundedSseParser(MAX_SSE_EVENT_BYTES, (d) => deliver(JSON.parse(d)));
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+        for await (const chunk of response.body) {
+          parser.feed(decoder.decode(chunk, { stream: true }));
+          await this.held;
+        }
+        parser.feed(decoder.decode());
+      } else if (type.includes('application/json')) deliver(await response.json());
       else if (!response.ok) throw new Error(`The remote server answered ${response.status}`);
       if (!answered) throw new Error('The remote server ended its answer without a reply');
     }
-
-    private async events(response: Response, deliver: (value: unknown) => void) {
-      if (!response.body) throw new Error('Upstream event stream has no body');
-      const parser = createParser({
-        maxBufferSize: MAX_SSE_EVENT_BYTES,
-        onError: (error) => {
-          if (error.type === 'max-buffer-size-exceeded') throw new BackendOutputLimitError();
-        },
-        onEvent: ({ data }) => {
-          if (Buffer.byteLength(data) > MAX_SSE_EVENT_BYTES) throw new BackendOutputLimitError();
-          if (data) deliver(JSON.parse(data));
-        },
-      });
-      const decoder = new TextDecoder('utf-8', { fatal: true });
-      const feed = createLineFeed((text) => parser.feed(text));
-      for await (const chunk of response.body) {
-        feed(decoder.decode(chunk, { stream: true }));
-        await this.held;
-      }
-      feed(decoder.decode());
-      // Do not flush incomplete events; read() requires a fully framed reply.
-    }
-
-    constructor(
-      lease: ResourceLease,
-      private readonly declared: DeclaredSession,
-    ) {
-      if (!source.upstream) throw new Error('Expected upstream source');
-      this.close = children.track(() =>
-        releaseAfterCleanup(
-          (async () => {
-            if (!this.closed) {
-              this.closed = true;
-              this.aborting.abort();
-              this.onclose?.();
-            }
-            // Abort alone does not settle pending fetches or body readers.
-            await Promise.allSettled(this.sending);
-            await Promise.allSettled(this.reading);
-          })(),
-          () => {
-            lease.release();
-            this.cleanedUp = true;
-          },
-        ),
-      );
-    }
   }
-
-  const wrapLegacyResponse = (res: ServerResponse) => {
-    const wrapped = res as GatewayResponse;
-    wrapped.status ??= (code) => {
-      res.statusCode = code;
-      return wrapped;
-    };
-    wrapped.send ??= (body) => {
-      if (!res.headersSent && !res.destroyed) {
-        const payload = Buffer.from(body, 'utf8');
-        if (!res.getHeader('content-type'))
-          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.setHeader('Content-Length', String(payload.byteLength));
-        res.end(payload);
-      }
-      return wrapped;
-    };
-    wrapped.json ??= (body) => {
-      if (!res.headersSent && !res.destroyed) {
-        const payload = Buffer.from(JSON.stringify(body), 'utf8');
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Content-Length', String(payload.byteLength));
-        res.end(payload);
-      }
-      return wrapped;
-    };
-    return wrapped;
-  };
 
   try {
     const discovery = source.upstream ? new UpstreamDiscovery(source.upstream) : undefined;
@@ -1502,29 +1048,18 @@ export const createMount = (
       const route = await admit(req, res, value, speaks);
       if (res.destroyed || res.writableEnded || children.closing) return;
       if (typeof route === 'boolean') {
-        // true: admission already answered. false: a session-protocol request.
-        if (route) return;
-        if (sessions) await sessions.post(req, wrapLegacyResponse(res));
-        else rejectWith(req, res, 400, UNSUPPORTED_PROTOCOL_ERROR);
+        if (!route) {
+          if (sessions) await sessions.post(req, res);
+          else rejectWith(req, res, 400, UNSUPPORTED_PROTOCOL_ERROR);
+        }
         return;
       }
-      // The pinned admission also routes envelope-bearing requests that claim an
-      // older revision, or initialize with a modern envelope, to the backend.
-      if (
-        route.classification.revision !== MODERN_VERSION ||
-        route.message.method === 'initialize'
-      ) {
-        rejectWith(req, res, 400, UNSUPPORTED_PROTOCOL_ERROR);
-        return;
-      }
+      if (route.revision !== MODERN_VERSION || route.message.method === 'initialize')
+        return rejectWith(req, res, 400, UNSUPPORTED_PROTOCOL_ERROR);
       const requestId = route.messageKind === 'request' ? route.message.id : undefined;
       const work = requestId === undefined ? undefined : calls.owner();
-      if (work && requestId !== undefined && !calls.admit(work, requestId)) {
-        // Still at the HTTP admission boundary, before any continuation is
-        // taken or backend resource is reserved.
-        rejectWith(req, res, 429, BACKEND_CAPACITY_ERROR);
-        return;
-      }
+      if (work && requestId !== undefined && !calls.admit(work, requestId))
+        return rejectWith(req, res, 429, BACKEND_CAPACITY_ERROR);
       let released = false;
       const releaseWork = () => {
         if (!work || released) return;
@@ -1533,38 +1068,24 @@ export const createMount = (
       };
       let child: ModernChild | undefined;
       try {
-        const transport = new WorkTransport((message) => {
-          const id = 'id' in message ? message.id : undefined;
-          if (
-            requestId !== undefined &&
-            (typeof id === 'string' || typeof id === 'number') &&
-            id === requestId
-          )
-            releaseWork();
-        });
-        const params =
+        const continuation =
           route.messageKind === 'request' && isRecord(route.message.params)
-            ? route.message.params
+            ? route.message.params.requestState
             : undefined;
-        const continuation = params?.requestState;
         let reused: ReusedChild | undefined;
-        if (isContinuationHandle(continuation)) {
+        if (typeof continuation === 'string' && continuation.startsWith('sgw:')) {
           const waiting = new AbortController();
           const abort = () => waiting.abort();
           res.once('close', abort);
-          try {
-            reused = await retained.take(continuation, waiting.signal);
-          } finally {
-            res.off('close', abort);
-          }
+          reused = await retained
+            .take(continuation, waiting.signal)
+            .finally(() => res.off('close', abort));
           if (!reused) {
-            await transport.close();
-            if (!res.destroyed) {
+            if (!res.destroyed)
               rejectWith(req, res, 400, {
                 code: -32602,
                 message: 'Continuation expired or backend unavailable',
               });
-            }
             return;
           }
         }
@@ -1581,16 +1102,14 @@ export const createMount = (
                 });
           } catch (error) {
             lease?.release();
-            await transport.close();
             throw error;
           }
         }
         const request = new ModernRequest({
-          req,
           res,
           route,
           value,
-          transport,
+          releaseWork,
           reused,
           child,
           retained,
@@ -1598,61 +1117,35 @@ export const createMount = (
           children,
           logger,
         });
-        try {
-          await request.serve();
-        } finally {
-          // Also cover a failed transport.start(), before serve's own finally.
-          await request.stop();
-        }
+        await request.serve().finally(request.stop);
       } finally {
-        // Refusals before a child exists cannot have dispatched backend work. Otherwise a
-        // terminal reply already ended this work, or only the owned child's confirmed
-        // cleanup frees its slot, also when serve() rejected.
-        if (!child || cleanupConfirmed(child)) releaseWork();
+        if (!child || child.cleanedUp === true) releaseWork();
       }
     };
 
     return {
       handle: async (req, res) => {
-        if (children.closing) {
-          res.statusCode = 503;
-          res.end();
-          return;
-        }
+        if (children.closing) return endStatus(res, 503);
         try {
-          if (req.method === 'POST') {
-            await handlePost(req as GatewayRequest, res);
-            return;
-          }
-          if (sessions && (req.method === 'GET' || req.method === 'DELETE')) {
-            await sessions.request(req as GatewayRequest, wrapLegacyResponse(res));
-            return;
-          }
-          res.statusCode = 405;
-          res.end();
+          if (req.method === 'POST') return await handlePost(req as GatewayRequest, res);
+          if (sessions && (req.method === 'GET' || req.method === 'DELETE'))
+            return await sessions.request(req as GatewayRequest, res);
+          endStatus(res, 405);
         } catch (error) {
-          if (error instanceof CapacityError) {
-            res.statusCode = 429;
-            res.end();
-          } else {
-            diagnostic(error);
-            if (res.headersSent) res.destroy();
-            else {
-              res.statusCode = 502;
-              res.end();
-            }
-          }
+          if (error instanceof CapacityError) return endStatus(res, 429);
+          diagnostic(error);
+          if (res.headersSent) res.destroy();
+          else endStatus(res, 502);
         }
       },
       close: async () => {
         closing = true;
-        const cleanup = [
+        await Promise.all([
           discovery?.close(),
           retained.close(),
           ...[...active].map((stop) => stop()),
           children.close(),
-        ];
-        await Promise.all(cleanup);
+        ]);
       },
     };
   } catch (error) {
@@ -1661,30 +1154,20 @@ export const createMount = (
   }
 };
 
-const validExit = (code: string, signal: string) => {
-  return (
-    (code === 'null' || (Number(code) >= -1 && Number(code) <= 255)) &&
-    (signal === 'null' || Object.hasOwn(constants.signals, signal))
-  );
-};
+const ERROR_CODES = new Set(
+  'ENOENT EACCES EPERM ECONNREFUSED ECONNRESET ETIMEDOUT EADDRINUSE ENOTFOUND'.split(' '),
+);
 
-const ERROR_CODES = new Set([
-  'ENOENT',
-  'EACCES',
-  'EPERM',
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'EADDRINUSE',
-  'ENOTFOUND',
-]);
-
-// Reads a data property without invoking getters. The result keeps the descriptor's `any` type.
 const own = (value: object, key: string) => Object.getOwnPropertyDescriptor(value, key)?.value;
 
 const exitSummary = (text: string) => {
   const exit = /^Child exited: code=(-?\d+|null), signal=(SIG[A-Z0-9]+|null)$/.exec(text);
-  if (!exit || !validExit(exit[1], exit[2])) return undefined;
+  if (
+    !exit ||
+    (exit[1] !== 'null' && !(Number(exit[1]) >= -1 && Number(exit[1]) <= 255)) ||
+    (exit[2] !== 'null' && !Object.hasOwn(constants.signals, exit[2]))
+  )
+    return undefined;
   return `Backend process exited (code ${exit[1]}, signal ${exit[2]}). Open Logs for details.`;
 };
 
@@ -1692,8 +1175,8 @@ const exitSummary = (text: string) => {
 export const backendSummary = (args: readonly unknown[]) => {
   const pending = [...args];
   const seen = new Set<object>();
-  for (let index = 0; index < Math.min(pending.length, 16); index++) {
-    const value = pending[index];
+  for (let i = 0; i < Math.min(pending.length, 16); i++) {
+    const value = pending[i];
     if (value && typeof value === 'object') {
       if (seen.has(value)) continue;
       seen.add(value);
@@ -1708,20 +1191,16 @@ export const backendSummary = (args: readonly unknown[]) => {
           return `Backend HTTP request failed (${status}). Open Logs for details.`;
         const message = own(value, 'message');
         if (typeof message === 'string') {
-          const remote = /^The remote server answered ([45]\d{2})$/.exec(message);
-          if (remote) return `Backend HTTP request failed (${remote[1]}). Open Logs for details.`;
-          const http = /^Streamable HTTP error: Error POSTing to endpoint: ([45]\d{2})\b/.exec(
-            message,
-          );
+          const http =
+            /^(?:The remote server answered |Streamable HTTP error: Error POSTing to endpoint: )([45]\d{2})(?:\b|$)/.exec(
+              message,
+            );
           if (http) return `Backend HTTP request failed (${http[1]}). Open Logs for details.`;
           const exit = exitSummary(message);
           if (exit) return exit;
         }
-      } catch {
-        /* Unreadable diagnostics still remain a generic failure. */
-      }
-    }
-    if (typeof value === 'string') {
+      } catch {}
+    } else if (typeof value === 'string') {
       const exit = exitSummary(value);
       if (exit) return exit;
     }
@@ -1729,8 +1208,6 @@ export const backendSummary = (args: readonly unknown[]) => {
   return 'A backend operation failed. Open Logs for details.';
 };
 
-// Deadlines bound each wait, not ownership of the underlying cleanup. A raw
-// rejection is unconfirmed cleanup and must remain a failure on every retry.
 const mountClosures = new WeakMap<GatewayMount, Promise<void>>();
 
 export const closeMount = async (mount: GatewayMount, onFailure?: (error: unknown) => void) => {
@@ -1743,7 +1220,7 @@ export const closeMount = async (mount: GatewayMount, onFailure?: (error: unknow
   try {
     await Promise.race([
       completion,
-      new Promise<never>((_resolve, reject) => {
+      new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(failure('ShutdownFailure', 'Backend cleanup exceeded its deadline.')),
           SHUTDOWN_MS,
@@ -1754,12 +1231,25 @@ export const closeMount = async (mount: GatewayMount, onFailure?: (error: unknow
     onFailure?.(error);
     throw failure('ShutdownFailure', 'Backend cleanup did not complete successfully.');
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 };
+
 const MAX_DISCOVERY_BYTES = 64 * 1024;
 const DISCOVERY_TIMEOUT_MS = 10_000;
 const DISCOVERY_ID = 'mcp-gateway-discover';
+const DISCOVERY_BODY = JSON.stringify({
+  jsonrpc: '2.0',
+  id: DISCOVERY_ID,
+  method: 'server/discover',
+  params: {
+    _meta: {
+      'io.modelcontextprotocol/protocolVersion': MODERN_VERSION,
+      'io.modelcontextprotocol/clientInfo': { name: 'mcp-gateway', version: '0.9.0' },
+      'io.modelcontextprotocol/clientCapabilities': {},
+    },
+  },
+});
 
 const discoveryResult = (data: string) => {
   const message = JSONRPCMessageSchema.parse(JSON.parse(data));
@@ -1768,16 +1258,14 @@ const discoveryResult = (data: string) => {
   const versions = message.result.supportedVersions;
   return (
     Array.isArray(versions) &&
-    versions.every((version) => typeof version === 'string') &&
+    versions.every((v) => typeof v === 'string') &&
     versions.includes(MODERN_VERSION)
   );
 };
 
-/** Pinned capability check with explicit cancellation and bounded input. */
 class UpstreamDiscovery {
   private readonly lifetime = new AbortController();
   private last: { at: number; result: Promise<boolean> } | undefined;
-
   constructor(private readonly upstream: Upstream) {}
 
   readonly speaks = () => {
@@ -1786,7 +1274,6 @@ class UpstreamDiscovery {
     const last = {
       at: Date.now(),
       result: this.discover().then((speaks) => {
-        // A failed check is not an answer: ask again on the next request.
         if (speaks === undefined && this.last === last) this.last = undefined;
         return speaks ?? false;
       }),
@@ -1800,92 +1287,56 @@ class UpstreamDiscovery {
     await this.last?.result;
   }
 
-  /** Undefined when the upstream could not be asked: no connection, a timeout or a 5xx. */
   private async discover() {
     try {
-      let response: Response;
-      try {
-        response = await fetch(this.upstream.url, {
-          method: 'POST',
-          redirect: 'error',
-          signal: AbortSignal.any([
-            this.lifetime.signal,
-            AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
-          ]),
-          headers: {
-            ...this.upstream.headers,
-            'content-type': 'application/json',
-            accept: 'application/json, text/event-stream',
-            'mcp-protocol-version': MODERN_VERSION,
-            'mcp-method': 'server/discover',
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: DISCOVERY_ID,
-            method: 'server/discover',
-            params: {
-              _meta: {
-                'io.modelcontextprotocol/protocolVersion': MODERN_VERSION,
-                'io.modelcontextprotocol/clientInfo': {
-                  name: 'mcp-gateway',
-                  version: '0.9.0',
-                },
-                'io.modelcontextprotocol/clientCapabilities': {},
-              },
-            },
-          }),
-        });
-      } catch {
-        return undefined;
+      const response = await fetch(this.upstream.url, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)]),
+        headers: {
+          ...this.upstream.headers,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': MODERN_VERSION,
+          'mcp-method': 'server/discover',
+        },
+        body: DISCOVERY_BODY,
+      }).catch(() => undefined);
+      if (!response) return undefined;
+      if (!response.body || !response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return response.status >= 500 ? undefined : false;
       }
-      if (!response.body) return response.status >= 500 ? undefined : false;
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       const decoder = new TextDecoder('utf-8', { fatal: true });
       let result: boolean | undefined;
       const parser = response.headers.get('content-type')?.includes('text/event-stream')
-        ? createParser({
-            maxBufferSize: MAX_DISCOVERY_BYTES,
-            onError: (error) => {
-              if (error.type === 'max-buffer-size-exceeded') throw new BackendOutputLimitError();
-            },
-            onEvent: ({ data }) => {
-              if (data && result === undefined) result = discoveryResult(data);
-            },
+        ? createBoundedSseParser(MAX_DISCOVERY_BYTES, (data) => {
+            result ??= discoveryResult(data);
           })
         : undefined;
-      const feed = createLineFeed((text) => parser?.feed(text));
       let length = 0;
       try {
-        if (!response.ok) return response.status >= 500 ? undefined : false;
         for (;;) {
-          // A timeout or reset mid-body is not an answer: ask again on the next request.
           const read = await reader.read().catch(() => undefined);
           if (!read) return undefined;
-          const { value, done } = read;
-          if (done) break;
-          length += value.byteLength;
+          if (read.done) break;
+          length += read.value.byteLength;
           if (length > MAX_DISCOVERY_BYTES) return false;
           if (parser) {
-            feed(decoder.decode(value, { stream: true }));
+            parser.feed(decoder.decode(read.value, { stream: true }));
             if (result !== undefined) return result;
-          } else chunks.push(value);
+          } else chunks.push(read.value);
         }
         if (!parser) return discoveryResult(decoder.decode(Buffer.concat(chunks))) ?? false;
-        // Finish UTF-8 decoding, but never dispatch an incomplete SSE frame.
-        feed(decoder.decode());
+        parser.feed(decoder.decode());
         return result ?? false;
       } finally {
-        try {
-          // Cancelling an errored body rejects; that must not replace the result above.
-          await reader.cancel().catch(() => undefined);
-        } finally {
-          reader.releaseLock();
-        }
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
       }
     } catch {
-      // Per the pinned discovery contract, failure/unsupported responses select
-      // legacy handling. Never publish a remote error, response or credential.
       return false;
     }
   }

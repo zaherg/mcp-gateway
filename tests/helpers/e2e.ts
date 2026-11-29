@@ -9,21 +9,23 @@ import { MODERN_VERSION } from '@mcp-gateway/core/adapter';
 import { McpGatewayController } from '@mcp-gateway/core/controller';
 import type { PreventIdleSleep } from '@mcp-gateway/core/ingress';
 import type { UpdateRuntime } from '@mcp-gateway/main/app-updater';
-import { AppearanceStore } from '@mcp-gateway/main/appearance';
-import { KeyReminderStore } from '@mcp-gateway/main/key-reminder';
-import { LanguageStore } from '@mcp-gateway/main/language';
+import {
+  AppearanceStore,
+  KeyReminderStore,
+  LanguageStore,
+  WhatsNewStore,
+} from '@mcp-gateway/main/preferences-store';
 import { AppService, type LoginManager } from '@mcp-gateway/main/service';
-import { WhatsNewStore } from '@mcp-gateway/main/whats-new';
 import { isRecord } from '@mcp-gateway/shared/config-document';
 import { CATALOG_LOCALES } from '@mcp-gateway/shared/i18n';
 import type {
   AppClient,
   AppSnapshot,
+  KeyStore,
   LoginStatus,
   MenuCommand,
   QuitStatus,
-} from '@mcp-gateway/shared/rpc';
-import type { KeyStore } from '@mcp-gateway/shared/types';
+} from '@mcp-gateway/shared/types';
 import { registerTempDirLifecycle } from './core';
 import { installDomEnvironment, type MountedView, mountEffectView } from './dom';
 import { closeServer, listen, readBodyText } from './http-mount';
@@ -317,7 +319,6 @@ export const bootFullStackApp = async (
       lastCopiedText = text;
     },
     {
-      requestQuit: () => idleQuit,
       quitStatus: () => idleQuit,
       openExternal: () => true,
       showItemInFolder: () => undefined,
@@ -355,8 +356,6 @@ export const bootFullStackApp = async (
     readLogs: (params) => handlers.readLogs(params),
     clearLogs: () => handlers.clearLogs(),
     snapshot: () => handlers.snapshot(),
-    quit: () => handlers.quit(),
-    quitStatus: () => handlers.quitStatus(),
     start: wrapHandler(() => handlers.start()),
     stop: wrapHandler(() => handlers.stop()),
     testServer: (params) => handlers.testServer(params),
@@ -374,7 +373,6 @@ export const bootFullStackApp = async (
     importExternalServers: wrapHandler((params) => handlers.importExternalServers(params)),
     dismissWhatsNew: wrapHandler(() => handlers.dismissWhatsNew()),
     updatesCheck: wrapHandler(() => handlers.updatesCheck()),
-    updatesDownload: wrapHandler(() => handlers.updatesDownload()),
     updatesInstall: wrapHandler(() => handlers.updatesInstall()),
     updatesSetAutomatic: wrapHandler((params) => handlers.updatesSetAutomatic(params)),
     setLanguage: wrapHandler((params) => handlers.setLanguage(params)),

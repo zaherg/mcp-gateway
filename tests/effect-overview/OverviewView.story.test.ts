@@ -9,8 +9,8 @@ import {
   type OverviewProps,
   OverviewView,
   TestServer,
+  TestServerOutcome,
 } from '@mcp-gateway/mainview/effect-overview/OverviewView';
-import { TestServerOutcome } from '@mcp-gateway/mainview/effect-overview/services';
 import { translator } from '@mcp-gateway/shared/i18n';
 
 const t = translator('en_US');

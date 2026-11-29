@@ -1,9 +1,9 @@
-import { Command, Subscription, UiSchema } from '@effect/ui';
+import { Command, type Component, Subscription, UiSchema, type View } from '@effect/ui';
 import { Html } from '@effect/ui/html';
-import { Switch } from '@effect/ui-kit';
 import { Effect, Layer, Schema, Stream } from 'effect';
 
-import { GatewayRpc } from '@mcp-gateway/mainview/effect-app/services';
+import { LocaleSchema, OperationalErrorSchema } from '@mcp-gateway/mainview/effect-app/schemas';
+import { formatRpcError, GatewayRpc } from '@mcp-gateway/mainview/effect-app/services';
 import {
   isTestOutdated,
   resolveTestBlockedKey,
@@ -11,72 +11,69 @@ import {
   visibleTestForServer,
 } from '@mcp-gateway/mainview/effect-overview/logic';
 import {
-  TestServerOutcome,
-  type TestServerOutcomeValue,
-} from '@mcp-gateway/mainview/effect-overview/services';
-import {
-  buttonClasses,
-  iconCheck,
-  iconCode2,
-  iconCopy,
-  iconLoader,
-  iconPencil,
-  iconPlugZap,
-  iconServer,
-  iconTrash,
-  iconX,
-  LocaleSchema,
+  button,
+  type IconName,
+  INLINE_ERROR_CLASSES,
+  icon,
+  PANEL_CLASSES,
   renderAlert,
-  SWITCH_ROOT_CLASSES,
-  SWITCH_THUMB_CLASSES,
+  renderSwitch,
 } from '@mcp-gateway/mainview/effect-ui';
-import { type Locale, translator } from '@mcp-gateway/shared/i18n';
+import { type Locale, type MessageKey, translator } from '@mcp-gateway/shared/i18n';
 
-export const ServerRowStatusSchema = Schema.Literals(['mounted', 'error', 'disabled', 'stopped']);
+const S = Schema;
 
-export const ServerTestStateSchema = Schema.Literals(['testing', 'passed', 'failed', 'cancelled']);
+export const ServerRowStatusSchema = S.Literals(['mounted', 'error', 'disabled', 'stopped']);
+export type ServerRowStatus = typeof ServerRowStatusSchema.Type;
+export const ServerTestStateSchema = S.Literals(['testing', 'passed', 'failed', 'cancelled']);
+export type ServerTestState = typeof ServerTestStateSchema.Type;
 
-export const ServerTestSchema = Schema.Struct({
-  name: Schema.String,
-  revision: Schema.String,
+export const ServerTestSchema = S.Struct({
+  name: S.String,
+  revision: S.String,
   state: ServerTestStateSchema,
-  message: Schema.String,
+  message: S.String,
 });
+export type ServerTestRecord = typeof ServerTestSchema.Type;
 
-export const OverviewServerSchema = Schema.Struct({
-  name: Schema.String,
-  transport: Schema.Literals(['http', 'stdio']),
-  target: Schema.String,
-  disabled: Schema.Boolean,
+export const OverviewServerSchema = S.Struct({
+  name: S.String,
+  transport: S.Literals(['http', 'stdio']),
+  target: S.String,
+  disabled: S.Boolean,
   status: ServerRowStatusSchema,
-  hasLive: Schema.Boolean,
-  liveError: Schema.NullOr(Schema.String),
+  hasLive: S.Boolean,
+  liveError: S.NullOr(S.String),
 });
+export type OverviewServerItem = typeof OverviewServerSchema.Type;
 
-export const OperationalErrorSchema = Schema.Struct({
-  code: Schema.String,
-  message: Schema.String,
+export const TestServerOutcome = UiSchema.TaggedEnum({
+  Passed: { protocolVersion: S.String },
+  Failed: { message: S.String },
+  Cancelled: { message: S.String },
+  Unavailable: {},
 });
+export type TestServerOutcomeValue = typeof TestServerOutcome.Type;
 
-export const OverviewProps = Schema.Struct({
+export const OverviewProps = S.Struct({
   locale: LocaleSchema,
-  hasConfig: Schema.Boolean,
-  dirty: Schema.Boolean,
-  running: Schema.Boolean,
-  revision: Schema.NullOr(Schema.String),
-  listenerAddress: Schema.NullOr(Schema.String),
-  configurationLocked: Schema.Boolean,
-  hasConfigError: Schema.Boolean,
-  configErrorCode: Schema.NullOr(Schema.String),
-  error: Schema.NullOr(Schema.String),
-  operationalError: Schema.NullOr(OperationalErrorSchema),
-  keyReminder: Schema.Boolean,
-  servers: Schema.Array(OverviewServerSchema),
+  hasConfig: S.Boolean,
+  dirty: S.Boolean,
+  running: S.Boolean,
+  revision: S.NullOr(S.String),
+  listenerAddress: S.NullOr(S.String),
+  configurationLocked: S.Boolean,
+  hasConfigError: S.Boolean,
+  configErrorCode: S.NullOr(S.String),
+  error: S.NullOr(S.String),
+  operationalError: S.NullOr(OperationalErrorSchema),
+  keyReminder: S.Boolean,
+  servers: S.Array(OverviewServerSchema),
 });
 
-export const OverviewModel = Schema.Struct({
-  test: Schema.NullOr(ServerTestSchema),
-  copiedServer: Schema.NullOr(Schema.String),
+export const OverviewModel = S.Struct({
+  test: S.NullOr(ServerTestSchema),
+  copiedServer: S.NullOr(S.String),
 });
 
 export const OverviewMessage = UiSchema.TaggedEnum({
@@ -85,24 +82,20 @@ export const OverviewMessage = UiSchema.TaggedEnum({
   DismissedKeyReminder: {},
   ClickedReviewKeys: {},
   ClickedAddServer: {},
-  ClickedEditServer: { name: Schema.String },
+  ClickedEditServer: { name: S.String },
   ClickedBearPreset: {},
-  ToggledServer: { name: Schema.String, enabled: Schema.Boolean },
-  ClickedDeleteServer: { name: Schema.String },
-  ClickedCopyClientConfig: { name: Schema.String },
+  ToggledServer: { name: S.String, enabled: S.Boolean },
+  ClickedDeleteServer: { name: S.String },
+  ClickedCopyClientConfig: { name: S.String },
   CopyClientConfigCompleted: {
-    name: Schema.String,
-    copied: Schema.Boolean,
-    errorKind: Schema.NullOr(Schema.Literals(['rpc', 'bridge'])),
-    errorMessage: Schema.NullOr(Schema.String),
+    name: S.String,
+    copied: S.Boolean,
+    errorKind: S.NullOr(S.Literals(['rpc', 'bridge'])),
+    errorMessage: S.NullOr(S.String),
   },
-  CopiedBadgeExpired: { name: Schema.String },
-  ClickedTestServer: { name: Schema.String },
-  TestServerCompleted: {
-    name: Schema.String,
-    revision: Schema.String,
-    outcome: TestServerOutcome,
-  },
+  CopiedBadgeExpired: { name: S.String },
+  ClickedTestServer: { name: S.String },
+  TestServerCompleted: { name: S.String, revision: S.String, outcome: TestServerOutcome },
   ClearedOutdatedTest: {},
 });
 
@@ -111,123 +104,108 @@ export const OverviewEvent = UiSchema.TaggedEnum({
   DismissedOperationalError: {},
   DismissedKeyReminder: {},
   RequestedOpenKeyMigration: {},
-  RequestedOpenServerEditor: { name: Schema.NullOr(Schema.String) },
+  RequestedOpenServerEditor: { name: S.NullOr(S.String) },
   RequestedOpenBearPreset: {},
-  RequestedToggleServer: { name: Schema.String, disabled: Schema.Boolean },
-  RequestedDeleteServer: { name: Schema.String },
-  ReportedError: { message: Schema.String },
+  RequestedToggleServer: { name: S.String, disabled: S.Boolean },
+  RequestedDeleteServer: { name: S.String },
+  ReportedError: { message: S.String },
 });
 
 export class CopyClientConfig extends Command.Service<CopyClientConfig>()(
   'mcp-gateway/overview/CopyClientConfig',
-  { args: { name: Schema.String }, success: OverviewMessage, mode: 'switch' },
+  { args: { name: S.String }, success: OverviewMessage, mode: 'switch' },
 ) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ name }) =>
-        rpc.copyClientConfig({ name }).pipe(
-          Effect.map((outcome) =>
-            outcome.ok
-              ? OverviewMessage.CopyClientConfigCompleted({
-                  name,
-                  copied: true,
-                  errorKind: null,
-                  errorMessage: null,
-                })
-              : OverviewMessage.CopyClientConfigCompleted({
-                  name,
-                  copied: false,
-                  errorKind: outcome.error.kind,
-                  errorMessage:
-                    outcome.error.kind === 'rpc'
-                      ? `${outcome.error.code}: ${outcome.error.message}`
-                      : outcome.error.message,
-                }),
+    Effect.map(
+      GatewayRpc,
+      (rpc) =>
+        ({ name }) =>
+          Effect.map(rpc.copyClientConfig({ name }), (o) =>
+            OverviewMessage.CopyClientConfigCompleted(
+              o.ok
+                ? { name, copied: true, errorKind: null, errorMessage: null }
+                : {
+                    name,
+                    copied: false,
+                    errorKind: o.error.kind,
+                    errorMessage: formatRpcError(o.error),
+                  },
+            ),
           ),
-        );
-    }),
+    ),
   );
 }
 
 export const ExpireCopiedBadge = Command.make(
   'mcp-gateway/overview/ExpireCopiedBadge',
-  { args: { name: Schema.String }, mode: 'switch' },
+  { args: { name: S.String }, mode: 'switch' },
   ({ name }) =>
     Effect.sleep('1500 millis').pipe(Effect.as(OverviewMessage.CopiedBadgeExpired({ name }))),
 );
 
 export class TestServer extends Command.Service<TestServer>()('mcp-gateway/overview/TestServer', {
-  args: { name: Schema.String, expectedRevision: Schema.String },
+  args: { name: S.String, expectedRevision: S.String },
   success: OverviewMessage,
   mode: 'switch',
 }) {
   static readonly layer = this.toLayer(
-    Effect.gen(function* () {
-      const rpc = yield* GatewayRpc;
-      return ({ name, expectedRevision }) =>
-        rpc.testServer({ name, expectedRevision }).pipe(
-          Effect.map((outcome): TestServerOutcomeValue => {
-            if (outcome.ok) {
-              return TestServerOutcome.Passed({ protocolVersion: outcome.value.protocolVersion });
-            }
-            if (outcome.error.kind === 'bridge') {
-              return TestServerOutcome.Unavailable();
-            }
-            return outcome.error.code === 'Cancelled'
-              ? TestServerOutcome.Cancelled({ message: outcome.error.message })
-              : TestServerOutcome.Failed({ message: outcome.error.message });
-          }),
-          Effect.map((outcome) =>
-            OverviewMessage.TestServerCompleted({ name, revision: expectedRevision, outcome }),
+    Effect.map(
+      GatewayRpc,
+      (rpc) =>
+        ({ name, expectedRevision }) =>
+          Effect.map(rpc.testServer({ name, expectedRevision }), (o) =>
+            OverviewMessage.TestServerCompleted({
+              name,
+              revision: expectedRevision,
+              outcome: o.ok
+                ? TestServerOutcome.Passed({ protocolVersion: o.value.protocolVersion })
+                : o.error.kind === 'bridge'
+                  ? TestServerOutcome.Unavailable()
+                  : o.error.code === 'Cancelled'
+                    ? TestServerOutcome.Cancelled({ message: o.error.message })
+                    : TestServerOutcome.Failed({ message: o.error.message }),
+            }),
           ),
-        );
-    }),
+    ),
   );
 }
 
 export const OverviewCommandLayers = Layer.mergeAll(CopyClientConfig.layer, TestServer.layer);
 
-const resolveTranslator = (locale: Locale) => translator(locale);
+const TEST_BADGE: Record<ServerTestState, readonly [string, IconName]> = {
+  testing: ['text-mac-label-secondary', 'loader'],
+  passed: ['text-mac-green', 'check'],
+  failed: ['text-mac-red-ink', 'x'],
+  cancelled: ['text-mac-label-secondary', 'x'],
+};
 
 const resolveTestOutcome = (
   locale: Locale,
   name: string,
   revision: string,
   outcome: TestServerOutcomeValue,
-): typeof ServerTestSchema.Type => {
-  const t = resolveTranslator(locale);
-  switch (outcome._tag) {
-    case 'Passed':
-      return {
-        name,
-        revision,
-        state: 'passed',
-        message: t('overview.testPassed', { version: outcome.protocolVersion }),
-      };
-    case 'Cancelled':
-      return {
-        name,
-        revision,
-        state: 'cancelled',
-        message: outcome.message,
-      };
-    case 'Failed':
-      return {
-        name,
-        revision,
-        state: 'failed',
-        message: outcome.message,
-      };
-    case 'Unavailable':
-      return {
-        name,
-        revision,
-        state: 'failed',
-        message: t('overview.testUnavailable'),
-      };
-  }
+): ServerTestRecord => {
+  const t = translator(locale);
+  const state: ServerTestState =
+    outcome._tag === 'Passed' ? 'passed' : outcome._tag === 'Cancelled' ? 'cancelled' : 'failed';
+  const message =
+    outcome._tag === 'Passed'
+      ? t('overview.testPassed', { version: outcome.protocolVersion })
+      : outcome._tag === 'Unavailable'
+        ? t('overview.testUnavailable')
+        : outcome.message;
+  return { name, revision, state, message };
 };
+
+type OverviewStep = Component.Step<
+  typeof OverviewModel.Type,
+  typeof OverviewMessage.Type,
+  typeof OverviewEvent.Type,
+  never
+> & { readonly props: typeof OverviewProps.Type };
+
+const emitUnlocked = ($: OverviewStep, event: typeof OverviewEvent.Type, blocked = false) =>
+  $.props.configurationLocked || blocked ? $.model : $.emit(event);
 
 export const OverviewView = Html.component({
   name: 'OverviewView',
@@ -237,65 +215,63 @@ export const OverviewView = Html.component({
   events: OverviewEvent,
 }).make({
   init: ($) => $.set({ test: null, copiedServer: null }),
-  subscriptions: ({ props }) => {
-    const statusKey = `${props.running}:${props.servers
-      .map((server) => `${server.name}:${server.status}`)
-      .join(',')}`;
-    return [
-      Subscription.make('clear-outdated-test', [statusKey], () =>
-        Stream.succeed(OverviewMessage.ClearedOutdatedTest()),
-      ),
-    ];
-  },
+  subscriptions: ({ props }) => [
+    Subscription.make(
+      'clear-outdated-test',
+      [`${props.running}:${props.servers.map((s) => `${s.name}:${s.status}`).join(',')}`],
+      () => Stream.succeed(OverviewMessage.ClearedOutdatedTest()),
+    ),
+  ],
   update: {
     DismissedError: ($) => $.emit(OverviewEvent.DismissedError()),
     DismissedOperationalError: ($) => $.emit(OverviewEvent.DismissedOperationalError()),
     DismissedKeyReminder: ($) => $.emit(OverviewEvent.DismissedKeyReminder()),
-    ClickedReviewKeys: ($) =>
-      $.props.configurationLocked ? $.model : $.emit(OverviewEvent.RequestedOpenKeyMigration()),
+    ClickedReviewKeys: ($) => emitUnlocked($, OverviewEvent.RequestedOpenKeyMigration()),
     ClickedAddServer: ($) =>
-      $.props.configurationLocked || !$.props.hasConfig
-        ? $.model
-        : $.emit(OverviewEvent.RequestedOpenServerEditor({ name: null })),
+      emitUnlocked($, OverviewEvent.RequestedOpenServerEditor({ name: null }), !$.props.hasConfig),
     ClickedEditServer: ($, { name }) =>
-      $.props.configurationLocked
-        ? $.model
-        : $.emit(OverviewEvent.RequestedOpenServerEditor({ name })),
-    ClickedBearPreset: ($) =>
-      $.props.configurationLocked ? $.model : $.emit(OverviewEvent.RequestedOpenBearPreset()),
+      emitUnlocked($, OverviewEvent.RequestedOpenServerEditor({ name })),
+    ClickedBearPreset: ($) => emitUnlocked($, OverviewEvent.RequestedOpenBearPreset()),
     ToggledServer: ($, { name, enabled }) =>
-      $.props.configurationLocked || $.props.dirty || $.props.hasConfigError
-        ? $.model
-        : $.emit(OverviewEvent.RequestedToggleServer({ name, disabled: !enabled })),
+      emitUnlocked(
+        $,
+        OverviewEvent.RequestedToggleServer({ name, disabled: !enabled }),
+        $.props.dirty || $.props.hasConfigError,
+      ),
     ClickedDeleteServer: ($, { name }) =>
-      $.props.configurationLocked ? $.model : $.emit(OverviewEvent.RequestedDeleteServer({ name })),
+      emitUnlocked($, OverviewEvent.RequestedDeleteServer({ name })),
     ClickedCopyClientConfig: ($, { name }) =>
       $.props.dirty ? $.model : $.run(CopyClientConfig.make({ name })),
-    CopyClientConfigCompleted: ($, { name, copied, errorKind, errorMessage }) => {
-      if (copied) {
-        return $.evolve({ copiedServer: name }).run(ExpireCopiedBadge.make({ name }));
-      }
-      const t = resolveTranslator($.props.locale);
-      const message =
-        errorKind === 'rpc' && errorMessage !== null ? errorMessage : t('operations.nativeFailed');
-      return $.emit(OverviewEvent.ReportedError({ message }));
-    },
+    CopyClientConfigCompleted: ($, { name, copied, errorKind, errorMessage }) =>
+      copied
+        ? $.evolve({ copiedServer: name }).run(ExpireCopiedBadge.make({ name }))
+        : $.emit(
+            OverviewEvent.ReportedError({
+              message:
+                errorKind === 'rpc' && errorMessage !== null
+                  ? errorMessage
+                  : translator($.props.locale)('operations.nativeFailed'),
+            }),
+          ),
     CopiedBadgeExpired: ($, { name }) =>
       $.model.copiedServer === name ? $.evolve({ copiedServer: null }) : $.model,
     ClickedTestServer: ($, { name }) => {
       const revision = $.props.revision;
-      if (!revision || $.props.configurationLocked || $.model.test?.state === 'testing') {
+      if (!revision || $.props.configurationLocked || $.model.test?.state === 'testing')
         return $.model;
-      }
-      const t = resolveTranslator($.props.locale);
       return $.evolve({
-        test: { name, revision, state: 'testing' as const, message: t('overview.testing') },
+        test: {
+          name,
+          revision,
+          state: 'testing' as const,
+          message: translator($.props.locale)('overview.testing'),
+        },
       }).run(TestServer.make({ name, expectedRevision: revision }));
     },
     TestServerCompleted: ($, { name, revision, outcome }) => {
-      const nextTest = resolveTestOutcome($.props.locale, name, revision, outcome);
+      const next = resolveTestOutcome($.props.locale, name, revision, outcome);
       return $.evolve({
-        test: isTestOutdated(nextTest, $.props.running, $.props.servers) ? null : nextTest,
+        test: isTestOutdated(next, $.props.running, $.props.servers) ? null : next,
       });
     },
     ClearedOutdatedTest: ($) =>
@@ -304,27 +280,169 @@ export const OverviewView = Html.component({
         : $.model,
   },
   view: (h, model) => {
-    const t = resolveTranslator(h.props.locale);
-    const locked = h.props.configurationLocked;
-    const serverCount = h.props.servers.length;
+    const props = h.props;
+    const t = translator(props.locale);
+    const locked = props.configurationLocked;
+    const serverCount = props.servers.length;
     const testing = model.test?.state === 'testing';
     const testingServerName = testing ? (model.test?.name ?? null) : null;
-    const outdated = isTestOutdated(model.test, h.props.running, h.props.servers);
+    const outdated = isTestOutdated(model.test, props.running, props.servers);
+
+    const iconAction = (
+      label: string,
+      glyph: IconName,
+      msg: typeof OverviewMessage.Type,
+      opts: { title?: string; disabled?: boolean; describedBy?: string } = {},
+    ) =>
+      button(h, 'ghost', 'icon')
+        .attrs({
+          'aria-label': label,
+          'aria-describedby': opts.describedBy,
+          title: opts.title ?? label,
+        })
+        .disabled(opts.disabled ?? false)
+        .on('click', msg)
+        .children(icon(h, glyph));
+
+    const errorAlert = (content: string | null, onDismiss: typeof OverviewMessage.Type) =>
+      content !== null &&
+      renderAlert(h, { dismissLabel: t('common.dismissError'), onDismiss, content });
+
+    const emptyPanel = (
+      glyph: IconName,
+      titleKey: MessageKey,
+      ...body: View.Input<typeof OverviewMessage.Type>[]
+    ) =>
+      h.div
+        .class(
+          `${PANEL_CLASSES} flex flex-col items-center gap-3 px-6 py-10 text-center [&>svg]:text-mac-label-secondary`,
+        )
+        .children(icon(h, glyph), h.h3.children(t(titleKey)), ...body);
+
+    const renderRow = (server: OverviewServerItem) => {
+      const state = SERVER_STATUS[server.status];
+      const shown = visibleTestForServer(model.test, outdated, server.name, props.revision);
+      const blockedKey = resolveTestBlockedKey({
+        dirty: props.dirty,
+        hasConfigError: props.hasConfigError,
+        running: props.running,
+        status: server.status,
+        testingServerName,
+        serverName: server.name,
+      });
+      const testBlocked = blockedKey ? t(blockedKey) : undefined;
+      const testReason = locked ? undefined : testBlocked;
+      const testReasonId = `test-reason-${server.name}`;
+      const clientCopied = model.copiedServer === server.name;
+
+      return h.article
+        .key(server.name)
+        .class(
+          'flex flex-col gap-1.5 border-b border-mac-separator px-3.5 py-2.5 last:border-b-0',
+          server.status === 'error' && 'bg-mac-red/5',
+        )
+        .children(
+          h.div
+            .class(
+              'grid grid-cols-[minmax(150px,1.1fr)_minmax(200px,2fr)_auto_auto] items-center gap-3',
+            )
+            .children(
+              h.div
+                .class('flex min-w-0 items-center gap-2')
+                .children(
+                  h.span.class('led', state.led).attr('title', t(state.label)),
+                  h.strong.class('truncate text-[13px] font-semibold').children(server.name),
+                  h.span
+                    .class(
+                      'shrink-0 rounded-[4px] bg-mac-fill-secondary px-1.5 py-0.5 text-[10px] font-semibold tracking-[0.03em] text-mac-label-secondary',
+                    )
+                    .children(server.transport === 'http' ? 'HTTP' : 'STDIO'),
+                  shown !== null &&
+                    h.span
+                      .attrs({ role: 'status', title: shown.message })
+                      .class('inline-flex shrink-0 items-center', TEST_BADGE[shown.state][0])
+                      .children(
+                        icon(h, TEST_BADGE[shown.state][1]),
+                        h.span.class('sr-only').children(shown.message),
+                      ),
+                ),
+              h.div
+                .class('flex min-w-0 flex-col gap-0.5')
+                .children(
+                  h.div
+                    .class('flex items-center gap-1.5 text-[12px] text-mac-label')
+                    .children(
+                      h.span
+                        .class('font-mono tabular-nums select-text')
+                        .children(`/mcp/${server.name}`),
+                    ),
+                  h.p
+                    .class(
+                      'truncate font-mono text-[11px] text-mac-label-secondary tabular-nums select-text',
+                    )
+                    .attr('title', server.target)
+                    .children(server.target),
+                ),
+              h.div.class('flex items-center').children(
+                renderSwitch(h, {
+                  checked: !server.disabled,
+                  disabled: locked || props.dirty || props.hasConfigError,
+                  ariaLabel: t(server.disabled ? 'overview.start' : 'overview.stop'),
+                  onToggle: (enabled) =>
+                    OverviewMessage.ToggledServer({ name: server.name, enabled }),
+                }),
+              ),
+              h.div.class('flex flex-nowrap items-center justify-end gap-1').children(
+                iconAction(
+                  t('overview.testConnectionFor', { name: server.name }),
+                  'plugZap',
+                  OverviewMessage.ClickedTestServer({ name: server.name }),
+                  {
+                    title: testReason ?? t('overview.testConnection'),
+                    disabled: locked || testBlocked !== undefined || testing,
+                    describedBy: testReason ? testReasonId : undefined,
+                  },
+                ),
+                testReason !== undefined &&
+                  h.span.attr('id', testReasonId).class('sr-only').children(testReason),
+                iconAction(
+                  t('overview.copyClientConfig'),
+                  clientCopied ? 'check' : 'copy',
+                  OverviewMessage.ClickedCopyClientConfig({ name: server.name }),
+                  {
+                    title: clientCopied ? 'Copied' : t('overview.copyClientConfig'),
+                    disabled: !server.hasLive || props.dirty,
+                  },
+                ),
+                iconAction(
+                  t('common.editServer'),
+                  'pencil',
+                  OverviewMessage.ClickedEditServer({ name: server.name }),
+                  { disabled: locked },
+                ),
+                iconAction(
+                  t('overview.delete', { name: server.name }),
+                  'trash',
+                  OverviewMessage.ClickedDeleteServer({ name: server.name }),
+                  { disabled: locked },
+                ),
+              ),
+            ),
+          server.liveError !== null &&
+            h.div
+              .class('border-l-2 border-mac-border pl-3.5')
+              .children(h.p.class(INLINE_ERROR_CLASSES).children(server.liveError)),
+        );
+    };
 
     return h.div.class('grid gap-5').children(
-      h.props.error !== null &&
-        renderAlert(h, {
-          dismissLabel: t('common.dismissError'),
-          onDismiss: OverviewMessage.DismissedError(),
-          content: h.props.error,
-        }),
-      h.props.operationalError !== null &&
-        renderAlert(h, {
-          dismissLabel: t('common.dismissError'),
-          onDismiss: OverviewMessage.DismissedOperationalError(),
-          content: `${h.props.operationalError.code}: ${h.props.operationalError.message}`,
-        }),
-      h.props.keyReminder &&
+      errorAlert(props.error, OverviewMessage.DismissedError()),
+      errorAlert(
+        props.operationalError &&
+          `${props.operationalError.code}: ${props.operationalError.message}`,
+        OverviewMessage.DismissedOperationalError(),
+      ),
+      props.keyReminder &&
         renderAlert(h, {
           kind: 'warning',
           role: 'status',
@@ -332,230 +450,73 @@ export const OverviewView = Html.component({
           onDismiss: OverviewMessage.DismissedKeyReminder(),
           content: [
             `${t('keys.reminder')} `,
-            h.button
-              .attr('type', 'button')
-              .attr('data-slot', 'button')
-              .attr('data-variant', 'link')
+            button(h, 'link', 'xl')
               .disabled(locked)
-              .class(buttonClasses('link', 'xl'))
               .on('click', OverviewMessage.ClickedReviewKeys())
               .children(t('keys.review')),
           ],
         }),
       h.section.attr('aria-labelledby', 'servers-heading').children(
-        h.div.class('section-heading').children(
+        h.div.class('mb-3 flex items-center justify-between gap-4').children(
           h.div.class('flex flex-wrap items-center gap-3').children(
             h.h2
               .attr('id', 'servers-heading')
               .class('flex items-center gap-1.5')
               .children(
                 t('overview.servers'),
-                h.props.hasConfig && h.span.class('count').children(String(serverCount)),
+                props.hasConfig &&
+                  h.span
+                    .class('ml-1 text-[13px] font-normal text-mac-label-secondary tabular-nums')
+                    .children(String(serverCount)),
               ),
             h.span
               .class(
                 'inline-flex items-center gap-2 rounded-full border border-mac-border bg-mac-group px-2.5 py-1 text-[12px] text-mac-label',
               )
               .children(
-                h.span.class('led', h.props.running && 'on'),
+                h.span.class('led', props.running && 'on'),
                 h.span.children(
-                  h.props.running ? t('common.gatewayRunning') : t('common.gatewayStopped'),
+                  t(props.running ? 'common.gatewayRunning' : 'common.gatewayStopped'),
                 ),
-                h.props.listenerAddress !== null &&
-                  h.span.class('mono text-mac-label-secondary').children(h.props.listenerAddress),
+                props.listenerAddress !== null &&
+                  h.span
+                    .class('font-mono text-mac-label-secondary tabular-nums select-text')
+                    .children(props.listenerAddress),
               ),
           ),
-          h.button
-            .attr('type', 'button')
-            .attr('data-slot', 'button')
-            .attr('data-variant', 'default')
-            .attr('data-size', 'xl')
-            .disabled(locked || !h.props.hasConfig)
-            .class(buttonClasses('default', 'xl'))
+          button(h, 'default', 'xl')
+            .disabled(locked || !props.hasConfig)
             .on('click', OverviewMessage.ClickedAddServer())
             .children(t('overview.addServer')),
         ),
-        h.props.hasConfig &&
+        props.hasConfig &&
           serverCount > 0 &&
-          h.div.class('server-table panel').children(
-            ...h.props.servers.map((server) => {
-              const state = SERVER_STATUS[server.status];
-              const shown = visibleTestForServer(
-                model.test,
-                outdated,
-                server.name,
-                h.props.revision,
-              );
-              const blockedKey = resolveTestBlockedKey({
-                dirty: h.props.dirty,
-                hasConfigError: h.props.hasConfigError,
-                running: h.props.running,
-                status: server.status,
-                testingServerName,
-                serverName: server.name,
-              });
-              const testBlocked = blockedKey ? t(blockedKey) : undefined;
-              const testReason = locked ? undefined : testBlocked;
-              const testReasonId = `test-reason-${server.name}`;
-              const clientCopied = model.copiedServer === server.name;
-
-              return h.article
-                .key(server.name)
-                .class(server.status === 'error' ? 'server-row error' : 'server-row')
-                .children(
-                  h.div.class('server-row-main').children(
-                    h.div.class('server-cell-name').children(
-                      h.span.class('led', state.led).attr('title', t(state.label)),
-                      h.strong.children(server.name),
-                      h.span
-                        .class('server-transport-badge')
-                        .children(server.transport === 'http' ? 'HTTP' : 'STDIO'),
-                      shown !== null &&
-                        h.span
-                          .attr('role', 'status')
-                          .attr('title', shown.message)
-                          .class(
-                            'inline-flex shrink-0 items-center',
-                            shown.state === 'passed'
-                              ? 'text-mac-green'
-                              : shown.state === 'failed'
-                                ? 'text-mac-red-ink'
-                                : 'text-mac-label-secondary',
-                          )
-                          .children(
-                            shown.state === 'testing'
-                              ? iconLoader(h)
-                              : shown.state === 'passed'
-                                ? iconCheck(h)
-                                : iconX(h),
-                            h.span.class('sr-only').children(shown.message),
-                          ),
-                    ),
-                    h.div
-                      .class('server-cell-target')
-                      .children(
-                        h.div
-                          .class('server-endpoint-line')
-                          .children(h.span.class('mono').children(`/mcp/${server.name}`)),
-                        h.p
-                          .class('server-detail mono')
-                          .attr('title', server.target)
-                          .children(server.target),
-                      ),
-                    h.div.class('server-cell-switch').children(
-                      Switch(h, {
-                        props: {
-                          checked: !server.disabled,
-                          disabled: locked || h.props.dirty || h.props.hasConfigError,
-                        },
-                        onToggle: ({ checked }) =>
-                          OverviewMessage.ToggledServer({ name: server.name, enabled: checked }),
-                        view: (parts) =>
-                          parts
-                            .root(
-                              h.button
-                                .attr('data-slot', 'switch')
-                                .attr('data-size', 'sm')
-                                .attr(
-                                  'aria-label',
-                                  server.disabled ? t('overview.start') : t('overview.stop'),
-                                )
-                                .class(SWITCH_ROOT_CLASSES),
-                            )
-                            .children(
-                              parts.thumb(
-                                h.span
-                                  .attr('data-slot', 'switch-thumb')
-                                  .class(SWITCH_THUMB_CLASSES),
-                              ),
-                            ),
-                      }),
-                    ),
-                    h.div.class('server-cell-actions').children(
-                      h.button
-                        .attr('type', 'button')
-                        .attr('data-slot', 'button')
-                        .attr('data-variant', 'ghost')
-                        .attr('data-size', 'icon')
-                        .attr('aria-label', t('overview.testConnectionFor', { name: server.name }))
-                        .attr('aria-describedby', testReason ? testReasonId : undefined)
-                        .attr('title', testReason ?? t('overview.testConnection'))
-                        .disabled(locked || testBlocked !== undefined || testing)
-                        .class(buttonClasses('ghost', 'icon'))
-                        .on('click', OverviewMessage.ClickedTestServer({ name: server.name }))
-                        .children(iconPlugZap(h)),
-                      testReason !== undefined &&
-                        h.span.attr('id', testReasonId).class('sr-only').children(testReason),
-                      h.button
-                        .attr('type', 'button')
-                        .attr('data-slot', 'button')
-                        .attr('data-variant', 'ghost')
-                        .attr('data-size', 'icon')
-                        .attr('aria-label', t('overview.copyClientConfig'))
-                        .attr('title', clientCopied ? 'Copied' : t('overview.copyClientConfig'))
-                        .disabled(!server.hasLive || h.props.dirty)
-                        .class(buttonClasses('ghost', 'icon'))
-                        .on('click', OverviewMessage.ClickedCopyClientConfig({ name: server.name }))
-                        .children(clientCopied ? iconCheck(h) : iconCopy(h)),
-                      h.button
-                        .attr('type', 'button')
-                        .attr('data-slot', 'button')
-                        .attr('data-variant', 'ghost')
-                        .attr('data-size', 'icon')
-                        .attr('aria-label', t('common.editServer'))
-                        .attr('title', t('common.editServer'))
-                        .disabled(locked)
-                        .class(buttonClasses('ghost', 'icon'))
-                        .on('click', OverviewMessage.ClickedEditServer({ name: server.name }))
-                        .children(iconPencil(h)),
-                      h.button
-                        .attr('type', 'button')
-                        .attr('data-slot', 'button')
-                        .attr('data-variant', 'ghost')
-                        .attr('data-size', 'icon')
-                        .attr('aria-label', t('overview.delete', { name: server.name }))
-                        .attr('title', t('overview.delete', { name: server.name }))
-                        .disabled(locked)
-                        .class(buttonClasses('ghost', 'icon'))
-                        .on('click', OverviewMessage.ClickedDeleteServer({ name: server.name }))
-                        .children(iconTrash(h)),
-                    ),
-                  ),
-                  server.liveError !== null &&
-                    h.div
-                      .class('server-row-detail')
-                      .children(h.p.class('inline-error').children(server.liveError)),
-                );
-            }),
-          ),
-        h.props.hasConfig &&
+          h.div
+            .class(`${PANEL_CLASSES} flex flex-col overflow-hidden`)
+            .children(...props.servers.map(renderRow)),
+        props.hasConfig &&
           serverCount === 0 &&
-          h.div
-            .class('empty-state panel')
-            .children(
-              iconServer(h),
-              h.h3.children(t('overview.emptyTitle')),
-              h.p.children(t('overview.emptyLine1'), h.br, t('overview.emptyLine2')),
-              h.button
-                .attr('type', 'button')
-                .attr('data-slot', 'button')
-                .attr('data-variant', 'secondary')
-                .attr('data-size', 'xl')
-                .disabled(locked)
-                .class(buttonClasses('secondary', 'xl'))
-                .on('click', OverviewMessage.ClickedBearPreset())
-                .children(t('overview.bearPreset')),
-              h.small.children(t('overview.bearNote')),
-            ),
-        !h.props.hasConfig &&
-          h.props.configErrorCode !== 'KeySetupFailed' &&
-          h.div
-            .class('panel empty-state')
-            .children(
-              iconCode2(h),
-              h.h3.children(t('overview.repairTitle')),
-              h.p.children(t('overview.repairBody')),
-            ),
+          emptyPanel(
+            'server',
+            'overview.emptyTitle',
+            h.p
+              .class('text-[13px] leading-[1.6] text-mac-label-secondary')
+              .children(t('overview.emptyLine1'), h.br, t('overview.emptyLine2')),
+            button(h, 'secondary', 'xl')
+              .disabled(locked)
+              .on('click', OverviewMessage.ClickedBearPreset())
+              .children(t('overview.bearPreset')),
+            h.small.class('text-[11px] text-mac-label-secondary').children(t('overview.bearNote')),
+          ),
+        !props.hasConfig &&
+          props.configErrorCode !== 'KeySetupFailed' &&
+          emptyPanel(
+            'code2',
+            'overview.repairTitle',
+            h.p
+              .class('text-[13px] leading-[1.6] text-mac-label-secondary')
+              .children(t('overview.repairBody')),
+          ),
       ),
     );
   },

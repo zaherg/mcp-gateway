@@ -22,13 +22,11 @@ const withDeadline = <A>(work: () => Promise<A>, error: () => Error) => {
   ]).finally(() => clearTimeout(timer));
 };
 
-const defaultNativeLibraryPath = () => {
-  const candidates = [
+const defaultNativeLibraryPath = () =>
+  [
     resolve(import.meta.dir, '../../.cache/native/login.dylib'),
     resolve(import.meta.dir, '../native/login.dylib'),
-  ];
-  return candidates.find((candidate) => existsSync(candidate));
-};
+  ].find(existsSync);
 
 /**
  * In-process Keychain access via Security.framework FFI when login.dylib is available,

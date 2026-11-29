@@ -13,7 +13,6 @@ export const KeyValueRowSchema = Schema.Struct({
   value: Schema.Redacted(Schema.String),
   secret: Schema.Boolean,
 });
-
 export type KeyValueRow = typeof KeyValueRowSchema.Type;
 
 export const ServerEditorStateSchema = Schema.Struct({
@@ -33,7 +32,6 @@ export const ServerEditorStateSchema = Schema.Struct({
   /** This server's key is in Keychain; carried unchanged until a new key replaces it. */
   tokenRef: Schema.NullOr(Schema.String),
 });
-
 export type ServerEditorState = typeof ServerEditorStateSchema.Type;
 
 export const DocumentSchema = Schema.Struct({
@@ -41,85 +39,64 @@ export const DocumentSchema = Schema.Struct({
   revision: Schema.String,
   dirty: Schema.Boolean,
 });
-
 export type DocumentRedacted = typeof DocumentSchema.Type;
 
-export const isDefaultSecretRow = (key: string, value: string): boolean => {
-  if (!key && !value) return false;
-  if (/\$\{[^}]+\}/.test(value)) return false;
-  return (
-    /^(authorization|x-api-key|api-key)$/i.test(key) ||
-    /(-api-key|token|secret|password|key)$/i.test(key)
-  );
-};
+export const isDefaultSecretRow = (key: string, value: string): boolean =>
+  Boolean(key || value) &&
+  !/\$\{[^}]+\}/.test(value) &&
+  (/^(authorization|x-api-key|api-key)$/i.test(key) ||
+    /(-api-key|token|secret|password|key)$/i.test(key));
 
 export const createKeyValueRow = (
   key = '',
   value = '',
   secret = isDefaultSecretRow(key, value),
   id = 'kv-1',
-): KeyValueRow => ({
-  id,
-  key,
-  value: Redacted.make(value),
-  secret,
-});
+): KeyValueRow => ({ id, key, value: Redacted.make(value), secret });
 
-export const nextKeyValueRowId = (rows: readonly KeyValueRow[]): string => {
-  let max = 0;
-  for (const row of rows) {
-    const match = /^kv-(\d+)$/.exec(row.id);
-    if (match) {
-      const suffix = Number(match[1]);
-      if (suffix > max) max = suffix;
-    }
-  }
-  return `kv-${max + 1}`;
-};
+export const nextKeyValueRowId = (rows: readonly KeyValueRow[]): string =>
+  `kv-${
+    rows.reduce((max, row) => {
+      const m = /^kv-(\d+)$/.exec(row.id);
+      return m ? Math.max(max, Number(m[1])) : max;
+    }, 0) + 1
+  }`;
 
-export const recordToKeyValueRows = (record: Record<string, string> | undefined): KeyValueRow[] => {
-  if (!record) return [];
-  return Object.entries(record).map(([key, value], index) =>
-    createKeyValueRow(key, value, isDefaultSecretRow(key, value), `kv-${index + 1}`),
-  );
-};
+export const recordToKeyValueRows = (record: Record<string, string> | undefined): KeyValueRow[] =>
+  record
+    ? Object.entries(record).map(([key, value], index) =>
+        createKeyValueRow(key, value, isDefaultSecretRow(key, value), `kv-${index + 1}`),
+      )
+    : [];
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-export const keyValueRowsToRecord = (
-  rows: readonly KeyValueRow[],
-  message: string,
-): Record<string, string> => {
+const collectKeyValueRows = (rows: readonly KeyValueRow[]): Record<string, string> | null => {
   const result = Object.create(null) as Record<string, string>;
   for (const row of rows) {
     const key = row.key.trim();
     const rawValue = Redacted.value(row.value);
     if (key.length === 0) {
-      if (rawValue.length > 0) throw new Error(message);
+      if (rawValue.length > 0) return null;
       continue;
     }
-    if (FORBIDDEN_MAP_KEYS.has(key) || Object.hasOwn(result, key)) {
-      throw new Error(message);
-    }
+    if (FORBIDDEN_MAP_KEYS.has(key) || Object.hasOwn(result, key)) return null;
     result[key] = rawValue;
   }
   return { ...result };
 };
 
-export const hasInvalidKeyValueRows = (rows: readonly KeyValueRow[]): boolean => {
-  const seen = new Set<string>();
-  for (const row of rows) {
-    const key = row.key.trim();
-    const rawValue = Redacted.value(row.value);
-    if (key.length === 0) {
-      if (rawValue.length > 0) return true;
-      continue;
-    }
-    if (FORBIDDEN_MAP_KEYS.has(key) || seen.has(key)) return true;
-    seen.add(key);
-  }
-  return false;
+export const keyValueRowsToRecord = (
+  rows: readonly KeyValueRow[],
+  message: string,
+): Record<string, string> => {
+  const record = collectKeyValueRows(rows);
+  if (record === null) throw new Error(message);
+  return record;
 };
+
+export const hasInvalidKeyValueRows = (rows: readonly KeyValueRow[]): boolean =>
+  collectKeyValueRows(rows) === null;
 
 export const rowsToEnvPreview = (rows: readonly KeyValueRow[]): Record<string, string> => {
   const env: Record<string, string> = {};
@@ -130,51 +107,45 @@ export const rowsToEnvPreview = (rows: readonly KeyValueRow[]): Record<string, s
   return env;
 };
 
-const stringMap = (value: unknown): value is Record<string, string> =>
-  isRecord(value) &&
-  !Object.hasOwn(value, '__proto__') &&
-  Object.values(value).every((item) => typeof item === 'string');
+const opt = (value: unknown, check: (v: unknown) => boolean) => value === undefined || check(value);
+const isStr = (v: unknown) => typeof v === 'string';
+const isBool = (v: unknown) => typeof v === 'boolean';
+const optStrArr = (v: unknown) => opt(v, (a) => Array.isArray(a) && a.every(isStr));
+const stringMap = (v: unknown): v is Record<string, string> =>
+  isRecord(v) && !Object.hasOwn(v, '__proto__') && Object.values(v).every(isStr);
 
 const isBackend = (value: unknown): value is StdioServerConfig | HttpServerConfig => {
   if (
     !isRecord(value) ||
-    (value.disabled !== undefined && typeof value.disabled !== 'boolean') ||
-    (value.legacyProtocol !== undefined && typeof value.legacyProtocol !== 'boolean') ||
-    (value.token !== undefined && typeof value.token !== 'string') ||
-    (value.tokenRef !== undefined && typeof value.tokenRef !== 'string')
+    !opt(value.disabled, isBool) ||
+    !opt(value.legacyProtocol, isBool) ||
+    !opt(value.token, isStr) ||
+    !opt(value.tokenRef, isStr)
   ) {
     return false;
   }
-  if ('url' in value) {
-    return (
-      typeof value.url === 'string' && (value.headers === undefined || stringMap(value.headers))
-    );
-  }
-  return (
-    typeof value.command === 'string' &&
-    (value.args === undefined ||
-      (Array.isArray(value.args) && value.args.every((arg) => typeof arg === 'string'))) &&
-    (value.env === undefined || stringMap(value.env)) &&
-    (value.cwd === undefined || typeof value.cwd === 'string')
-  );
+  return 'url' in value
+    ? isStr(value.url) && opt(value.headers, stringMap)
+    : isStr(value.command) &&
+        optStrArr(value.args) &&
+        opt(value.env, stringMap) &&
+        opt(value.cwd, isStr);
 };
 
 const isFormConfig = (value: unknown): value is ConfigFile => {
   if (!isRecord(value) || !isRecord(value.gateway) || !isRecord(value.mcpServers)) return false;
-  const { gateway, mcpServers } = value;
+  const { gateway: g, mcpServers } = value;
   return (
-    typeof gateway.host === 'string' &&
-    typeof gateway.port === 'number' &&
+    isStr(g.host) &&
+    typeof g.port === 'number' &&
     // Exactly one key form; native validation reports which rule failed.
-    (typeof gateway.token === 'string') !== (typeof gateway.tokenRef === 'string') &&
-    (gateway.token === undefined || typeof gateway.token === 'string') &&
-    (gateway.tokenRef === undefined || typeof gateway.tokenRef === 'string') &&
-    (gateway.autoStart === undefined || typeof gateway.autoStart === 'boolean') &&
-    (gateway.launchAtLogin === undefined || typeof gateway.launchAtLogin === 'boolean') &&
-    (gateway.keepAwake === undefined || typeof gateway.keepAwake === 'boolean') &&
-    (gateway.allowedPeers === undefined ||
-      (Array.isArray(gateway.allowedPeers) &&
-        gateway.allowedPeers.every((item) => typeof item === 'string'))) &&
+    isStr(g.token) !== isStr(g.tokenRef) &&
+    opt(g.token, isStr) &&
+    opt(g.tokenRef, isStr) &&
+    opt(g.autoStart, isBool) &&
+    opt(g.launchAtLogin, isBool) &&
+    opt(g.keepAwake, isBool) &&
+    optStrArr(g.allowedPeers) &&
     Object.values(mcpServers).every(isBackend)
   );
 };
@@ -182,8 +153,8 @@ const isFormConfig = (value: unknown): value is ConfigFile => {
 // This guard is for rendering only. Native validation remains authoritative on every save.
 export const formConfig = (text: string, format: ConfigFormat): ConfigFile | null => {
   try {
-    const value = parseConfigDocument(text, format);
     // The parsed document keeps every field, including unknown ones for native rejection.
+    const value = parseConfigDocument(text, format);
     return isFormConfig(value) ? value : null;
   } catch {
     return null;
@@ -227,19 +198,13 @@ export const editorFromServer = (
     token: server.token !== undefined ? Redacted.make(server.token) : null,
     tokenRef: server.tokenRef ?? null,
   };
-  if ('url' in server) {
-    return {
-      ...base,
-      type: 'http',
-      url: server.url,
-      headers: recordToKeyValueRows(server.headers),
-    };
-  }
-  return {
-    ...base,
-    command: server.command,
-    args: [...(server.args ?? [])],
-    env: recordToKeyValueRows(server.env),
-    cwd: server.cwd ?? '',
-  };
+  return 'url' in server
+    ? { ...base, type: 'http', url: server.url, headers: recordToKeyValueRows(server.headers) }
+    : {
+        ...base,
+        command: server.command,
+        args: [...(server.args ?? [])],
+        env: recordToKeyValueRows(server.env),
+        cwd: server.cwd ?? '',
+      };
 };

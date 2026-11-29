@@ -1,25 +1,12 @@
+import type {
+  OverviewServerItem,
+  ServerRowStatus,
+  ServerTestRecord,
+  ServerTestState,
+} from '@mcp-gateway/mainview/effect-overview/OverviewView';
 import type { MessageKey } from '@mcp-gateway/shared/i18n';
 
-export type ServerRowStatus = 'mounted' | 'error' | 'disabled' | 'stopped';
-
-export type ServerTestState = 'testing' | 'passed' | 'failed' | 'cancelled';
-
-export interface ServerTestRecord {
-  readonly name: string;
-  readonly revision: string;
-  readonly state: ServerTestState;
-  readonly message: string;
-}
-
-export interface OverviewServerItem {
-  readonly name: string;
-  readonly transport: 'http' | 'stdio';
-  readonly target: string;
-  readonly disabled: boolean;
-  readonly status: ServerRowStatus;
-  readonly hasLive: boolean;
-  readonly liveError: string | null;
-}
+export type { OverviewServerItem, ServerRowStatus, ServerTestRecord, ServerTestState };
 
 export const SERVER_STATUS: Record<
   ServerRowStatus,
@@ -40,10 +27,8 @@ export const isTestOutdated = (
   running: boolean,
   servers: readonly OverviewServerItem[],
 ): boolean => {
-  if (!test) return false;
-  if (test.state !== 'passed' && test.state !== 'failed') return false;
-  const testedStatus = servers.find((item) => item.name === test.name)?.status;
-  return !(running && testedStatus === 'mounted');
+  if (!test || (test.state !== 'passed' && test.state !== 'failed')) return false;
+  return !(running && servers.find((item) => item.name === test.name)?.status === 'mounted');
 };
 
 export const visibleTestForServer = (

@@ -5,8 +5,14 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createZstdDecompress } from 'node:zlib';
 
+import { isRecord } from '@mcp-gateway/shared/config-document';
 import { appNameFor } from '@mcp-gateway/shared/identity';
 import { STABLE_VERSION_PATTERN } from './build-config';
+
+const HASH_RE = /^[a-z0-9]{1,13}$/;
+const MANIFEST_KEYS = 'schemaVersion identifier channel version hash platform arch'.split(
+  ' ',
+) as readonly (keyof ReturnType<typeof parseManifest>)[];
 
 export const releaseFiles = (identifier: string) => {
   const name = appNameFor(identifier);
@@ -21,45 +27,38 @@ export const releaseFiles = (identifier: string) => {
     },
   };
 };
-const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
-const MAX_MANIFEST_BYTES = 64 * 1024;
-const APPLE_SECRET_ENV_NAMES = ['APPLE_ID', 'APPLE_TEAM_ID', 'APPLE_APP_PASSWORD'] as const;
+
+export const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
+export const MAX_MANIFEST_BYTES = 64 * 1024;
+export const APPLE_SECRET_ENV_NAMES = ['APPLE_ID', 'APPLE_TEAM_ID', 'APPLE_APP_PASSWORD'] as const;
 
 export const watchCancelSignals = (
   reason: string,
   onCancel?: (signal: 'SIGINT' | 'SIGTERM') => void,
 ) => {
   const controller = new AbortController();
-  const handle = (signal: 'SIGINT' | 'SIGTERM') => {
-    if (controller.signal.aborted) return;
-    onCancel?.(signal);
-    process.exitCode = signal === 'SIGTERM' ? 143 : 130;
-    controller.abort(new Error(reason));
-  };
-  const onSigint = () => handle('SIGINT');
-  const onSigterm = () => handle('SIGTERM');
-  process.on('SIGINT', onSigint);
-  process.on('SIGTERM', onSigterm);
+  const listeners = (['SIGINT', 'SIGTERM'] as const).map((signal) => {
+    const fn = () => {
+      if (controller.signal.aborted) return;
+      onCancel?.(signal);
+      process.exitCode = signal === 'SIGTERM' ? 143 : 130;
+      controller.abort(new Error(reason));
+    };
+    process.on(signal, fn);
+    return [signal, fn] as const;
+  });
   return {
     signal: controller.signal,
     dispose: () => {
-      process.removeListener('SIGINT', onSigint);
-      process.removeListener('SIGTERM', onSigterm);
+      for (const [signal, fn] of listeners) process.removeListener(signal, fn);
     },
   };
 };
 
-export const redactSecrets = (
-  text: string,
-  extraSecrets: ReadonlyArray<string | undefined> = [],
-) => {
+export const redactSecrets = (text: string, extra: ReadonlyArray<string | undefined> = []) => {
   let output = text;
-  for (const secret of [
-    ...APPLE_SECRET_ENV_NAMES.map((name) => process.env[name]),
-    ...extraSecrets,
-  ]) {
-    if (secret) output = output.split(secret).join('[redacted]');
-  }
+  for (const s of [...APPLE_SECRET_ENV_NAMES.map((n) => process.env[n]), ...extra])
+    if (s) output = output.split(s).join('[redacted]');
   return output
     .replace(
       /^(Authority|origin)=Developer ID Application:.*$/gm,
@@ -77,63 +76,57 @@ export const redactedUrl = (raw: string) => {
   }
 };
 
-const record = (value: unknown) => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value))
-    throw new Error('Update metadata must be an object.');
-  return value as Record<string, unknown>;
-};
-
-export const verifyEmbeddedMetadata = (
-  text: string,
-  expected: {
-    identifier: string;
-    channel?: string;
-    version?: string;
-    hash?: string;
-    baseUrl?: string;
-  },
-) => {
+export const parseJsonObject = (text: string, invalidJsonMessage: string) => {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
-    throw new Error('Embedded metadata contains invalid JSON.');
+    throw new Error(invalidJsonMessage);
   }
-  const metadata = record(value);
-  const channel = expected.channel ?? 'stable';
+  if (!isRecord(value)) throw new Error('Update metadata must be an object.');
+  return value;
+};
+
+export const assertPlainFile = async (path: string, maxBytes: number, errorMessage: string) => {
+  const info = await lstat(path);
+  if (info.isSymbolicLink() || !info.isFile() || info.size <= 0 || info.size > maxBytes)
+    throw new Error(errorMessage);
+  return info;
+};
+
+export const verifyEmbeddedMetadata = (
+  text: string,
+  exp: { identifier: string; channel?: string; version?: string; hash?: string; baseUrl?: string },
+) => {
+  const m = parseJsonObject(text, 'Embedded metadata contains invalid JSON.');
   if (
-    metadata.identifier !== expected.identifier ||
-    metadata.channel !== channel ||
-    typeof metadata.hash !== 'string' ||
-    !/^[a-z0-9]{1,13}$/.test(metadata.hash) ||
-    (expected.hash !== undefined && metadata.hash !== expected.hash) ||
-    (expected.version !== undefined && metadata.version !== expected.version) ||
-    (expected.baseUrl !== undefined && metadata.baseUrl !== expected.baseUrl)
+    m.identifier !== exp.identifier ||
+    m.channel !== (exp.channel ?? 'stable') ||
+    typeof m.hash !== 'string' ||
+    !HASH_RE.test(m.hash) ||
+    (exp.hash !== undefined && m.hash !== exp.hash) ||
+    (exp.version !== undefined && m.version !== exp.version) ||
+    (exp.baseUrl !== undefined && m.baseUrl !== exp.baseUrl)
   )
     throw new Error('Embedded metadata does not match the expected release identity or manifest.');
 };
 
 const parseManifest = (text: string, identifier: string, version?: string) => {
   const { updates } = releaseFiles(identifier);
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    throw new Error('Update manifest contains invalid JSON.');
-  }
-  const manifest = record(value);
-  const artifact = record(manifest.artifact);
+  const m = parseJsonObject(text, 'Update manifest contains invalid JSON.');
+  if (!isRecord(m.artifact)) throw new Error('Update metadata must be an object.');
+  const { artifact } = m;
   if (
-    manifest.schemaVersion !== 1 ||
-    manifest.identifier !== identifier ||
-    manifest.channel !== 'stable' ||
-    typeof manifest.version !== 'string' ||
-    !STABLE_VERSION_PATTERN.test(manifest.version) ||
-    (version !== undefined && manifest.version !== version) ||
-    typeof manifest.hash !== 'string' ||
-    !/^[a-z0-9]{1,13}$/.test(manifest.hash) ||
-    manifest.platform !== 'macos' ||
-    manifest.arch !== 'arm64' ||
+    m.schemaVersion !== 1 ||
+    m.identifier !== identifier ||
+    m.channel !== 'stable' ||
+    typeof m.version !== 'string' ||
+    !STABLE_VERSION_PATTERN.test(m.version) ||
+    (version !== undefined && m.version !== version) ||
+    typeof m.hash !== 'string' ||
+    !HASH_RE.test(m.hash) ||
+    m.platform !== 'macos' ||
+    m.arch !== 'arm64' ||
     artifact.file !== updates.archive
   )
     throw new Error('Update manifest does not match the app identity, version, or artifact name.');
@@ -141,8 +134,8 @@ const parseManifest = (text: string, identifier: string, version?: string) => {
     schemaVersion: 1,
     identifier,
     channel: 'stable',
-    version: manifest.version,
-    hash: manifest.hash,
+    version: m.version,
+    hash: m.hash,
     platform: 'macos',
     arch: 'arm64',
     artifact: {
@@ -168,31 +161,23 @@ export const readUpdateArtifacts = async (
   signal?: AbortSignal,
 ) => {
   const { updates } = releaseFiles(expected.identifier);
-  for (const file of Object.values(updates)) {
-    const info = await lstat(join(directory, file));
-    const limit = file === updates.archive ? MAX_ARCHIVE_BYTES : MAX_MANIFEST_BYTES;
-    if (info.isSymbolicLink() || !info.isFile() || info.size <= 0 || info.size > limit)
-      throw new Error('Update artifact is missing, unsafe, or exceeds its size limit.');
-  }
-  const manifest = parseManifest(
-    await readFile(join(directory, updates.manifest), 'utf8'),
-    expected.identifier,
-    expected.version,
-  );
-  const integrity = parseManifest(
-    await readFile(join(directory, updates.integrity), 'utf8'),
-    expected.identifier,
-    expected.version,
-  );
-  for (const key of [
-    'schemaVersion',
-    'identifier',
-    'channel',
-    'version',
-    'hash',
-    'platform',
-    'arch',
-  ] as const)
+  for (const file of Object.values(updates))
+    await assertPlainFile(
+      join(directory, file),
+      file === updates.archive ? MAX_ARCHIVE_BYTES : MAX_MANIFEST_BYTES,
+      'Update artifact is missing, unsafe, or exceeds its size limit.',
+    );
+  const readManifest = async (file: string) =>
+    parseManifest(
+      await readFile(join(directory, file), 'utf8'),
+      expected.identifier,
+      expected.version,
+    );
+  const [manifest, integrity] = [
+    await readManifest(updates.manifest),
+    await readManifest(updates.integrity),
+  ];
+  for (const key of MANIFEST_KEYS)
     if (integrity[key] !== manifest[key]) throw new Error(`Update manifests disagree on ${key}.`);
   const { tarSha256, tarSize } = integrity.artifact;
   if (
@@ -209,8 +194,8 @@ export const readUpdateArtifacts = async (
   await pipeline(
     createReadStream(join(directory, updates.archive)),
     createZstdDecompress(),
-    async (chunks) => {
-      for await (const chunk of chunks) {
+    async (cs) => {
+      for await (const chunk of cs) {
         signal?.throwIfAborted();
         size += chunk.length;
         if (size > MAX_ARCHIVE_BYTES)

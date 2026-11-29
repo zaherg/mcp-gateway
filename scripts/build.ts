@@ -8,17 +8,16 @@ import { assertEmptyReleaseOutputs, buildIdentity, releaseOutputEnvironment } fr
 import {
   buildPlan,
   captureCommand,
-  command,
+  ELECTROBUN_CLI,
+  PROJECT_ROOT,
   prepareToolchain,
+  runForeground,
   toolchainEnvironment,
 } from './toolchain';
-import { redactSecrets } from './update-artifacts';
+import { APPLE_SECRET_ENV_NAMES, redactSecrets } from './update-artifacts';
 
-const root = resolve(import.meta.dir, '..');
 const plan = buildPlan(process.argv[2]);
-// The command, not inherited environment, chooses whether an override is allowed.
 const { kind } = plan;
-const testBuild = kind === 'test';
 const identity = buildIdentity({ ...toolchainEnvironment, MCP_GATEWAY_BUILD_KIND: kind });
 const environment = {
   ...(plan.signed
@@ -27,45 +26,30 @@ const environment = {
   MCP_GATEWAY_BUILD_KIND: kind,
   // Only the owned Vite server may opt a build into loading a development URL.
   MCP_GATEWAY_DEV_SERVER_URL: undefined,
-  CLANG_MODULE_CACHE_PATH: resolve(root, '.cache/clang'),
-  SWIFT_MODULECACHE_PATH: resolve(root, '.cache/swift'),
+  CLANG_MODULE_CACHE_PATH: resolve(PROJECT_ROOT, '.cache/clang'),
+  SWIFT_MODULECACHE_PATH: resolve(PROJECT_ROOT, '.cache/swift'),
 };
-// Fail fast before minutes of compilation and signing. signedBuild repeats this check right
-// before Electrobun writes the release outputs; that later check is the one guarding the write.
-if (plan.signed) await assertEmptyReleaseOutputs(root, environment, kind);
+
+if (plan.signed) await assertEmptyReleaseOutputs(PROJECT_ROOT, environment, kind);
 await prepareToolchain(environment);
-await mkdir(resolve(root, '.cache/native'), { recursive: true });
-await command(
+await mkdir(resolve(PROJECT_ROOT, '.cache/native'), { recursive: true });
+
+const FRAMEWORKS = ['Foundation', 'Security', 'ServiceManagement', 'AppKit', 'UserNotifications'];
+await runForeground(
   [
     '/usr/bin/xcrun',
     'clang',
     '-dynamiclib',
     '-fobjc-arc',
     '-mmacosx-version-min=13.0',
-    '-framework',
-    'Foundation',
-    '-framework',
-    'Security',
-    '-framework',
-    'ServiceManagement',
-    '-framework',
-    'AppKit',
-    '-framework',
-    'UserNotifications',
-    'src/native/keychain.m',
-    'src/native/locale.m',
-    'src/native/login.m',
-    'src/native/notifications.m',
-    'src/native/power.m',
-    'src/native/signals.m',
-    'src/native/tray.m',
-    'src/native/window.m',
+    ...FRAMEWORKS.flatMap((f) => ['-framework', f]),
+    'src/native/macos.m',
     '-o',
     '.cache/native/login.dylib',
   ],
   environment,
 );
-await command(
+await runForeground(
   [
     '/usr/bin/xcrun',
     'swiftc',
@@ -77,27 +61,32 @@ await command(
   ],
   environment,
 );
-await command([resolve(root, '.cache/native/icons'), resolve(root, 'assets')], environment);
-
-await command([process.execPath, 'run', 'ui:build'], {
+await runForeground(
+  [resolve(PROJECT_ROOT, '.cache/native/icons'), resolve(PROJECT_ROOT, 'assets')],
+  environment,
+);
+await runForeground([process.execPath, 'run', 'ui:build'], {
   ...environment,
   VITE_APP_NAME: identity.name,
 });
 
-const signedBuild = async () => {
-  const required = ['APPLE_ID', 'APPLE_TEAM_ID', 'APPLE_APP_PASSWORD'] as const;
+const runElectrobun = (extraEnv?: NodeJS.ProcessEnv) =>
+  runForeground(['node', ELECTROBUN_CLI, ...plan.arguments], { ...environment, ...extraEnv });
+
+if (plan.signed) {
   if (identity.notarize)
-    for (const name of required) if (!process.env[name]) throw new Error(`Missing ${name}.`);
-  const identityResult = await captureCommand([
+    for (const name of APPLE_SECRET_ENV_NAMES)
+      if (!process.env[name]) throw new Error(`Missing ${name}.`);
+  const idRes = await captureCommand([
     '/usr/bin/security',
     'find-identity',
     '-v',
     '-p',
     'codesigning',
   ]);
-  if (identityResult.exitCode !== 0) throw new Error('Signing identity inspection failed.');
+  if (idRes.exitCode !== 0) throw new Error('Signing identity inspection failed.');
   const candidates = [
-    ...identityResult.stdout.matchAll(/\b([A-Fa-f0-9]{40}) "(Developer ID Application: [^"]+)"/g),
+    ...idRes.stdout.matchAll(/\b([A-Fa-f0-9]{40}) "(Developer ID Application: [^"]+)"/g),
   ];
   if (candidates.length !== 1)
     throw new Error('Exactly one Developer ID Application identity is required.');
@@ -109,42 +98,24 @@ const signedBuild = async () => {
     ELECTROBUN_APPLEIDPASS: identity.notarize ? process.env.APPLE_APP_PASSWORD : undefined,
     ELECTROBUN_TEAMID: identity.notarize ? process.env.APPLE_TEAM_ID : undefined,
   };
-  await assertEmptyReleaseOutputs(root, environment, kind);
+  await assertEmptyReleaseOutputs(PROJECT_ROOT, environment, kind);
   // Buffer before redaction so a credential split across process chunks cannot leak.
-  const {
-    stdout,
-    stderr,
-    exitCode: exit,
-  } = await captureCommand(
-    ['node', 'node_modules/electrobun/bin/electrobun.cjs', 'build', '--env=stable'],
+  const { stdout, stderr, exitCode } = await captureCommand(
+    ['node', ELECTROBUN_CLI, 'build', '--env=stable'],
     { env, timeoutMs: 1_800_000 },
   );
   const log = redactSecrets(`${stdout}\n${stderr}`, [signingIdentity, candidates[0][1]]);
-  await writeFile(
-    resolve(root, testBuild ? '.cache/build-stable-test.log' : '.cache/build-stable.log'),
-    log,
-    { mode: 0o600 },
-  );
+  const logName = kind === 'test' ? '.cache/build-stable-test.log' : '.cache/build-stable.log';
+  await writeFile(resolve(PROJECT_ROOT, logName), log, { mode: 0o600 });
   console.log(log);
-  if (exit !== 0) throw new Error(`Signed release build failed with exit code ${exit}.`);
-};
-
-if (plan.signed) await signedBuild();
-else if (plan.mode === 'dev') {
-  // Ctrl+C reaches every process in the terminal's group, so no signal handling is needed.
+  if (exitCode !== 0) throw new Error(`Signed release build failed with exit code ${exitCode}.`);
+} else if (plan.mode === 'dev') {
   const server = await createServer({ clearScreen: false });
   try {
     await server.listen();
     server.printUrls();
-    await command(['node', 'node_modules/electrobun/bin/electrobun.cjs', ...plan.arguments], {
-      ...environment,
-      MCP_GATEWAY_DEV_SERVER_URL: server.resolvedUrls?.local[0],
-    });
+    await runElectrobun({ MCP_GATEWAY_DEV_SERVER_URL: server.resolvedUrls?.local[0] });
   } finally {
     await server.close();
   }
-} else
-  await command(
-    ['node', 'node_modules/electrobun/bin/electrobun.cjs', ...plan.arguments],
-    environment,
-  );
+} else await runElectrobun();

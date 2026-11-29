@@ -8,23 +8,18 @@ export { PRODUCTION_IDENTIFIER, TEST_IDENTIFIER };
 export const STABLE_VERSION_PATTERN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 export const PRODUCTION_FEED = 'https://github.com/zaherg/mcp-gateway/releases/latest/download';
 type BuildKind = 'production' | 'test';
+const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
 
 export const validateFeedUrl = (value: string | undefined) => {
   if (
     !value ||
     /\s/.test(value) ||
-    [...value].some(
-      (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-    ) ||
+    [...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) ||
     value.endsWith('/')
   )
     throw new Error('An update feed URL without whitespace or a trailing slash is required.');
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error('Invalid update feed URL.');
-  }
+  const url = URL.parse(value);
+  if (!url) throw new Error('Invalid update feed URL.');
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if (
     (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) ||
@@ -72,15 +67,16 @@ export const assertEmptyReleaseOutputs = async (
   environment: NodeJS.ProcessEnv,
   kind: BuildKind,
 ) => {
-  const paths = [environment.MCP_GATEWAY_BUILD_ROOT, environment.MCP_GATEWAY_ARTIFACTS_DIR];
-  const directories = paths.map((value) => {
+  const opposite = kind === 'test' ? /^(?:build|artifacts)\/v\d/ : /^(?:build|artifacts)\/test-v\d/;
+  const directories = [
+    environment.MCP_GATEWAY_BUILD_ROOT,
+    environment.MCP_GATEWAY_ARTIFACTS_DIR,
+  ].map((value) => {
     if (!value) throw new Error('Release output directories are required.');
     const directory = resolve(root, value);
     const local = relative(root, directory);
     if (!local || isAbsolute(local) || local === '..' || local.startsWith(`..${sep}`))
       throw new Error('Release output directories must stay inside the project.');
-    const opposite =
-      kind === 'test' ? /^(?:build|artifacts)\/v\d/ : /^(?:build|artifacts)\/test-v\d/;
     if (opposite.test(local)) throw new Error('Release output belongs to the other build kind.');
     return directory;
   });
@@ -95,7 +91,7 @@ export const assertEmptyReleaseOutputs = async (
         if (entry.isSymbolicLink() || !entry.isDirectory())
           throw new Error('Release output ancestors must be plain directories.');
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+        if (isEnoent(error)) break;
         throw error;
       }
     }
@@ -105,7 +101,7 @@ export const assertEmptyReleaseOutputs = async (
           'Release output directory is not empty; choose fresh build and artifact paths.',
         );
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (!isEnoent(error)) throw error;
     }
   }
 };

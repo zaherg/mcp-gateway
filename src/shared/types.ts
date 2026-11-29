@@ -1,4 +1,5 @@
-import type { ConfigFormat } from '@mcp-gateway/shared/config-document';
+import type { ConfigFormat, ConfigIssue } from '@mcp-gateway/shared/config-document';
+import type { LanguagePreference, LanguageState } from '@mcp-gateway/shared/i18n';
 
 export const LOG_LIMITS = Object.freeze({
   entries: 500,
@@ -11,6 +12,7 @@ export const LOG_LIMITS = Object.freeze({
 });
 export const LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 export type LogLevel = (typeof LOG_LEVELS)[number];
+export type LogQuery = { after: number };
 export interface LogEntry {
   id: number;
   time: string;
@@ -19,9 +21,6 @@ export interface LogEntry {
   source: 'logger' | 'stderr' | 'controller';
   text: string;
   truncated: boolean;
-}
-export interface LogQuery {
-  after: number;
 }
 export interface LogPage {
   entries: LogEntry[];
@@ -37,88 +36,65 @@ interface GatewaySettings {
   autoStart?: boolean;
   launchAtLogin?: boolean;
   keepAwake?: boolean;
-  /** IPv4 client ranges that replace the selected interface's netmask check. */
   allowedPeers?: string[];
 }
-
-/** A key slot as written in the file: the key itself, or the ID of its Keychain item. */
-export interface KeySlot {
-  token?: string;
-  tokenRef?: string;
-}
-
-/** The resolved configuration: every Keychain reference is replaced by its key. */
+export type KeySlot = { token?: string; tokenRef?: string };
 export interface GatewayConfig {
   gateway: GatewaySettings & { token: string };
   mcpServers: Record<string, StdioServerConfig | HttpServerConfig>;
 }
-
-/** The configuration as written in the file, where the global key may be a Keychain reference. */
 export interface ConfigFile {
   gateway: GatewaySettings & KeySlot;
   mcpServers: Record<string, StdioServerConfig | HttpServerConfig>;
 }
-
 interface ServerBase extends KeySlot {
   disabled?: boolean;
-  /** Also serve session-based MCP (2025-11-25 and earlier) on this endpoint. */
   legacyProtocol?: boolean;
 }
-
 export interface StdioServerConfig extends ServerBase {
   command: string;
   args?: string[];
   env?: Record<string, string>;
   cwd?: string;
 }
-
 export interface HttpServerConfig extends ServerBase {
   url: string;
   headers?: Record<string, string>;
 }
 
-/** How clients reach a listener address. `tailscale` is a tunnel interface in 100.64.0.0/10. */
-export type NetworkKind = 'loopback' | 'lan' | 'tailscale' | 'tunnel';
+export const NETWORK_KINDS = ['loopback', 'lan', 'tailscale', 'tunnel'] as const;
+export type NetworkKind = (typeof NETWORK_KINDS)[number];
+export const SERVER_TYPES = ['stdio', 'http'] as const;
+export const SERVER_STATUSES = ['stopped', 'mounted', 'error', 'disabled'] as const;
+export type InterfaceChoice = { name: string; address: string; netmask: string; kind: NetworkKind };
 
-export interface InterfaceChoice {
-  name: string;
-  address: string;
-  netmask: string;
-  kind: NetworkKind;
-}
-
-export type GatewayErrorCode =
-  | 'InvalidConfig'
-  /** A valid file whose stored key cannot be read; the form stays open so Generate can replace it. */
-  | 'KeyUnavailable'
-  | 'KeySetupFailed'
-  | 'AmbiguousConfig'
-  | 'UnsafeFile'
-  | 'ConfigIO'
-  | 'StaleRevision'
-  | 'ConfigLocked'
-  | 'NetworkPolicy'
-  | 'BackendFailure'
-  | 'ListenerFailure'
-  | 'ShutdownFailure'
-  | 'Cancelled'
-  | 'Closed';
-
-export interface VisibleError {
-  occurrenceId: string;
-  code: GatewayErrorCode;
-  message: string;
-}
-
+export const GATEWAY_ERROR_CODES = [
+  'InvalidConfig',
+  'KeyUnavailable',
+  'KeySetupFailed',
+  'AmbiguousConfig',
+  'UnsafeFile',
+  'ConfigIO',
+  'StaleRevision',
+  'ConfigLocked',
+  'NetworkPolicy',
+  'BackendFailure',
+  'ListenerFailure',
+  'ShutdownFailure',
+  'Cancelled',
+  'Closed',
+] as const;
+export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[number];
+export type VisibleError = { occurrenceId: string; code: GatewayErrorCode; message: string };
 export interface ServerSnapshot {
   name: string;
-  type: 'stdio' | 'http';
+  type: (typeof SERVER_TYPES)[number];
   endpoint: string;
   enabled: boolean;
-  /** Mounted means ingress is available; no backend handshake is implied. */
-  status: 'stopped' | 'mounted' | 'error' | 'disabled';
+  status: (typeof SERVER_STATUSES)[number];
   error: VisibleError | null;
 }
+export type KeyMigration = { gateway: boolean; servers: string[] };
 
 export interface GatewaySnapshot {
   configPath: string;
@@ -128,68 +104,162 @@ export interface GatewaySnapshot {
   revision: string;
   running: boolean;
   interfaces: InterfaceChoice[];
-  /** Kind of the saved listener address; null while it is not assigned or the configuration is invalid. */
   network: NetworkKind | null;
-  /** Slots whose saved key is a literal that can move to Keychain. Names only, never values. */
   keyMigration: KeyMigration;
   servers: ServerSnapshot[];
   configError: VisibleError | null;
   operationalError: VisibleError | null;
 }
 
-export interface KeyMigration {
-  gateway: boolean;
-  servers: string[];
-}
-
 /** Keychain access for gateway keys. There is deliberately no delete. */
 export interface KeyStore {
-  /** Reads every ID within one deadline; fails with fixed text if any is missing or unreadable. */
   get(refs: readonly string[]): Promise<Map<string, string>>;
-  /** Creates or replaces one item; refuses an empty value, which would delete it. */
   set(ref: string, value: string): Promise<void>;
 }
 
-/** One completed handshake through a running endpoint; nothing else is reported. */
-export interface ServerCheckResult {
-  protocolVersion: string;
-}
-
-/** Structured byte and percentage progress for an active update download. */
-export interface UpdateDownloadProgress {
-  percent: number | null;
-  bytesDownloaded: number;
-  totalBytes: number | null;
-}
-
-/** Cancellation ownership captured when an operation was requested. */
-export interface GatewayOperation {
-  readonly signal: AbortSignal;
-}
-
+export type ServerCheckResult = { protocolVersion: string };
+export type GatewayOperation = { readonly signal: AbortSignal };
 export interface GatewayController {
   readLogs(query: LogQuery): LogPage;
   clearLogs(): LogPage;
   recordLocalError(error: unknown): void;
   snapshot(): GatewaySnapshot;
-  /** Capture cancellation ownership before the caller waits on its own queue. */
   operation(): GatewayOperation;
   start(operation?: GatewayOperation): Promise<GatewaySnapshot>;
   stop(): Promise<GatewaySnapshot>;
-  /** One MCP handshake through the saved, mounted endpoint, as a client would send it. */
   testServer(name: string, expectedRevision: string): Promise<ServerCheckResult>;
   saveConfig(
     text: string,
     expectedRevision: string,
     operation?: GatewayOperation,
   ): Promise<GatewaySnapshot>;
-  /** Moves literal keys into new Keychain items and saves their references in their place. */
   migrateKeys(
     slots: KeyMigration,
     expectedRevision: string,
     operation?: GatewayOperation,
   ): Promise<GatewaySnapshot>;
-  /** The configuration the gateway uses, with resolved keys; undefined before one is accepted. */
   activeConfig(): GatewayConfig | undefined;
   close(): Promise<void>;
 }
+
+export type LoginStatus = {
+  occurrenceId?: string;
+  enabled: boolean;
+  supported: boolean;
+  error: string | null;
+};
+export const needsLoginRetry = (status: LoginStatus, wanted: boolean) =>
+  status.supported && (status.error !== null || status.enabled !== wanted);
+
+export type QuitStatus =
+  | { attempt: number; phase: 'idle' | 'pending' | 'ready'; error: null }
+  | { attempt: number; phase: 'failed'; error: string };
+type QuitRequest = { requested: true; status: QuitStatus };
+
+export const UPDATE_PHASES = [
+  'idle',
+  'checking',
+  'available',
+  'downloading',
+  'ready',
+  'restarting',
+  'error',
+] as const;
+export interface UpdateStatus {
+  supported: boolean;
+  automaticUpdates: boolean;
+  installedVersion: string | null;
+  availableVersion: string | null;
+  phase: (typeof UPDATE_PHASES)[number];
+  progressPercent?: number | null;
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
+  error: string | null;
+  checkedAt: string | null;
+}
+
+export const APPEARANCE_PREFERENCES = ['system', 'light', 'dark'] as const;
+export type AppearancePreference = (typeof APPEARANCE_PREFERENCES)[number];
+export const parseAppearancePreference = (value: unknown): AppearancePreference | undefined =>
+  typeof value === 'string' && (APPEARANCE_PREFERENCES as readonly string[]).includes(value)
+    ? (value as AppearancePreference)
+    : undefined;
+
+export interface AppSnapshot {
+  gateway: GatewaySnapshot;
+  login: LoginStatus;
+  update: UpdateStatus;
+  whatsNew: string | null;
+  keyReminder: boolean;
+  language: LanguageState;
+  appearance: AppearancePreference;
+}
+
+export const SOCIAL_LINK_TARGETS = ['docs', 'github', 'x'] as const;
+export type SocialLinkTarget = (typeof SOCIAL_LINK_TARGETS)[number];
+export type AppResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: string; message: string; occurrenceId?: string } };
+
+export const MENU_COMMANDS = [
+  'tab:overview',
+  'tab:logs',
+  'tab:settings',
+  'tab:raw-config',
+  'server:add',
+  'updates:open',
+  'gateway:reload',
+] as const;
+export type MenuCommand = (typeof MENU_COMMANDS)[number];
+
+type Req<R, P = undefined> = { params: P; response: AppResult<R> };
+export type AppRPC = {
+  bun: {
+    requests: {
+      readLogs: Req<LogPage, LogQuery>;
+      clearLogs: Req<LogPage>;
+      snapshot: Req<AppSnapshot>;
+      start: Req<AppSnapshot>;
+      stop: Req<AppSnapshot>;
+      testServer: Req<ServerCheckResult, { name: string; expectedRevision: string }>;
+      saveConfig: Req<AppSnapshot, { text: string; expectedRevision: string }>;
+      migrateKeys: Req<AppSnapshot, KeyMigration & { expectedRevision: string }>;
+      dismissKeyReminder: Req<AppSnapshot>;
+      validateConfig: Req<{ issue: ConfigIssue | null }, { text: string }>;
+      confirmDiscard: Req<boolean>;
+      confirmDeleteServer: Req<boolean, { name: string }>;
+      copyEndpoint: Req<null, { name: string }>;
+      copyClientConfig: Req<null, { name: string }>;
+      openSocialLink: Req<null, { target: SocialLinkTarget }>;
+      revealConfig: Req<null>;
+      openConfigInEditor: Req<null>;
+      importExternalServers: Req<
+        { snapshot: AppSnapshot; importedCount: number },
+        { expectedRevision: string }
+      >;
+      dismissWhatsNew: Req<null>;
+      updatesCheck: Req<UpdateStatus>;
+      updatesInstall: Req<UpdateStatus>;
+      updatesSetAutomatic: Req<UpdateStatus, { automatic: boolean }>;
+      setLanguage: Req<AppSnapshot, { preference: LanguagePreference }>;
+      setAppearance: Req<AppSnapshot, { preference: AppearancePreference }>;
+      updatesRestart: Req<QuitRequest>;
+    };
+    messages: { startWindowDrag: undefined };
+  };
+  webview: {
+    requests: { hasUnsavedRawConfig: { params: undefined; response: boolean } };
+    messages: { snapshotChanged: AppSnapshot; menuCommand: { command: MenuCommand } };
+  };
+};
+
+type Requests = AppRPC['bun']['requests'];
+type Method<R> = R extends { params: infer P; response: infer Res }
+  ? [P] extends [undefined]
+    ? () => Promise<Res>
+    : (params: P) => Promise<Res>
+  : never;
+export type AppClient = { [Name in keyof Requests]: Method<Requests[Name]> } & {
+  onSnapshotChanged?: (listener: (snapshot: AppSnapshot) => void) => () => void;
+  onMenuCommand?: (listener: (command: MenuCommand) => void) => () => void;
+};

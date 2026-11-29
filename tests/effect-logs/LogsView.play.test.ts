@@ -4,8 +4,9 @@ import { assert, describe, it } from '@effect/vitest';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
 
+import { GatewayRpc, type RpcOutcome } from '@mcp-gateway/mainview/effect-app/services';
 import { LogsCommandLayers, LogsView } from '@mcp-gateway/mainview/effect-logs/LogsView';
-import { LogRpcError, LogsDom, LogsRpc } from '@mcp-gateway/mainview/effect-logs/services';
+import { LogsDom } from '@mcp-gateway/mainview/effect-logs/services';
 import { translator } from '@mcp-gateway/shared/i18n';
 import type { LogEntry, LogPage } from '@mcp-gateway/shared/types';
 
@@ -56,68 +57,74 @@ describe('LogsView Play tests', () => {
       let scrollBottomCount = 0;
       const copiedTexts: string[] = [];
 
-      const testRpc = Layer.succeed(LogsRpc, {
+      const testRpc = GatewayRpc.test({
         readLogs: ({ after }) =>
-          Effect.suspend(() => {
+          Effect.suspend((): Effect.Effect<RpcOutcome<LogPage>> => {
             readCalls++;
             if (cleared) {
-              return Effect.succeed<LogPage>({
-                entries: [],
-                cursor: 0,
-                generation: 2,
-                gap: false,
-                hasMore: false,
+              return Effect.succeed({
+                ok: true as const,
+                value: { entries: [], cursor: 0, generation: 2, gap: false, hasMore: false },
               });
             }
             if (readCalls === 1) {
-              return Effect.fail(
-                new LogRpcError({ kind: 'rpc', message: 'LogIO: Log buffer temporarily busy' }),
-              );
+              return Effect.succeed({
+                ok: false as const,
+                error: {
+                  kind: 'rpc' as const,
+                  code: 'LogIO',
+                  message: 'Log buffer temporarily busy',
+                },
+              });
             }
             if (after === 0) {
-              return Effect.succeed<LogPage>({
-                entries: entriesPage1,
-                cursor: 2,
-                generation: 1,
-                gap: true,
-                hasMore: true,
+              return Effect.succeed({
+                ok: true as const,
+                value: {
+                  entries: entriesPage1,
+                  cursor: 2,
+                  generation: 1,
+                  gap: true,
+                  hasMore: true,
+                },
               });
             }
             if (after === 2) {
-              return Effect.succeed<LogPage>({
-                entries: entriesPage2,
-                cursor: 3,
-                generation: 1,
-                gap: false,
-                hasMore: false,
+              return Effect.succeed({
+                ok: true as const,
+                value: {
+                  entries: entriesPage2,
+                  cursor: 3,
+                  generation: 1,
+                  gap: false,
+                  hasMore: false,
+                },
               });
             }
-            return Effect.succeed<LogPage>({
-              entries: [],
-              cursor: 3,
-              generation: 1,
-              gap: false,
-              hasMore: false,
+            return Effect.succeed({
+              ok: true as const,
+              value: { entries: [], cursor: 3, generation: 1, gap: false, hasMore: false },
             });
           }),
         clearLogs: () =>
-          Effect.suspend(() => {
+          Effect.suspend((): Effect.Effect<RpcOutcome<LogPage>> => {
             clearCalls++;
             if (clearMode === 'rpcError') {
-              return Effect.fail(
-                new LogRpcError({ kind: 'rpc', message: 'ClearDenied: Log ring locked' }),
-              );
+              return Effect.succeed({
+                ok: false as const,
+                error: { kind: 'rpc' as const, code: 'ClearDenied', message: 'Log ring locked' },
+              });
             }
             if (clearMode === 'bridgeError') {
-              return Effect.fail(new LogRpcError({ kind: 'bridge', message: 'bridge offline' }));
+              return Effect.succeed({
+                ok: false as const,
+                error: { kind: 'bridge' as const, code: 'BridgeError', message: 'bridge offline' },
+              });
             }
             cleared = true;
-            return Effect.succeed<LogPage>({
-              entries: [],
-              cursor: 0,
-              generation: 2,
-              gap: false,
-              hasMore: false,
+            return Effect.succeed({
+              ok: true as const,
+              value: { entries: [], cursor: 0, generation: 2, gap: false, hasMore: false },
             });
           }),
       });
