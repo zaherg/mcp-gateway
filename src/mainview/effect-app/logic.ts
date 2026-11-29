@@ -221,24 +221,26 @@ export const planServerApply = (
   // An empty custom field is a mistake, not a request to inherit the global key.
   if (rawToken === '') return { ok: false, error: t('app.serverKeyEmpty') };
 
-  let args: string[] | undefined;
-  let env: Record<string, string> | undefined;
-  let headers: Record<string, string> | undefined;
+  let args: string[];
+  let env: Record<string, string>;
   try {
-    if (editor.type === 'stdio') {
-      if (!Array.isArray(editor.args) || !editor.args.every((arg) => typeof arg === 'string'))
-        return { ok: false, error: t('app.argumentsInvalid') };
-      args = [...editor.args];
-      env = keyValueRowsToRecord(editor.env, t('app.environmentInvalid'));
-    } else headers = keyValueRowsToRecord(editor.headers, t('app.headersInvalid'));
+    if (!Array.isArray(editor.args) || !editor.args.every((arg) => typeof arg === 'string'))
+      return { ok: false, error: t('app.argumentsInvalid') };
+    args = [...editor.args];
+    env = keyValueRowsToRecord(editor.env, t('app.environmentInvalid'));
   } catch (failure) {
     return {
       ok: false,
       error: failure instanceof Error ? failure.message : t('app.serverFieldsInvalid'),
     };
   }
-  // Spread last: these keys follow the transport fields in the saved file.
-  const shared = {
+  const servers = { ...config.mcpServers };
+  if (editor.original) delete servers[editor.original];
+  servers[trimmedName] = {
+    command: editor.command,
+    args,
+    env,
+    cwd: editor.cwd || undefined,
     disabled: editor.disabled,
     // Omitted when off, so older versions can still read the file.
     legacyProtocol: editor.legacyProtocol || undefined,
@@ -246,12 +248,6 @@ export const planServerApply = (
     token: rawToken,
     tokenRef: editor.tokenRef ?? undefined,
   };
-  const servers = { ...config.mcpServers };
-  if (editor.original) delete servers[editor.original];
-  servers[trimmedName] =
-    editor.type === 'stdio'
-      ? { command: editor.command, args, env, cwd: editor.cwd || undefined, ...shared }
-      : { url: editor.url, headers, ...shared };
   const rename =
     editor.original && editor.original !== trimmedName
       ? { from: editor.original, to: trimmedName }

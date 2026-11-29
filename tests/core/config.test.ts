@@ -8,8 +8,6 @@ import {
   ConfigStore,
   effectiveServerToken,
   ensureParent,
-  isDisallowedUpstreamUrl,
-  isHttpServer,
   keyRefs,
   parseConfig,
   parseConfigWithSlots,
@@ -20,7 +18,6 @@ import {
   writePrivateTextAtomic,
 } from '@mcp-gateway/core/config';
 import { MAX_CONFIG_BYTES } from '@mcp-gateway/shared/config-document';
-import type { HttpServerConfig } from '@mcp-gateway/shared/types';
 import {
   DEFAULT_TEST_TOKEN,
   expectAsyncGatewayError,
@@ -49,42 +46,12 @@ const makeConfig = (
 
 const { makeTempDir } = registerTempDirLifecycle('bear-mcp-config-');
 
-describe('isDisallowedUpstreamUrl', () => {
-  test('returns true for link-local and unspecified IPv4 and IPv6 addresses', () => {
-    const disallowed = [
-      'http://169.254.169.254/latest/meta-data',
-      'http://169.254.0.1/mcp',
-      'http://0.0.0.0:8080/mcp',
-      'http://0.1.2.3/mcp',
-      'http://[fe80::1]/mcp',
-      'http://[febf::1]/mcp',
-      'http://[::]/mcp',
-    ];
-    for (const raw of disallowed) {
-      expect(isDisallowedUpstreamUrl(new URL(raw))).toBe(true);
-    }
-  });
-
-  test('returns false for loopback, private LAN, and public hostnames', () => {
-    const allowed = [
-      'http://127.0.0.1:8080/mcp',
-      'http://192.168.1.10:8080/mcp',
-      'https://api.example.com/mcp',
-    ];
-    for (const raw of allowed) {
-      expect(isDisallowedUpstreamUrl(new URL(raw))).toBe(false);
-    }
-  });
-});
-
 describe('parseConfig and parseConfigWithSlots', () => {
-  test('parses valid stdio and HTTP configurations in JSON and JSONC with environment expansion', () => {
+  test('parses valid stdio configurations in JSON and JSONC with environment expansion', () => {
     const env = {
       GW_HOST: '127.0.0.1',
       GW_TOKEN,
-      HTTP_TOKEN: SERVER_TOKEN,
-      UPSTREAM_URL: 'https://api.example.com/mcp',
-      API_KEY: 'secret-value-1234',
+      SERVER_TOKEN,
       BIN_PATH: '/usr/local/bin/mcp-server',
       ARG_ONE: '--stdio',
       WORK_DIR: '/var/empty',
@@ -101,14 +68,6 @@ describe('parseConfig and parseConfigWithSlots', () => {
         keepAwake: true,
       },
       mcpServers: {
-        remote_api: {
-          url: envRef('UPSTREAM_URL'),
-          token: envRef('HTTP_TOKEN'),
-          headers: {
-            'X-Custom-Auth': `Bearer ${envRef('API_KEY')}`,
-          },
-          legacyProtocol: true,
-        },
         local_tool: {
           command: envRef('BIN_PATH'),
           args: ['run', envRef('ARG_ONE')],
@@ -116,6 +75,8 @@ describe('parseConfig and parseConfigWithSlots', () => {
           env: {
             APP_MODE: envRef('APP_MODE'),
           },
+          token: envRef('SERVER_TOKEN'),
+          legacyProtocol: true,
           disabled: false,
         },
       },
@@ -128,25 +89,14 @@ describe('parseConfig and parseConfigWithSlots', () => {
     expect(parsed.gateway.autoStart).toBe(true);
     expect(parsed.gateway.keepAwake).toBe(true);
 
-    const httpServer = parsed.mcpServers.remote_api;
-    expect(httpServer).toBeDefined();
-    expect(httpServer && isHttpServer(httpServer)).toBe(true);
-    if (httpServer && isHttpServer(httpServer)) {
-      expect(httpServer.url).toBe('https://api.example.com/mcp');
-      expect(httpServer.token).toBe(SERVER_TOKEN);
-      expect(httpServer.headers).toEqual({ 'x-custom-auth': 'Bearer secret-value-1234' });
-      expect(httpServer.legacyProtocol).toBe(true);
-    }
-
     const stdioServer = parsed.mcpServers.local_tool;
     expect(stdioServer).toBeDefined();
-    expect(stdioServer && isHttpServer(stdioServer)).toBe(false);
-    if (stdioServer && !isHttpServer(stdioServer)) {
-      expect(stdioServer.command).toBe('/usr/local/bin/mcp-server');
-      expect(stdioServer.args).toEqual(['run', '--stdio']);
-      expect(stdioServer.cwd).toBe('/var/empty');
-      expect(stdioServer.env).toEqual({ APP_MODE: 'production' });
-    }
+    expect(stdioServer?.command).toBe('/usr/local/bin/mcp-server');
+    expect(stdioServer?.args).toEqual(['run', '--stdio']);
+    expect(stdioServer?.cwd).toBe('/var/empty');
+    expect(stdioServer?.env).toEqual({ APP_MODE: 'production' });
+    expect(stdioServer?.token).toBe(SERVER_TOKEN);
+    expect(stdioServer?.legacyProtocol).toBe(true);
 
     const jsoncText = `{
       // Gateway settings
@@ -167,6 +117,31 @@ describe('parseConfig and parseConfigWithSlots', () => {
     expect(jsoncParsed.gateway.port).toBe(4001);
     expectGatewayError(
       () => parseConfig(jsoncText, env, 'json'),
+      'InvalidConfig',
+      'Configuration does not match the supported schema.',
+    );
+  });
+
+  test('rejects remote HTTP server entries (url/headers)', () => {
+    expectGatewayError(
+      () => parseConfig(makeConfig({}, { api: { url: 'https://api.example.com/mcp' } }), {}),
+      'InvalidConfig',
+      'Configuration does not match the supported schema.',
+    );
+    expectGatewayError(
+      () =>
+        parseConfig(
+          makeConfig(
+            {},
+            {
+              api: {
+                url: 'https://api.example.com/mcp',
+                headers: { Authorization: 'Bearer secret' },
+              },
+            },
+          ),
+          {},
+        ),
       'InvalidConfig',
       'Configuration does not match the supported schema.',
     );
@@ -413,135 +388,6 @@ describe('parseConfig and parseConfigWithSlots', () => {
     }
   });
 
-  test('enforces HTTP server URL, network policy, and header rules', () => {
-    // Invalid URL syntax.
-    expectGatewayError(
-      () => parseConfig(makeConfig({}, { api: { url: 'not a url' } }), {}),
-      'InvalidConfig',
-      'An upstream URL is invalid.',
-    );
-
-    // Unsupported schemes, userinfo, and fragments.
-    for (const badUrl of [
-      'ftp://example.com/mcp',
-      'file:///etc/passwd',
-      'https://user@example.com/mcp',
-      'https://user:pass@example.com/mcp',
-      'https://example.com/mcp#frag',
-    ]) {
-      expectGatewayError(
-        () => parseConfig(makeConfig({}, { api: { url: badUrl } }), {}),
-        'InvalidConfig',
-        'Upstreams require HTTP(S) URLs without userinfo or fragments.',
-      );
-    }
-
-    // Disallowed link-local / metadata / unspecified upstream URLs throw NetworkPolicy.
-    for (const blockedUrl of [
-      'http://169.254.169.254/latest/meta-data',
-      'http://0.0.0.0:8080/mcp',
-      'http://[fe80::1]/mcp',
-      'http://[::]/mcp',
-    ]) {
-      expectGatewayError(
-        () => parseConfig(makeConfig({}, { api: { url: blockedUrl } }), {}),
-        'NetworkPolicy',
-        'Link-local and cloud metadata upstream addresses are not allowed.',
-      );
-    }
-
-    // Lowercases header names.
-    const ok = parseConfig(
-      makeConfig(
-        {},
-        {
-          api: {
-            url: 'https://api.example.com/mcp',
-            headers: { 'X-API-Key': 'abc', Authorization: 'Bearer xyz' },
-          },
-        },
-      ),
-      {},
-    );
-    const api = ok.mcpServers.api as HttpServerConfig;
-    expect(api.headers).toEqual({ 'x-api-key': 'abc', authorization: 'Bearer xyz' });
-
-    // Duplicate case-insensitive header names rejected.
-    expectGatewayError(
-      () =>
-        parseConfig(
-          makeConfig(
-            {},
-            {
-              api: {
-                url: 'https://api.example.com/mcp',
-                headers: { Authorization: 'Bearer a', authorization: 'Bearer b' },
-              },
-            },
-          ),
-          {},
-        ),
-      'InvalidConfig',
-      'Duplicate upstream header names are not allowed.',
-    );
-
-    // Transport-policy headers rejected.
-    for (const forbidden of [
-      'Host',
-      'Connection',
-      'Content-Length',
-      'Transfer-Encoding',
-      'Upgrade',
-      'Proxy-Authorization',
-      'Proxy-Connection',
-      'Mcp-Session-Id',
-    ]) {
-      expectGatewayError(
-        () =>
-          parseConfig(
-            makeConfig(
-              {},
-              {
-                api: {
-                  url: 'https://api.example.com/mcp',
-                  headers: { [forbidden]: 'value' },
-                },
-              },
-            ),
-            {},
-          ),
-        'InvalidConfig',
-        'An upstream header attempts to override transport policy.',
-      );
-    }
-
-    // Invalid header names and values rejected.
-    expectGatewayError(
-      () =>
-        parseConfig(
-          makeConfig(
-            {},
-            { api: { url: 'https://api.example.com/mcp', headers: { 'Bad Header': 'ok' } } },
-          ),
-          {},
-        ),
-      'InvalidConfig',
-      'An upstream header is invalid.',
-    );
-    expectGatewayError(
-      () =>
-        parseConfig(
-          makeConfig(
-            {},
-            { api: { url: 'https://api.example.com/mcp', headers: { 'X-Test': 'bad\r\nvalue' } } },
-          ),
-          {},
-        ),
-      'InvalidConfig',
-      'An upstream header is invalid.',
-    );
-  });
-
   test('enforces stdio server command, absolute cwd, and env key rules', () => {
     expectGatewayError(
       () => parseConfig(makeConfig({}, { tool: { command: '   ' } }), {}),
@@ -600,15 +446,15 @@ describe('parseConfig and parseConfigWithSlots', () => {
           token: SERVER_TOKEN,
         },
         env_srv: {
-          url: 'https://api.example.com/mcp',
-          token: envRef('HTTP_TOKEN'),
+          command: '/bin/true',
+          token: envRef('SRV_TOKEN'),
         },
       },
     });
 
     const { file, slots } = parseConfigWithSlots(text, {
       GW_TOKEN,
-      HTTP_TOKEN: SERVER_TOKEN,
+      SRV_TOKEN: SERVER_TOKEN,
     });
 
     expect(file.gateway.token).toBe(GW_TOKEN);
@@ -691,16 +537,16 @@ describe('previewConfig', () => {
       length: '[]'.length,
     });
 
-    // Mixed stdio + HTTP server entry points at the server object.
-    const mixedServerObj = '{"command":"/bin/echo","url":"https://api.example.com/mcp"}';
-    const mixedText = `{"gateway":{"host":"127.0.0.1","port":3333,"token":"${GW_TOKEN}"},"mcpServers":{"both":${mixedServerObj}}}`;
-    expect(previewConfig(mixedText, {})).toEqual({
-      message: 'A server entry must use either command fields or URL fields, not both.',
-      offset: mixedText.indexOf(mixedServerObj),
-      length: mixedServerObj.length,
+    // Unknown url property on a server entry points at the unrecognized key.
+    const urlServerObj = '{"command":"/bin/echo","url":"https://api.example.com/mcp"}';
+    const urlText = `{"gateway":{"host":"127.0.0.1","port":3333,"token":"${GW_TOKEN}"},"mcpServers":{"remote":${urlServerObj}}}`;
+    expect(previewConfig(urlText, {})).toEqual({
+      message: 'An unknown property is present; remove or rename it.',
+      offset: urlText.indexOf('"url"'),
+      length: '"url"'.length,
     });
 
-    // Non-object server entry and wrong nested env/headers value.
+    // Non-object server entry and wrong nested env value.
     const badEntryText = `{"gateway":{"host":"127.0.0.1","port":3333,"token":"${GW_TOKEN}"},"mcpServers":{"bad":42}}`;
     expect(previewConfig(badEntryText, {})).toEqual({
       message: 'A server entry must be an object with supported fields.',
@@ -728,7 +574,7 @@ describe('keyRefs, resolveKeys, effectiveServerToken, and serverFingerprint', ()
       gateway: { host: '127.0.0.1', port: 3333, tokenRef: UUID_1 },
       mcpServers: {
         a: { command: '/bin/echo', tokenRef: UUID_2 },
-        b: { url: 'https://api.example.com/mcp', tokenRef: UUID_1 },
+        b: { command: '/bin/cat', tokenRef: UUID_1 },
         c: { command: '/bin/true', token: SERVER_TOKEN },
         d: { command: '/bin/false', tokenRef: UUID_3 },
       },
@@ -741,7 +587,7 @@ describe('keyRefs, resolveKeys, effectiveServerToken, and serverFingerprint', ()
       gateway: { host: '127.0.0.1', port: 3333, tokenRef: UUID_1 },
       mcpServers: {
         ref_srv: { command: '/bin/echo', tokenRef: UUID_2 },
-        lit_srv: { url: 'https://api.example.com/mcp', token: SERVER_TOKEN },
+        lit_srv: { command: '/bin/cat', token: SERVER_TOKEN },
         inherit_srv: { command: '/bin/true' },
       },
     };
@@ -786,30 +632,13 @@ describe('keyRefs, resolveKeys, effectiveServerToken, and serverFingerprint', ()
   test('effectiveServerToken prefers server.token and falls back to gateway.token', () => {
     const gateway = { host: '127.0.0.1', port: 3333, token: GW_TOKEN };
     const withToken = { command: '/bin/echo', token: SERVER_TOKEN };
-    const withoutToken = { url: 'https://api.example.com/mcp' };
+    const withoutToken = { command: '/bin/true' };
 
     expect(effectiveServerToken(gateway, withToken)).toBe(SERVER_TOKEN);
     expect(effectiveServerToken(gateway, withoutToken)).toBe(GW_TOKEN);
   });
 
-  test('serverFingerprint normalizes URL, sorts headers/env keys, and normalizes legacyProtocol', () => {
-    const httpA = {
-      url: 'HTTPS://API.EXAMPLE.COM:443/mcp',
-      headers: { 'x-b': '2', 'x-a': '1' },
-      legacyProtocol: false,
-    };
-    const httpB = {
-      url: 'https://api.example.com/mcp',
-      headers: { 'x-a': '1', 'x-b': '2' },
-    };
-    const httpLegacy = {
-      ...httpB,
-      legacyProtocol: true,
-    };
-
-    expect(serverFingerprint(httpA)).toBe(serverFingerprint(httpB));
-    expect(serverFingerprint(httpA)).not.toBe(serverFingerprint(httpLegacy));
-
+  test('serverFingerprint sorts env keys and normalizes args and legacyProtocol', () => {
     const stdioA = {
       command: '/bin/echo',
       env: { Z_VAR: 'last', A_VAR: 'first' },

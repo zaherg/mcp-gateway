@@ -10,8 +10,7 @@ import {
 
 const mountedBear: OverviewServerItem = {
   name: 'bear',
-  transport: 'http',
-  target: 'http://127.0.0.1:4001/mcp',
+  target: '/Applications/Bear.app/Contents/MacOS/bearcli mcp-server',
   disabled: false,
   status: 'mounted',
   hasLive: true,

@@ -10,7 +10,7 @@ Structured edits rewrite only the values you change; a removed value also takes 
 A key stored in the macOS Keychain appears there only as its `tokenRef`.
 Use it to edit the file directly, or to repair one that structured editing cannot load.
 **Show in Finder** and **Open in External Editor** (in both **Settings → Advanced** and **Authoritative configuration**) let you locate or open the file in another editor; if the file is missing, **Show in Finder** opens the folder instead.
-**Settings → Advanced** and **Authoritative configuration** also provide an importer for Claude Desktop and Cursor server definitions.
+**Settings → Advanced** and **Authoritative configuration** also provide an importer for local stdio server definitions from Claude Desktop and Cursor.
 The section below describes the file itself.
 
 ## The configuration file
@@ -47,10 +47,10 @@ Like the configuration file, `mcp.json.lock` must remain an owner-only regular f
   "gateway": { "host": "127.0.0.1", "port": 8765, "token": "${MCP_GATEWAY_TOKEN}" },
   "mcpServers": {
     "bear": { "command": "/Applications/Bear.app/Contents/MacOS/bearcli", "args": ["mcp-server"] },
-    "shared": { "command": "/path/to/mcp-server", "token": "${SHARED_MCP_TOKEN}" },
-    "remote": {
-      "url": "https://mcp.example.com/mcp",
-      "headers": { "Authorization": "Bearer ${UPSTREAM_TOKEN}" },
+    "shared": {
+      "command": "/path/to/mcp-server",
+      "env": { "API_KEY": "${API_KEY}" },
+      "token": "${SHARED_MCP_TOKEN}",
       "disabled": true
     }
   }
@@ -74,10 +74,8 @@ The port must be between 1 and 65535.
 `${NAME}` reads a variable from the app's environment, not from your shell startup files.
 A missing variable is an error.
 
-Stdio servers accept `command`, `args`, `env`, `cwd`, `token` or `tokenRef`, `legacyProtocol` and `disabled`.
+Servers are local stdio executables and accept `command`, `args`, `env`, `cwd`, `token` or `tokenRef`, `legacyProtocol` and `disabled`.
 Dangerous loader and runtime keys (`NODE_OPTIONS`, `BUN_OPTIONS`, `DYLD_*`, `LD_*`) are rejected in `env`.
-HTTP servers accept `url`, `headers`, `token` or `tokenRef`, `legacyProtocol` and `disabled`.
-HTTP `url` values pointing to link-local or cloud metadata addresses (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`, or IPv4-mapped IPv6 equivalents) are rejected.
 
 `token` is optional on a server.
 Without it, the server accepts the global `gateway.token`.
@@ -100,7 +98,7 @@ If Keychain cannot store or verify the key, no configuration file is created; un
 
 An upgrade leaves existing files and keys unchanged.
 You can move the global key and each server's own key to Keychain without rotating them.
-Upstream `headers` values and `env` values always stay in the file.
+Server `env` values always stay in the file.
 
 To move them, choose **Review keys** in the Overview reminder or **Move keys to Keychain** in **Settings → Security**.
 Save or reset any unsaved edits in **Authoritative configuration** first.

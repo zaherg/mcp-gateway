@@ -112,8 +112,7 @@ const BASE_CONFIG: GatewayConfig = {
       token: SERVER_TOKEN,
     },
     beta: {
-      url: 'https://upstream.example.com/mcp',
-      headers: { 'X-Upstream-Secret': 'do-not-leak' },
+      command: '/usr/bin/true',
     },
   },
 };
@@ -166,9 +165,8 @@ type HarnessOpts = Partial<{
 const createServiceHarness = (options: HarnessOpts = {}) => {
   const activeConfig =
     'activeConfig' in options ? options.activeConfig : structuredClone(BASE_CONFIG);
-  const mkServer = (name: string, type: 'stdio' | 'http') => ({
+  const mkServer = (name: string) => ({
     name,
-    type,
     endpoint: `http://127.0.0.1:3333/mcp/${name}`,
     enabled: true,
     status: 'mounted' as const,
@@ -185,7 +183,7 @@ const createServiceHarness = (options: HarnessOpts = {}) => {
       interfaces: [{ name: 'lo0', address: '127.0.0.1', netmask: '255.0.0.0', kind: 'loopback' }],
       network: 'loopback',
       keyMigration: options.keyMigration ?? { gateway: false, servers: [] },
-      servers: [mkServer('alpha', 'stdio'), mkServer('beta', 'http')],
+      servers: [mkServer('alpha'), mkServer('beta')],
       configError: options.configError ?? null,
       operationalError: null,
     } as GatewaySnapshot,
@@ -664,7 +662,6 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
     expect((await h.copyClientConfig({ name: 'beta' })).ok).toBe(true);
     const call2 = copyText.mock.calls[2]?.[0] ?? '';
     expect(JSON.parse(call2)).toEqual(expectedClient('beta', GATEWAY_TOKEN));
-    expect(call2).not.toContain('X-Upstream-Secret');
 
     state.snapshot = {
       ...state.snapshot,
@@ -788,18 +785,18 @@ describe('AppService — importExternalServers security filtering & deduplicatio
 
     const { service, controller } = createServiceHarness();
     const res = await service.handlers.importExternalServers({ expectedRevision: VALID_REVISION });
-    expect(res.ok && res.value.importedCount).toBe(3);
+    expect(res.ok && res.value.importedCount).toBe(2);
     expect(controller.saveConfig).toHaveBeenCalledTimes(1);
 
     const saved = JSON.parse(controller.saveConfig.mock.calls[0]?.[0] ?? '{}') as GatewayConfig;
-    const expectedKeys = ['alpha', 'beta', 'good_http', 'good_stdio', 'shared_name'];
+    const expectedKeys = ['alpha', 'beta', 'good_stdio', 'shared_name'];
     expect(Object.keys(saved.mcpServers).sort()).toEqual(expectedKeys);
     expect(saved.mcpServers.good_stdio).toEqual(goodStdio);
-    expect(saved.mcpServers.good_http).toEqual(goodHttp);
+    expect(saved.mcpServers.good_http).toBeUndefined();
     expect(saved.mcpServers.shared_name).toEqual({ command: '/usr/bin/from-claude' });
   });
 
-  test('skips symlinked/oversized/non-UTF-8/malformed files, enforces 64-server cap, skips empty saves, and filters port-80 self-proxy loops', async () => {
+  test('skips symlinked/oversized/non-UTF-8/malformed files, enforces 64-server cap, skips empty saves, and skips remote HTTP entries', async () => {
     const { fakeHome, claudePath, cursorPath } = await setupFakeHome();
     const realTarget = join(fakeHome, 'real-claude.json');
     await writeServers(realTarget, { from_symlink: { command: '/usr/bin/true' } });

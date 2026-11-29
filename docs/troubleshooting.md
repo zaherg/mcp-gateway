@@ -67,8 +67,6 @@ See [Commands that work in Terminal but not in the app](servers.md#commands-that
   Otherwise read the server's last entries in **Logs**.
 - "The server does not support MCP 2026-07-28."
   Turn on **Allow session-based clients** in the server dialog, submit and test again.
-- "Link-local and cloud metadata upstream addresses are not allowed."
-  Change the HTTP server's **Upstream URL** so it does not target `169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`, or IPv4-mapped IPv6 equivalents.
 - "The gateway refused this Mac" or "The gateway refused the test".
   The gateway's own rules refused the request; see [Status codes](#status-codes).
 
@@ -123,7 +121,6 @@ Common causes:
 - The file is not readable only by you, or it is a symlink.
 - Another running writer holds the advisory `flock` lock on `mcp.json.lock`, or `mcp.json.lock` is not an owner-only regular file (`0600`).
   Quit any other copy of the app, check permissions (`chmod 600`), and retry.
-- An HTTP upstream `url` targets a link-local or cloud metadata address (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`, or an IPv4-mapped IPv6 form).
 - A stdio server's `env` includes a blocked key (`NODE_OPTIONS`, `BUN_OPTIONS`, `DYLD_*`, `LD_*`).
 - A field this version does not accept.
   Earlier releases reject `allowedPeers`, a server `token`, `tokenRef` and `keepAwake`.

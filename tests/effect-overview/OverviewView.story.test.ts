@@ -31,8 +31,7 @@ const defaultProps: typeof OverviewProps.Type = {
   servers: [
     {
       name: 'bear',
-      transport: 'http',
-      target: 'http://127.0.0.1:4001/mcp',
+      target: '/Applications/Bear.app/Contents/MacOS/bearcli mcp-server',
       disabled: false,
       status: 'mounted',
       hasLive: true,
@@ -40,7 +39,6 @@ const defaultProps: typeof OverviewProps.Type = {
     },
     {
       name: 'notes',
-      transport: 'stdio',
       target: 'npx notes-mcp',
       disabled: false,
       status: 'mounted',

@@ -23,16 +23,16 @@ After you close the window, choose **Open MCP Gateway** from the menu-bar icon, 
 1. Open **Overview** and choose **Add server** (or press `Cmd+N`).
 2. Enter a **Server name**.
    It becomes part of the endpoint, as in `/mcp/server-name`.
-3. Choose **Local command (stdio)** for an executable on this Mac, or **Streamable HTTP** for an existing MCP endpoint.
-4. Fill in the fields for that transport.
+3. Enter the executable path in **Command**.
    The command is an executable path only; add each argument as a row under **Arguments (JSON array)** with **Add Argument**.
+4. Optionally add **Environment (JSON object)** rows, a **Working directory**, or a per-server key.
 5. Submit the dialog (**Apply to draft**).
 
 Submitting the server dialog saves the configuration right away and closes the dialog.
 
 If the server list is empty, **Use macOS Bear preset** opens the same dialog already filled in for Bear.
 See [The Bear preset](servers.md#the-bear-preset) for what it fills in.
-You can also import existing servers from Claude Desktop or Cursor from **Settings → Advanced**.
+You can also import existing local stdio servers from Claude Desktop or Cursor from **Settings → Advanced**.
 
 ## Choose who can connect
 
@@ -55,7 +55,7 @@ Each enabled server shows a green status light (hover it to see **Mounted**); [M
 ## Test the server
 
 Choose **Test connection** on the server row.
-The gateway starts the server, or contacts its HTTP upstream, and waits for the MCP handshake a client would send.
+The gateway starts the server and waits for the MCP handshake a client would send.
 A result such as "Server answered through the gateway (MCP 2026-07-28)." means the server works through its endpoint on this Mac.
 If the test fails, the row says what to change; [A server test fails](troubleshooting.md#a-server-test-fails) has examples.
 

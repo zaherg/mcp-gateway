@@ -81,12 +81,12 @@ bun run test
 
 `bun run test` runs the Bun test suite (`bun test`, excluding `tests/effect-*/**`), covering 18 test files across six areas:
 
-- `tests/core/`: stateless `2026-07-28` and session-based MCP adapters, upstream discovery caching, config validation and locking, ingress, `test-server`, controller lifecycle, IPv4/network checks, child process isolation, limits and log redaction.
+- `tests/core/`: stateless `2026-07-28` and session-based MCP adapters, config validation and locking, ingress, `test-server`, controller lifecycle, IPv4/network checks, child process isolation, limits and log redaction.
 - `tests/shared/`: configuration document editing and secret detection, i18n formatting, identity, changelog parsing and RPC schemas.
 - `tests/main/`: `AppService` RPC handlers, updater verification, quit lifecycle, native FFI wrappers and private preference stores.
 - `tests/mainview/`: Effect UI `AppRoot` / `AppView` DOM integration, CodeMirror 6 raw config editing, native `<dialog>` focus restoration, modal arbitration, RPC bridge secret scrubbing and renderer utilities under Happy DOM.
 - `tests/scripts/`: build config, toolchain helpers, release artifact verification and DMG/inventory helpers.
-- `tests/e2e/`: full-stack tests wiring `AppRoot` / `AppView`, `AppService` and `McpGatewayController` to live loopback ports, real stdio MCP servers, real Streamable HTTP upstreams and an in-memory Keychain store.
+- `tests/e2e/`: full-stack tests wiring `AppRoot` / `AppView`, `AppService` and `McpGatewayController` to live loopback ports, real stdio MCP servers and an in-memory Keychain store.
 
 Tests run against temporary folders, loopback ports and mock or in-memory stores; they do not touch your real configuration, Keychain items or external services.
 Run a subset with `bun test tests/<folder>`, such as `bun test tests/core` or `bun test tests/e2e`, or run a single Effect UI file with `bunx vitest run --config vitest.effect.config.ts tests/effect-logs/LogsView.play.test.ts`.

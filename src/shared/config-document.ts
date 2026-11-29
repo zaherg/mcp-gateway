@@ -61,9 +61,6 @@ const hasLiteralSecretValue = (key: string, value: unknown) =>
   (WELL_KNOWN_SECRET_PREFIX_PATTERN.test(value) ||
     (SECRET_KEY_NAME_PATTERN.test(key) && value.trim().length >= 8));
 
-const hasUrlLiteralSecret = (url: unknown) =>
-  isUnexpandedLiteral(url) && URL_SECRET_QUERY_PATTERN.test(url);
-
 const hasArgsLiteralSecret = (args: unknown) => {
   if (!Array.isArray(args)) return false;
   for (let i = 0; i < args.length; i++) {
@@ -102,15 +99,12 @@ export const hasUnmigratedSecretLiterals = (
     if (!isRecord(server)) continue;
     const before = warnings.length;
     if (isLiteralTokenSlot(server)) warnings.push(`${name}.token`);
-    for (const field of ['env', 'headers'] as const) {
-      const map = server[field];
-      if (!isRecord(map)) continue;
-      for (const [key, val] of Object.entries(map)) {
-        if (hasLiteralSecretValue(key, val)) warnings.push(`${name}.${field}.${key}`);
+    if (isRecord(server.env)) {
+      for (const [key, val] of Object.entries(server.env)) {
+        if (hasLiteralSecretValue(key, val)) warnings.push(`${name}.env.${key}`);
       }
     }
     if (hasArgsLiteralSecret(server.args)) warnings.push(`${name}.args`);
-    if (hasUrlLiteralSecret(server.url)) warnings.push(`${name}.url`);
     if (warnings.length > before) servers.push(name);
   }
   return { gateway, servers, warnings };

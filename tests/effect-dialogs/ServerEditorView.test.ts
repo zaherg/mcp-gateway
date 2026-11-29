@@ -37,19 +37,16 @@ const makeProps = (
 });
 
 describe('ServerEditorView', () => {
-  it('redacts secret token, env values, and header values under Schema.encodeSync', () => {
+  it('redacts secret token and env values under Schema.encodeSync', () => {
     const tokenSecret = 'super-secret-custom-token-value-123456';
     const envSecret = 'env-secret-value-999999';
-    const headerSecret = 'Bearer header-secret-token-777777';
 
     const editor: ServerEditorState = {
       ...emptyEditor(),
       name: 'secure-server',
-      type: 'http',
-      url: 'https://example.com/mcp',
+      command: '/usr/local/bin/mcp',
       token: Redacted.make(tokenSecret),
       env: [createKeyValueRow('API_KEY', envSecret)],
-      headers: [createKeyValueRow('Authorization', headerSecret)],
     };
 
     const propsEncoded = JSON.stringify(
@@ -75,7 +72,6 @@ describe('ServerEditorView', () => {
     for (const encoded of [propsEncoded, msgEncoded, eventEncoded]) {
       assert.notInclude(encoded, tokenSecret);
       assert.notInclude(encoded, envSecret);
-      assert.notInclude(encoded, headerSecret);
       assert.include(encoded, '<redacted>');
     }
     assert.notInclude(genKeyEncoded, tokenSecret);
@@ -92,7 +88,6 @@ describe('ServerEditorView', () => {
     const bearEvent = story.current.emitted[0];
     if (bearEvent?._tag === 'ChangedEditor') {
       assert.strictEqual(bearEvent.editor.name, 'bear');
-      assert.strictEqual(bearEvent.editor.type, 'stdio');
       assert.include(bearEvent.editor.command, 'bearcli');
       story.emitted(bearEvent);
     } else {
@@ -127,9 +122,9 @@ describe('ServerEditorView', () => {
       rowsB.map((r) => r.id),
       ['kv-1', 'kv-2'],
     );
-    story.send(ServerEditorMessage.AddedKeyValueRow({ field: 'env' }));
+    story.send(ServerEditorMessage.AddedKeyValueRow());
     story.emitted(ServerEditorEvent.ChangedEditor({ editor: story.model.editor }));
-    story.send(ServerEditorMessage.AddedKeyValueRow({ field: 'env' }));
+    story.send(ServerEditorMessage.AddedKeyValueRow());
     story.emitted(ServerEditorEvent.ChangedEditor({ editor: story.model.editor }));
     assert.deepStrictEqual(
       story.model.editor.env.map((r) => r.id),
@@ -146,35 +141,25 @@ describe('ServerEditorView', () => {
     story.emitted(ServerEditorEvent.Closed());
   });
 
-  it('round-trips stdio and http servers via editorFromServer and keyValueRowsToRecord', () => {
+  it('round-trips stdio servers via editorFromServer and keyValueRowsToRecord', () => {
     const stdioEditor = editorFromServer('local', {
       command: '/usr/local/bin/mcp',
       args: ['--port', '3000'],
       env: { API_KEY: 'secret-val', PLAIN: 'ok' },
       cwd: '/tmp',
+      token: 'a'.repeat(32),
     });
-    assert.strictEqual(stdioEditor.type, 'stdio');
+    assert.strictEqual(stdioEditor.command, '/usr/local/bin/mcp');
     assert.deepStrictEqual(stdioEditor.args, ['--port', '3000']);
     assert.isFalse(hasInvalidKeyValueRows(stdioEditor.env));
     assert.deepStrictEqual(keyValueRowsToRecord(stdioEditor.env, 'invalid'), {
       API_KEY: 'secret-val',
       PLAIN: 'ok',
     });
-
-    const httpEditor = editorFromServer('remote', {
-      url: 'https://example.com/mcp',
-      headers: { Authorization: 'Bearer abc' },
-      token: 'a'.repeat(32),
-    });
-    assert.strictEqual(httpEditor.type, 'http');
-    assert.strictEqual(httpEditor.url, 'https://example.com/mcp');
-    assert.isNotNull(httpEditor.token);
-    if (httpEditor.token) {
-      assert.strictEqual(Redacted.value(httpEditor.token), 'a'.repeat(32));
+    assert.isNotNull(stdioEditor.token);
+    if (stdioEditor.token) {
+      assert.strictEqual(Redacted.value(stdioEditor.token), 'a'.repeat(32));
     }
-    assert.deepStrictEqual(keyValueRowsToRecord(httpEditor.headers, 'invalid'), {
-      Authorization: 'Bearer abc',
-    });
   });
 
   it.effect(
@@ -209,28 +194,27 @@ describe('ServerEditorView', () => {
       }).pipe(Effect.provide(TestHost.layer())),
   );
 
-  it.effect('renders HTTP transport fields and invalid headers error', () =>
+  it.effect('renders invalid environment row error and disables apply', () =>
     Effect.gen(function* () {
       const play = yield* HtmlPlay.make(
         ServerEditorView,
         makeProps({
           editor: {
             ...emptyEditor(),
-            name: 'remote-http',
-            type: 'http',
-            url: 'https://example.com/mcp',
-            headers: [createKeyValueRow('', 'orphan-value')],
+            name: 'local-stdio',
+            command: '/usr/local/bin/mcp',
+            env: [createKeyValueRow('', 'orphan-value')],
           },
         }),
       );
 
-      yield* play.expect(Locator.text(t('editor.url'))).toExist();
-      yield* play.expect(Locator.text(t('app.headersInvalid'))).toExist();
+      yield* play.expect(Locator.text(t('editor.command'))).toExist();
+      yield* play.expect(Locator.text(t('app.environmentInvalid'))).toExist();
       yield* play.expect(HtmlLocator.role('button', { name: t('editor.apply') })).toBeDisabled();
     }).pipe(Effect.provide(TestHost.layer())),
   );
 
-  it('boundedly explores transport switches, row edits, preset click, and auth toggles with deterministic IDs and redaction', () => {
+  it('boundedly explores row edits, preset click, and auth toggles with deterministic IDs and redaction', () => {
     const envSecret = 'editor-env-secret-must-not-leak-12345';
     const tokenSecret = 'editor-token-secret-must-not-leak-67890';
     const generatedSecret = 'editor-generated-secret-must-not-leak-abcde';
@@ -251,13 +235,9 @@ describe('ServerEditorView', () => {
       }),
       {
         messages: [
-          ServerEditorMessage.ChangedTransport({ transport: 'http' }),
-          ServerEditorMessage.ChangedTransport({ transport: 'stdio' }),
           ServerEditorMessage.AddedArg(),
-          ServerEditorMessage.AddedKeyValueRow({ field: 'env' }),
-          ServerEditorMessage.AddedKeyValueRow({ field: 'headers' }),
+          ServerEditorMessage.AddedKeyValueRow(),
           ServerEditorMessage.UpdatedKeyValueRowValue({
-            field: 'env',
             id: 'kv-1',
             value: Redacted.make(envSecret),
           }),
@@ -279,12 +259,10 @@ describe('ServerEditorView', () => {
         ],
         depth: 2,
         invariant: ({ model, emitted }) => {
-          for (const rows of [model.editor.env, model.editor.headers]) {
-            const ids = rows.map((row) => row.id);
-            assert.strictEqual(new Set(ids).size, ids.length);
-            for (const id of ids) {
-              assert.match(id, /^kv-\d+$/);
-            }
+          const ids = model.editor.env.map((row) => row.id);
+          assert.strictEqual(new Set(ids).size, ids.length);
+          for (const id of ids) {
+            assert.match(id, /^kv-\d+$/);
           }
           const serialized = JSON.stringify(encodeModel(model));
           assert.notInclude(serialized, envSecret);

@@ -1,26 +1,24 @@
 # Servers
 
-## Local commands and HTTP servers
+## Local commands
 
-A server is either a local executable that speaks MCP over stdio, or an existing MCP endpoint reached over Streamable HTTP.
-Both kinds produce one endpoint per server, such as `/mcp/bear`.
+A server is a local executable on this Mac that speaks MCP over stdio.
+Each configured server produces its own Streamable HTTP endpoint, such as `/mcp/bear`.
 When the gateway stops a local command, for example on **Stop gateway**, disabling a server or quit, it sends `SIGTERM` to the command's process group once, then `SIGKILL` if the group is still running 5 seconds later.
 The same applies to programs the command started that keep running after the command exits.
 
 The server dialog asks for:
 
 - **Server name**: "Used in /mcp/server-name. Letters, numbers, hyphens and underscores."
-- **Transport**: **Local command (stdio)** or **Streamable HTTP**.
-- **Command** for stdio: "Executable path only. Arguments are passed separately, never through a shell."
-- **Arguments (JSON array)**, **Environment (JSON object)** and **Working directory** ("Optional absolute path.") for stdio.
-- **Upstream URL** ("HTTP(S), without embedded credentials or fragments.") and **Headers (JSON object)** ("String values only. Prefer environment references such as ${API_TOKEN}.") for HTTP.
+- **Command**: "Executable path only. Arguments are passed separately, never through a shell."
+- **Arguments (JSON array)**, **Environment (JSON object)** and **Working directory** ("Optional absolute path.").
 - **Authentication**: **Use global key** or **Use this server's key**.
 - **Allow session-based clients (MCP 2025-11-25 and earlier)** and **Disabled (do not mount this endpoint)**.
 
 The dialog uses structured row editors instead of raw JSON text boxes:
 
 - **Arguments (JSON array)** lists one row per argument; choose **Add Argument** (or press `Return` in an argument input) to add a row and `-` to remove one.
-- **Environment (JSON object)** and **Headers (JSON object)** use key-value tables with **Add Row** and `-`.
+- **Environment (JSON object)** uses a key-value table with **Add Row** and `-`.
   Keys that look like secrets (such as `Authorization`, `X-API-Key`, or names ending in `token`, `secret`, `password` or `key`) are masked automatically unless the value contains an environment reference `${NAME}`, which shows a lock icon; other rows can be masked or revealed with the eye button.
 
 The dialog validates the server name and key-value rows live (flagging duplicate names, invalid names, empty keys, duplicate keys and reserved prototype keys).
@@ -50,9 +48,9 @@ This describes standard macOS behavior for apps opened from Finder or at login; 
 
 ## Importing servers from Claude Desktop or Cursor
 
-From **Settings → Advanced** (**Import Servers from Claude Desktop / Cursor**) or **Authoritative configuration** (**Import from Claude / Cursor**), the app can import server definitions from `~/Library/Application Support/Claude/claude_desktop_config.json` and `~/.cursor/mcp.json`.
+From **Settings → Advanced** (**Import Servers from Claude Desktop / Cursor**) or **Authoritative configuration** (**Import from Claude / Cursor**), the app can import local stdio server definitions from `~/Library/Application Support/Claude/claude_desktop_config.json` and `~/.cursor/mcp.json`.
 
-The importer ignores symlinks and oversized files, skips servers whose names are already configured or invalid, rejects blocked environment keys, disallowed upstream URLs, self-gateway URLs and forbidden headers, and respects the 64-server limit.
+The importer ignores symlinks and oversized files, skips remote HTTP entries and servers whose names are already configured or invalid, rejects blocked environment keys, and respects the 64-server limit.
 Imported servers are saved immediately, and the UI reports how many new servers were added.
 Import is disabled while **Authoritative configuration** has unsaved edits.
 
@@ -76,19 +74,19 @@ Some clients still speak MCP `2025-11-25` and earlier.
 **Allow session-based clients (MCP 2025-11-25 and earlier)** makes an endpoint accept that protocol as well.
 Leave it off when every client supports `2026-07-28`.
 
-Each session runs its own backend process or upstream session, and sessions are limited.
+Each session runs its own backend process, and sessions are limited.
 [Protocol compatibility](clients.md#protocol-compatibility) lists the limits and the error codes.
 
 ## Managing servers
 
 **Overview** lists configured servers in a compact table.
-Each row shows a status light (hover it to read **Mounted**, **Error**, **Disabled** or **Stopped**), the server name, a **STDIO** or **HTTP** badge, the `/mcp/<name>` path and target command or URL.
+Each row shows a status light (hover it to read **Mounted**, **Error**, **Disabled** or **Stopped**), the server name, the `/mcp/<name>` path and target command.
 
 **Mounted** means the endpoint is served, not that the backend handshake succeeded.
 **Test connection** checks the handshake: it sends the request a client would send to the server's endpoint, with the endpoint's key, and shows the result below the row.
 The test needs no unsaved raw edits, a running gateway and a started server.
 With **Allow session-based clients** on, it tests the session-based protocol that most desktop clients use.
-It starts the command, or contacts the HTTP upstream, but calls no tool and changes no setting.
+It starts the command, but calls no tool and changes no setting.
 One test runs at a time, and it stops after 30 seconds.
 When the button is unavailable, the detail line under the row says why.
 The result stays on the row until the configuration changes or the gateway stops.
@@ -110,9 +108,9 @@ The Bear preset allows every Bear tool, including tools that change notes.
 **Fill Bear preset** in the server dialog fills the name `bear`, the command `/Applications/Bear.app/Contents/MacOS/bearcli` and the argument `mcp-server`.
 **Use macOS Bear preset**, shown when no servers are configured, opens the server dialog with the same values filled in.
 
-## Secrets in headers and environment
+## Secrets in environment
 
-`${NAME}` references work in `gateway.host`, `gateway.token`, a server `token`, `url`, `headers` values, `command`, `args`, `cwd` and `env` values.
-Only the gateway keys can move to the macOS Keychain; `headers` and `env` values always stay in the configuration file.
+`${NAME}` references work in `gateway.host`, `gateway.token`, a server `token`, `command`, `args`, `cwd` and `env` values.
+Only the gateway keys can move to the macOS Keychain; `env` values always stay in the configuration file.
 A missing variable fails validation with "A referenced environment variable is not defined."
 See [Environment variables](configuration.md#environment-variables) for where the app reads them.

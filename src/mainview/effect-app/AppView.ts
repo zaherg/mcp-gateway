@@ -955,11 +955,9 @@ export const AppView = Html.component({
                 servers: config
                   ? Object.entries(config.mcpServers).map(([name, server]) => {
                       const live = gateway?.servers.find((item) => item.name === name);
-                      const http = 'url' in server;
                       return {
                         name,
-                        transport: http ? ('http' as const) : ('stdio' as const),
-                        target: http ? server.url : server.command,
+                        target: server.command,
                         disabled: Boolean(server.disabled),
                         status: live?.status ?? (server.disabled ? 'disabled' : 'stopped'),
                         hasLive: live !== undefined,

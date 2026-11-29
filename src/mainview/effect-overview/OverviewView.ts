@@ -38,7 +38,6 @@ export type ServerTestRecord = typeof ServerTestSchema.Type;
 
 export const OverviewServerSchema = S.Struct({
   name: S.String,
-  transport: S.Literals(['http', 'stdio']),
   target: S.String,
   disabled: S.Boolean,
   status: ServerRowStatusSchema,
@@ -352,11 +351,6 @@ export const OverviewView = Html.component({
                 .children(
                   h.span.class('led', state.led).attr('title', t(state.label)),
                   h.strong.class('truncate text-[13px] font-semibold').children(server.name),
-                  h.span
-                    .class(
-                      'shrink-0 rounded-[4px] bg-mac-fill-secondary px-1.5 py-0.5 text-[10px] font-semibold tracking-[0.03em] text-mac-label-secondary',
-                    )
-                    .children(server.transport === 'http' ? 'HTTP' : 'STDIO'),
                   shown !== null &&
                     h.span
                       .attrs({ role: 'status', title: shown.message })

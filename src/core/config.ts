@@ -2,7 +2,6 @@ import { dlopen, FFIType } from 'bun:ffi';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
-import { validateHeaderName, validateHeaderValue } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 
@@ -10,13 +9,7 @@ import { getNodeValue, type JSONPath, type Node } from 'jsonc-parser';
 import * as z from 'zod/v4';
 
 import { failure, GatewayError } from '@mcp-gateway/core/errors';
-import {
-  ipv4Number,
-  isLinkLocalIpv4,
-  isLocalRange,
-  isSharedIpv4,
-  parseIpv4Range,
-} from '@mcp-gateway/core/ipv4';
+import { ipv4Number, isLocalRange, isSharedIpv4, parseIpv4Range } from '@mcp-gateway/core/ipv4';
 import { isBlockedEnvironmentKey } from '@mcp-gateway/core/process';
 import { anyNumber, ownRecord } from '@mcp-gateway/core/schema';
 import {
@@ -33,7 +26,6 @@ import {
 import type {
   ConfigFile,
   GatewayConfig,
-  HttpServerConfig,
   KeySlot,
   StdioServerConfig,
 } from '@mcp-gateway/shared/types';
@@ -46,23 +38,15 @@ const libSystem = dlopen('libSystem.B.dylib', {
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 const AMBIGUOUS_CONFIG = 'Both configuration files exist; keep only one and reopen the app.';
 const StringMap = ownRecord(z.string());
-const sharedServerFields = {
-  disabled: z.boolean().exactOptional(),
-  legacyProtocol: z.boolean().exactOptional(),
-  token: z.string().exactOptional(),
-  tokenRef: z.string().exactOptional(),
-};
 const StdioSchema = z.strictObject({
   command: z.string(),
   args: z.array(z.string()).exactOptional(),
   env: StringMap.exactOptional(),
   cwd: z.string().exactOptional(),
-  ...sharedServerFields,
-});
-const HttpSchema = z.strictObject({
-  url: z.string(),
-  headers: StringMap.exactOptional(),
-  ...sharedServerFields,
+  disabled: z.boolean().exactOptional(),
+  legacyProtocol: z.boolean().exactOptional(),
+  token: z.string().exactOptional(),
+  tokenRef: z.string().exactOptional(),
 });
 const ConfigSchema = z.strictObject({
   gateway: z.strictObject({
@@ -75,25 +59,15 @@ const ConfigSchema = z.strictObject({
     keepAwake: z.boolean().exactOptional(),
     allowedPeers: z.array(z.string()).exactOptional(),
   }),
-  mcpServers: ownRecord(z.union([StdioSchema, HttpSchema])),
+  mcpServers: ownRecord(StdioSchema),
 });
-const KNOWN_SHAPES = [ConfigSchema, ConfigSchema.shape.gateway, StdioSchema, HttpSchema];
+const KNOWN_SHAPES = [ConfigSchema, ConfigSchema.shape.gateway, StdioSchema];
 
-export const BLOCKED_UPSTREAM_HEADER =
-  /^(host|connection|content-length|transfer-encoding|upgrade|proxy-.*|mcp-session-id)$/i;
 export const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function invalid(message = 'Configuration does not match the supported schema.'): never {
   throw failure('InvalidConfig', message);
 }
-
-/** Whether a URL hostname targets link-local (169.254.0.0/16, fe80::/10) or unspecified (0.0.0.0/8). */
-export const isDisallowedUpstreamUrl = (url: URL) => {
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  const v4 = ipv4Number(host);
-  if (v4 !== null) return isLinkLocalIpv4(v4) || (v4 & 0xff000000) >>> 0 === 0;
-  return /^fe[89ab][0-9a-f]:/i.test(host) || host === '::';
-};
 
 const pathExists = (value: unknown, path: JSONPath) => {
   let current = value;
@@ -158,13 +132,7 @@ const structureIssue = (value: unknown) => {
       const path: JSONPath = ['mcpServers', name];
       if (!isRecord(entry))
         return { message: 'A server entry must be an object with supported fields.', path };
-      const http = Object.hasOwn(entry, 'url');
-      if (http && Object.hasOwn(entry, 'command'))
-        return {
-          message: 'A server entry must use either command fields or URL fields, not both.',
-          path,
-        };
-      const sub = (http ? HttpSchema : StdioSchema).safeParse(entry);
+      const sub = StdioSchema.safeParse(entry);
       const subIssue = sub.success ? undefined : preferredIssue(sub.error.issues);
       return subIssue ? describeIssue(subIssue, path, value) : null;
     }
@@ -191,10 +159,6 @@ const expand = (value: string, environment: NodeJS.ProcessEnv) => {
   if (result.includes('\0')) invalid('NUL characters are not allowed.');
   return result;
 };
-
-export const isHttpServer = (
-  server: StdioServerConfig | HttpServerConfig,
-): server is HttpServerConfig => 'url' in server;
 
 const checkSlot = (slot: KeySlot, map: (value: string) => string, message: string) => {
   if (slot.token !== undefined && slot.tokenRef !== undefined)
@@ -239,53 +203,20 @@ const validateConfig = (value: unknown, environment: NodeJS.ProcessEnv): ConfigF
   for (const [name, server] of Object.entries(config.mcpServers)) {
     if (!SAFE_NAME.test(name)) invalid('Server names must be safe URL path segments.');
     checkSlot(server, map, `A server token must contain ${TOKEN_RULE}`);
-    if (isHttpServer(server)) {
-      server.url = map(server.url);
-      const url = URL.parse(server.url);
-      if (!url) invalid('An upstream URL is invalid.');
-      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash)
-        invalid('Upstreams require HTTP(S) URLs without userinfo or fragments.');
-      if (isDisallowedUpstreamUrl(url))
-        throw failure(
-          'NetworkPolicy',
-          'Link-local and cloud metadata upstream addresses are not allowed.',
-        );
-      if (server.headers) {
-        const names = new Set<string>();
-        server.headers = Object.fromEntries(
-          Object.entries(server.headers).map(([header, headerVal]) => {
-            const lower = header.toLowerCase();
-            if (names.has(lower)) invalid('Duplicate upstream header names are not allowed.');
-            names.add(lower);
-            if (BLOCKED_UPSTREAM_HEADER.test(header))
-              invalid('An upstream header attempts to override transport policy.');
-            const expanded = map(headerVal);
-            try {
-              validateHeaderName(header);
-              validateHeaderValue(header, expanded);
-            } catch {
-              invalid('An upstream header is invalid.');
-            }
-            return [lower, expanded];
-          }),
-        );
-      }
-    } else {
-      server.command = map(server.command);
-      if (!server.command.trim()) invalid('A command executable is required.');
-      server.args = server.args?.map(map);
-      if (server.cwd !== undefined) {
-        server.cwd = map(server.cwd);
-        if (!isAbsolute(server.cwd)) invalid('A command working directory must be absolute.');
-      }
-      if (server.env)
-        for (const [key, envVal] of Object.entries(server.env)) {
-          if (!ENV_KEY_PATTERN.test(key)) invalid('A command environment key is invalid.');
-          if (isBlockedEnvironmentKey(key))
-            invalid('A command environment key is not allowed for security reasons.');
-          server.env[key] = map(envVal);
-        }
+    server.command = map(server.command);
+    if (!server.command.trim()) invalid('A command executable is required.');
+    server.args = server.args?.map(map);
+    if (server.cwd !== undefined) {
+      server.cwd = map(server.cwd);
+      if (!isAbsolute(server.cwd)) invalid('A command working directory must be absolute.');
     }
+    if (server.env)
+      for (const [key, envVal] of Object.entries(server.env)) {
+        if (!ENV_KEY_PATTERN.test(key)) invalid('A command environment key is invalid.');
+        if (isBlockedEnvironmentKey(key))
+          invalid('A command environment key is not allowed for security reasons.');
+        server.env[key] = map(envVal);
+      }
   }
   return config;
 };
@@ -371,24 +302,20 @@ export const literalKeySlots = (source: string | Node, format: ConfigFormat = 'j
 
 export const effectiveServerToken = (
   gateway: GatewayConfig['gateway'],
-  server: StdioServerConfig | HttpServerConfig,
+  server: StdioServerConfig,
 ) => server.token ?? gateway.token;
 
-export const serverFingerprint = (server: StdioServerConfig | HttpServerConfig) => {
+export const serverFingerprint = (server: StdioServerConfig) => {
   const sorted = (values: Record<string, string> = {}) =>
     Object.fromEntries(Object.entries(values).sort(([a], [b]) => a.localeCompare(b)));
-  const common = { legacyProtocol: server.legacyProtocol === true, token: server.token };
-  return JSON.stringify(
-    isHttpServer(server)
-      ? { url: new URL(server.url).href, headers: sorted(server.headers), ...common }
-      : {
-          command: server.command,
-          args: server.args ?? [],
-          env: sorted(server.env),
-          cwd: server.cwd,
-          ...common,
-        },
-  );
+  return JSON.stringify({
+    command: server.command,
+    args: server.args ?? [],
+    env: sorted(server.env),
+    cwd: server.cwd,
+    legacyProtocol: server.legacyProtocol === true,
+    token: server.token,
+  });
 };
 
 const newConfigText = (gateway: KeySlot & { port: number }) =>

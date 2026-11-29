@@ -41,30 +41,23 @@ interface GatewaySettings {
 export type KeySlot = { token?: string; tokenRef?: string };
 export interface GatewayConfig {
   gateway: GatewaySettings & { token: string };
-  mcpServers: Record<string, StdioServerConfig | HttpServerConfig>;
+  mcpServers: Record<string, StdioServerConfig>;
 }
 export interface ConfigFile {
   gateway: GatewaySettings & KeySlot;
-  mcpServers: Record<string, StdioServerConfig | HttpServerConfig>;
+  mcpServers: Record<string, StdioServerConfig>;
 }
-interface ServerBase extends KeySlot {
-  disabled?: boolean;
-  legacyProtocol?: boolean;
-}
-export interface StdioServerConfig extends ServerBase {
+export interface StdioServerConfig extends KeySlot {
   command: string;
   args?: string[];
   env?: Record<string, string>;
   cwd?: string;
-}
-export interface HttpServerConfig extends ServerBase {
-  url: string;
-  headers?: Record<string, string>;
+  disabled?: boolean;
+  legacyProtocol?: boolean;
 }
 
 export const NETWORK_KINDS = ['loopback', 'lan', 'tailscale', 'tunnel'] as const;
 export type NetworkKind = (typeof NETWORK_KINDS)[number];
-export const SERVER_TYPES = ['stdio', 'http'] as const;
 export const SERVER_STATUSES = ['stopped', 'mounted', 'error', 'disabled'] as const;
 export type InterfaceChoice = { name: string; address: string; netmask: string; kind: NetworkKind };
 
@@ -88,7 +81,6 @@ export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[number];
 export type VisibleError = { occurrenceId: string; code: GatewayErrorCode; message: string };
 export interface ServerSnapshot {
   name: string;
-  type: (typeof SERVER_TYPES)[number];
   endpoint: string;
   enabled: boolean;
   status: (typeof SERVER_STATUSES)[number];

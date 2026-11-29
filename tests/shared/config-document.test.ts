@@ -128,7 +128,7 @@ describe('hasUnmigratedSecretLiterals', () => {
     }
   });
 
-  test('detects server token, secret-named env/headers, and ignores short or env-expanded values', () => {
+  test('detects server token and secret-named env values, and ignores short or env-expanded values', () => {
     const config = {
       mcpServers: {
         alpha: {
@@ -139,11 +139,6 @@ describe('hasUnmigratedSecretLiterals', () => {
             SHORT_SECRET: '1234567',
             EXPANDED_TOKEN: envRef('MY_TOKEN'),
             BENIGN: 'normal-value-long-enough',
-          },
-          headers: {
-            Authorization: 'custom-auth-value',
-            'X-Secret': 'abcdefgh',
-            'X-Expanded-Key': envRef('HEADER_KEY'),
           },
         },
         clean: {
@@ -156,17 +151,11 @@ describe('hasUnmigratedSecretLiterals', () => {
     expect(hasUnmigratedSecretLiterals(JSON.stringify(config))).toEqual({
       gateway: false,
       servers: ['alpha'],
-      warnings: [
-        'alpha.token',
-        'alpha.env.OPENAI_API_KEY',
-        'alpha.env.password',
-        'alpha.headers.Authorization',
-        'alpha.headers.X-Secret',
-      ],
+      warnings: ['alpha.token', 'alpha.env.OPENAI_API_KEY', 'alpha.env.password'],
     });
   });
 
-  test('detects well-known secret prefixes even under innocuous env and header keys', () => {
+  test('detects well-known secret prefixes even under innocuous env keys', () => {
     const prefixes = [
       'Bearer abcdefgh',
       'Basic abcdefgh',
@@ -185,15 +174,6 @@ describe('hasUnmigratedSecretLiterals', () => {
         gateway: false,
         servers: ['s'],
         warnings: ['s.env.INNOCUOUS'],
-      });
-
-      const headerResult = hasUnmigratedSecretLiterals(
-        JSON.stringify({ mcpServers: { s: { headers: { 'X-Custom': secret } } } }),
-      );
-      expect(headerResult).toEqual({
-        gateway: false,
-        servers: ['s'],
-        warnings: ['s.headers.X-Custom'],
       });
     }
   });
@@ -224,41 +204,15 @@ describe('hasUnmigratedSecretLiterals', () => {
     }
   });
 
-  test('detects URL query secrets and ignores env-referenced query values', () => {
-    for (const url of [
-      'https://example.com/mcp?api_key=secret',
-      'https://example.com/mcp?foo=1&token=secret',
-      'https://example.com/mcp?access_token=secret',
-    ]) {
-      expect(
-        hasUnmigratedSecretLiterals(JSON.stringify({ mcpServers: { remote: { url } } })),
-      ).toEqual({
-        gateway: false,
-        servers: ['remote'],
-        warnings: ['remote.url'],
-      });
-    }
-
-    expect(
-      hasUnmigratedSecretLiterals(
-        JSON.stringify({
-          mcpServers: {
-            remote: { url: `https://example.com/mcp?token=${envRef('ENV_TOKEN')}` },
-            plain: { url: 'https://example.com/mcp?page=2' },
-          },
-        }),
-      ),
-    ).toEqual({ gateway: false, servers: [], warnings: [] });
-  });
-
   test('returns identical results for raw JSONC text and a pre-parsed Node', () => {
     const jsonc = `{
       // gateway section
       "gateway": { "token": "${VALID_TOKEN_32}" },
       "mcpServers": {
         "api": {
-          "url": "https://example.com/mcp?token=literal123",
-          "headers": { "X-Custom": "Bearer abcdefgh", },
+          "command": "/usr/local/bin/mcp",
+          "args": ["--endpoint", "https://example.com/mcp?token=literal123",],
+          "env": { "CUSTOM_AUTH": "Bearer abcdefgh", },
         },
       },
     }`;
@@ -271,7 +225,7 @@ describe('hasUnmigratedSecretLiterals', () => {
     expect(fromText).toEqual({
       gateway: true,
       servers: ['api'],
-      warnings: ['gateway.token', 'api.headers.X-Custom', 'api.url'],
+      warnings: ['gateway.token', 'api.env.CUSTOM_AUTH', 'api.args'],
     });
     expect(fromNode).toEqual(fromText);
   });
@@ -487,9 +441,9 @@ describe('editConfigDocument', () => {
       '  /* Server registry */',
       '  "mcpServers": {',
       '    "docs": {',
-      '      "url": "http://127.0.0.1:4000/mcp",',
-      '      "headers": {',
-      `        "Authorization": "Bearer ${docsRef}"`,
+      '      "command": "/usr/local/bin/docs-v1",',
+      '      "env": {',
+      `        "DOCS_TOKEN": "${docsRef}"`,
       '      }',
       '    }',
       '  }',
@@ -504,9 +458,9 @@ describe('editConfigDocument', () => {
       },
       mcpServers: {
         docs: {
-          url: 'http://127.0.0.1:5000/mcp',
-          headers: {
-            Authorization: `Bearer ${docsRef}`,
+          command: '/usr/local/bin/docs-v2',
+          env: {
+            DOCS_TOKEN: docsRef,
           },
         },
       },
@@ -517,9 +471,9 @@ describe('editConfigDocument', () => {
     expect(edited).toContain('// Gateway settings');
     expect(edited).toContain(`"token": "${gatewayRef}" // kept intact`);
     expect(edited).toContain('/* Server registry */');
-    expect(edited).toContain(`"Authorization": "Bearer ${docsRef}"`);
+    expect(edited).toContain(`"DOCS_TOKEN": "${docsRef}"`);
     expect(edited).toContain('"port": 4040,');
-    expect(edited).toContain('"url": "http://127.0.0.1:5000/mcp",');
+    expect(edited).toContain('"command": "/usr/local/bin/docs-v2",');
   });
 
   test('removes deleted object keys and strips indentation-only lines in both LF and CRLF documents', () => {
@@ -584,7 +538,7 @@ describe('editConfigDocument', () => {
       '  },',
       '  "mcpServers": {',
       '    // alpha comment',
-      '    "alpha": { "url": "http://127.0.0.1:4000/mcp" }',
+      '    "alpha": { "command": "/usr/local/bin/alpha" }',
       '  }',
       '}',
     ].join('\n');
@@ -594,7 +548,7 @@ describe('editConfigDocument', () => {
         nested: 'replaced-primitive',
       },
       mcpServers: {
-        alpha: { url: 'http://127.0.0.1:4000/mcp' },
+        alpha: { command: '/usr/local/bin/alpha' },
         beta: { command: 'node', args: ['server.js'] },
       },
     };
@@ -610,22 +564,22 @@ describe('editConfigDocument', () => {
       '{',
       '  "mcpServers": {',
       '    // first server',
-      '    "first": { "url": "http://127.0.0.1:1/mcp" },',
+      '    "first": { "command": "/usr/local/bin/first" },',
       '    // renamed server comment',
       '    "oldName": {',
-      '      "url": "http://127.0.0.1:2/mcp"',
+      '      "command": "/usr/local/bin/second"',
       '    },',
       '    // third server',
-      '    "third": { "url": "http://127.0.0.1:3/mcp" }',
+      '    "third": { "command": "/usr/local/bin/third" }',
       '  }',
       '}',
     ].join('\n');
 
     const next = {
       mcpServers: {
-        first: { url: 'http://127.0.0.1:1/mcp' },
-        newName: { url: 'http://127.0.0.1:2222/mcp' },
-        third: { url: 'http://127.0.0.1:3/mcp' },
+        first: { command: '/usr/local/bin/first' },
+        newName: { command: '/usr/local/bin/second-renamed' },
+        third: { command: '/usr/local/bin/third' },
       },
     };
 
@@ -643,9 +597,9 @@ describe('editConfigDocument', () => {
 
     const noOpNext = {
       mcpServers: {
-        first: { url: 'http://127.0.0.1:1/mcp' },
-        oldName: { url: 'http://127.0.0.1:2/mcp' },
-        third: { url: 'http://127.0.0.1:3/mcp' },
+        first: { command: '/usr/local/bin/first' },
+        oldName: { command: '/usr/local/bin/second' },
+        third: { command: '/usr/local/bin/third' },
       },
     };
     const noOpRenamed = editConfigDocument(source, noOpNext, 'jsonc', {

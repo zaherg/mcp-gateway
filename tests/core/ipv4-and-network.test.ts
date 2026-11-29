@@ -1,10 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 
-import { failure } from '@mcp-gateway/core/errors';
 import {
   inIpv4Range,
   ipv4Number,
-  isLinkLocalIpv4,
   isLocalIpv4,
   isLocalRange,
   isSharedIpv4,
@@ -13,15 +11,13 @@ import {
 import {
   compileAllowedPeers,
   interfaceChoices,
-  isSelfProxyCancelled,
   peerAllowed,
-  rejectSelfProxy,
   selectInterface,
   validateHostHeader,
   validateOriginHeader,
 } from '@mcp-gateway/core/network';
-import type { GatewayConfig, InterfaceChoice } from '@mcp-gateway/shared/types';
-import { expectAsyncGatewayError, expectGatewayError } from '../helpers/core';
+import type { InterfaceChoice } from '@mcp-gateway/shared/types';
+import { expectGatewayError } from '../helpers/core';
 
 const mustIp = (text: string) => {
   const value = ipv4Number(text);
@@ -34,19 +30,6 @@ const mustRange = (text: string) => {
   if (!range) throw new Error(`Expected valid IPv4 range: ${text}`);
   return range;
 };
-
-const makeConfig = (
-  overrides: Partial<GatewayConfig['gateway']>,
-  mcpServers: GatewayConfig['mcpServers'] = {},
-) => ({
-  gateway: {
-    host: '127.0.0.1',
-    port: 8787,
-    token: 'test-gateway-token-value',
-    ...overrides,
-  },
-  mcpServers,
-});
 
 describe('src/core/ipv4', () => {
   test('ipv4Number converts dotted-quad and IPv4-mapped IPv6 addresses to unsigned 32-bit integers', () => {
@@ -134,19 +117,13 @@ describe('src/core/ipv4', () => {
     }
   });
 
-  test('isSharedIpv4 and isLinkLocalIpv4 match exact RFC 6598 and RFC 3927 boundaries', () => {
+  test('isSharedIpv4 matches exact RFC 6598 boundaries', () => {
     expect(isSharedIpv4(mustIp('100.64.0.0'))).toBe(true);
     expect(isSharedIpv4(mustIp('100.100.50.1'))).toBe(true);
     expect(isSharedIpv4(mustIp('100.127.255.255'))).toBe(true);
     expect(isSharedIpv4(mustIp('100.63.255.255'))).toBe(false);
     expect(isSharedIpv4(mustIp('100.128.0.0'))).toBe(false);
     expect(isSharedIpv4(mustIp('10.0.0.1'))).toBe(false);
-
-    expect(isLinkLocalIpv4(mustIp('169.254.0.0'))).toBe(true);
-    expect(isLinkLocalIpv4(mustIp('169.254.169.254'))).toBe(true);
-    expect(isLinkLocalIpv4(mustIp('169.254.255.255'))).toBe(true);
-    expect(isLinkLocalIpv4(mustIp('169.253.255.255'))).toBe(false);
-    expect(isLinkLocalIpv4(mustIp('169.255.0.0'))).toBe(false);
   });
 
   test('isLocalIpv4 and isLocalRange classify RFC 1918 and 100.64.0.0/10 subnets and reject supernets or public ranges', () => {
@@ -332,95 +309,5 @@ describe('src/core/network', () => {
     expect(validateOriginHeader('null', '127.0.0.1', 8787)).toBe(false);
     expect(validateOriginHeader('https://127.0.0.1:8787', '127.0.0.1', 8787)).toBe(false);
     expect(validateOriginHeader('http://127.0.0.1:8788', '127.0.0.1', 8787)).toBe(false);
-  });
-
-  test('rejectSelfProxy passes for stdio, disabled, and different-port HTTP upstreams', async () => {
-    const config = makeConfig(
-      { host: '127.0.0.1', port: 8787 },
-      {
-        stdioServer: { command: '/bin/echo', args: ['hi'] },
-        disabledSelf: { url: 'http://127.0.0.1:8787/mcp', disabled: true },
-        differentPort: { url: 'http://127.0.0.1:9999/mcp' },
-        defaultHttpPort: { url: 'http://127.0.0.1/mcp' },
-        defaultHttpsPort: { url: 'https://127.0.0.1/mcp' },
-      },
-    );
-
-    await expect(rejectSelfProxy(config)).resolves.toBeUndefined();
-  });
-
-  test('rejectSelfProxy rejects enabled HTTP upstreams pointing back to the gateway listener (including IPv4-mapped IPv6)', async () => {
-    for (const url of [
-      'http://127.0.0.1:8787/mcp',
-      'http://[::ffff:127.0.0.1]:8787/mcp',
-      'http://localhost:8787/mcp',
-      'http://0.0.0.0:8787/mcp',
-      'http://[::]:8787/mcp',
-    ]) {
-      const config = makeConfig({ host: '127.0.0.1', port: 8787 }, { loop: { url } });
-      const err = await expectAsyncGatewayError(
-        () => rejectSelfProxy(config),
-        'NetworkPolicy',
-        'An upstream must not point back to this gateway listener.',
-      );
-      expect(isSelfProxyCancelled(err)).toBe(false);
-    }
-  });
-
-  test('rejectSelfProxy handles pre-aborted signal, mid-lookup signal abort, expired deadline, unparseable URL, and unresolvable DNS', async () => {
-    const stdioOnly = makeConfig({}, { stdio: { command: '/bin/echo' } });
-
-    const aborted = new AbortController();
-    aborted.abort();
-    const cancelledErr = await expectAsyncGatewayError(
-      () => rejectSelfProxy(stdioOnly, { signal: aborted.signal }),
-      'Cancelled',
-    );
-    expect(isSelfProxyCancelled(cancelledErr)).toBe(true);
-    expect(isSelfProxyCancelled(failure('NetworkPolicy', 'other'))).toBe(false);
-    expect(isSelfProxyCancelled(new Error('plain'))).toBe(false);
-    expect(isSelfProxyCancelled(null)).toBe(false);
-
-    await expectAsyncGatewayError(
-      () => rejectSelfProxy(stdioOnly, { deadline: Date.now() - 1 }),
-      'NetworkPolicy',
-      'An upstream address could not be checked before the deadline.',
-    );
-
-    const badUrl = makeConfig({}, { broken: { url: 'not a valid url' } });
-    await expectAsyncGatewayError(
-      () => rejectSelfProxy(badUrl),
-      'NetworkPolicy',
-      'An upstream hostname could not be checked for self-proxy recursion.',
-    );
-
-    // Unresolvable RFC 2606 domain on the gateway's own port fails lookup and throws NetworkPolicy.
-    const unresolvable = makeConfig(
-      { host: '127.0.0.1', port: 8787 },
-      { badDns: { url: 'http://nonexistent.invalid:8787/mcp' } },
-    );
-    await expectAsyncGatewayError(
-      () => rejectSelfProxy(unresolvable),
-      'NetworkPolicy',
-      'An upstream hostname could not be checked for self-proxy recursion.',
-    );
-
-    // Mid-lookup signal abort while DNS lookup is in flight throws Cancelled.
-    const lookupConfig = makeConfig(
-      { host: '127.0.0.1', port: 8787 },
-      { local: { url: 'http://localhost:8787/mcp' } },
-    );
-    const midAbort = new AbortController();
-    const lookupPromise = rejectSelfProxy(lookupConfig, { signal: midAbort.signal });
-    midAbort.abort();
-    const midCancelled = await expectAsyncGatewayError(() => lookupPromise, 'Cancelled');
-    expect(isSelfProxyCancelled(midCancelled)).toBe(true);
-
-    // Lookup deadline reached on an HTTP server requiring DNS check throws NetworkPolicy timeout.
-    await expectAsyncGatewayError(
-      () => rejectSelfProxy(lookupConfig, { deadline: Date.now() }),
-      'NetworkPolicy',
-      'An upstream address could not be checked before the deadline.',
-    );
   });
 });

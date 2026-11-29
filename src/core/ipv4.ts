@@ -46,14 +46,12 @@ const knownRange = (text: string) => {
 };
 
 const SHARED_RANGE = knownRange('100.64.0.0/10');
-const LINK_LOCAL_RANGE = knownRange('169.254.0.0/16');
 const LOCAL_RANGES = [
   ...['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'].map(knownRange),
   SHARED_RANGE,
 ];
 
 export const isSharedIpv4 = (address: number) => inIpv4Range(address, SHARED_RANGE);
-export const isLinkLocalIpv4 = (address: number) => inIpv4Range(address, LINK_LOCAL_RANGE);
 export const isLocalIpv4 = (address: number) =>
   LOCAL_RANGES.some((range) => inIpv4Range(address, range));
 export const isLocalRange = (range: Ipv4Range) =>

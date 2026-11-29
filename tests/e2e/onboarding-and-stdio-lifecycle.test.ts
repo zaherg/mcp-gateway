@@ -111,7 +111,6 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
       expect(view.queryByRole('button', { name: 'Apply to draft' }) === null).toBe(true);
     });
     await view.findByText('alpha-stdio');
-    expect(view.getByText('STDIO')).toBeTruthy();
     expect(view.getByText('/mcp/alpha-stdio')).toBeTruthy();
 
     const savedDiskConfig = JSON.parse(await readFile(app.configPath, 'utf8')) as {

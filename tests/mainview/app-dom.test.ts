@@ -776,10 +776,9 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
       }
     };
 
-    // 1. Plaintext gateway token + stdio & http ServerEditor modes
+    // 1. Plaintext gateway token + stdio ServerEditor mode
     const plainConfig = makeConfigText({
       bear: { command: '/usr/bin/bear', args: ['--mcp'], env: { FOO: 'bar' } },
-      remote: { url: 'https://example.com/mcp', headers: { Authorization: 'Bearer secret' } },
     });
     const plainBundle = createMockAppClient(
       makeSnapshot({ gateway: { configText: plainConfig, revision: DEFAULT_REVISION } }),
@@ -817,19 +816,6 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     );
     expect(plainView.container.querySelector('label[for="server-editor-env"]') === null).toBe(true);
 
-    // Switch to HTTP mode
-    const transportSelect = must(
-      plainView.container.querySelector('#server-editor-transport') as HTMLSelectElement | null,
-      '#server-editor-transport',
-    );
-    fireEvent.change(transportSelect, { target: { value: 'http' } });
-    await waitFor(() => {
-      expect(plainView.container.querySelector('#server-editor-url') !== null).toBe(true);
-    });
-    assertValidLabelsAndDescribedBy(plainView.container);
-    expect(plainView.container.querySelector('label[for="server-editor-headers"]') === null).toBe(
-      true,
-    );
     fireEvent.click(plainView.getByRole('button', { name: t('common.closeDialog') }));
     await waitFor(() => {
       expect(plainView.queryByRole('dialog') === null).toBe(true);

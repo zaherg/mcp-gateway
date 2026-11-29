@@ -10,7 +10,7 @@
 - The signed app keeps a new installation's global key in Keychain.
   If your configuration contains plaintext keys, choose **Move keys to Keychain** so later backups do not contain them.
   Backups and copies made before the move still contain the keys; generate new keys if those may have been exposed.
-  See [Keys in Keychain](configuration.md#keys-in-keychain); upstream `headers` and `env` values stay in the file.
+  See [Keys in Keychain](configuration.md#keys-in-keychain); server `env` values stay in the file.
 - Treat the logs as sensitive.
   Logs automatically redact common tokens, authorization and API key headers, query secrets and configured server secrets, and suppress raw stdio `stderr` output by default, but backend output can still contain note content or other private values.
 - To reach the gateway from outside your LAN, use a Tailscale or WireGuard address.
@@ -45,9 +45,6 @@ Disable a server you do not need with its switch on **Overview** (or **Disabled 
 - The `Host` header must match the configured address and port.
 - If a request has an `Origin` header, it must match the gateway's origin.
 - HTTP `Upgrade` and WebSocket requests are refused (`403` when `Host` or `Origin` is invalid, `405` otherwise), and `Access-Control-Allow-Origin` response headers are stripped.
-- Upstream credentials in `headers` are configured separately from `token`, and client tokens are never passed on.
-- The gateway refuses HTTP redirects on all HTTP upstreams, whether or not custom headers are configured.
-- HTTP upstream URLs pointing to link-local or cloud metadata addresses (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`, and IPv4-mapped IPv6 forms) are rejected.
 - Local stdio commands inherit only a minimal allowlist of parent environment variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TMPDIR`, `TERM`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `__CF_USER_TEXT_ENCODING`, plus `LC_*` and `XDG_*`) overlaid with their configured `env`; dangerous loader and runtime variables (`NODE_OPTIONS`, `BUN_OPTIONS`, `DYLD_*`, `LD_*`) are rejected by validation and stripped.
 - In-app updates verify the v2 update manifest when present and check that the staged app bundle's code signature is valid and its Apple `TeamIdentifier` matches the installed app before restarting.
 - `mcp.json` can start processes, so protect it.
@@ -55,10 +52,10 @@ Disable a server you do not need with its switch on **Overview** (or **Disabled 
 
 The gateway accepts at most 32 HTTP requests at once and 240 new requests per minute.
 At most 16 backend calls can run at once across all servers; extra calls get a capacity error.
-At most 16 backend processes or upstream connections are open at once across all servers.
+At most 16 backend processes can be open at once across all servers.
 A slot is freed when the matching reply arrives or the backend is confirmed closed.
 Cancelling a request may not free its slot right away.
 A session-based client that holds 4 cancelled calls without a reply has its session closed, which frees them.
-Request bodies, backend stdout lines and backend HTTP response bodies are limited to 4 MiB each.
+Request bodies and backend stdout lines are limited to 4 MiB each.
 Successful SSE streams have a 4 MiB limit per event instead.
 Requests and request body reads time out after 30 seconds.

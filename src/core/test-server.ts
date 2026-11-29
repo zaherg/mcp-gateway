@@ -1,10 +1,9 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
 import { MODERN_VERSION } from '@mcp-gateway/core/adapter';
-import { isDisallowedUpstreamUrl, isHttpServer } from '@mcp-gateway/core/config';
 import { failure } from '@mcp-gateway/core/errors';
 import { boundedBackendResponse } from '@mcp-gateway/core/limits';
-import type { HttpServerConfig, LogLevel, StdioServerConfig } from '@mcp-gateway/shared/types';
+import type { LogLevel, StdioServerConfig } from '@mcp-gateway/shared/types';
 
 const CHECK_MS = 30_000;
 const CLEANUP_MS = 2_000;
@@ -45,7 +44,7 @@ const diagnosticSummary = (error: unknown, reply: HandshakeReply, timedOut: bool
 
 const explainFailure = (
   error: unknown,
-  server: StdioServerConfig | HttpServerConfig,
+  server: StdioServerConfig,
   reply: HandshakeReply,
   cancelled: boolean,
   timedOut: boolean,
@@ -68,12 +67,11 @@ const explainFailure = (
       'The server does not support MCP 2026-07-28. Turn on Allow session-based clients, save, and test again.',
     );
   if (code === -32603) {
-    const message = isHttpServer(server)
-      ? 'The upstream server did not answer. Check Upstream URL and Headers. See Logs.'
-      : Bun.which(server.command, {
-            PATH: server.env?.PATH ?? process.env.PATH,
-            cwd: server.cwd,
-          }) === null
+    const message =
+      Bun.which(server.command, {
+        PATH: server.env?.PATH ?? process.env.PATH,
+        cwd: server.cwd,
+      }) === null
         ? 'The gateway could not find the program in Command. Enter its full path (run command -v <name> in Terminal), save, and test again.'
         : "The server stopped before it answered. If Command starts another program, add that program's folder to PATH in Environment, save, and test again. See Logs.";
     return failure('BackendFailure', message);
@@ -91,19 +89,10 @@ export const checkEndpoint = async ({
 }: {
   url: URL;
   token: string;
-  server: StdioServerConfig | HttpServerConfig;
+  server: StdioServerConfig;
   stopped: AbortSignal;
   onDiagnostic?: (level: LogLevel, values: readonly unknown[]) => void;
 }) => {
-  const upstreamUrl = isHttpServer(server) ? URL.parse(server.url) : null;
-  if (isHttpServer(server) && !upstreamUrl)
-    throw failure('InvalidConfig', 'An upstream URL is invalid.');
-  if (isDisallowedUpstreamUrl(url) || (upstreamUrl && isDisallowedUpstreamUrl(upstreamUrl)))
-    throw failure(
-      'NetworkPolicy',
-      'Link-local and cloud metadata upstream addresses are not allowed.',
-    );
-
   const deadline = AbortSignal.timeout(CHECK_MS);
   const lifetime = AbortSignal.any([stopped, deadline]);
   const reply: HandshakeReply = {};

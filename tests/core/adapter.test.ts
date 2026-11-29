@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,21 +11,16 @@ import {
 } from '@mcp-gateway/core/adapter';
 import { GatewayError } from '@mcp-gateway/core/errors';
 import { BACKEND_CAPACITY_ERROR, BackendCalls, ResourceAdmission } from '@mcp-gateway/core/limits';
-import { isRecord } from '@mcp-gateway/shared/config-document';
 import type { StdioServerConfig } from '@mcp-gateway/shared/types';
 import {
-  closeServer,
   createMountHarness,
   encodeBase64Header,
-  listen,
   modernMeta,
   parseSseMessages,
-  readBodyText,
   registerAsyncCleanups,
 } from '../helpers/http-mount';
 
 const GENERIC_BACKEND_SUMMARY = 'A backend operation failed. Open Logs for details.';
-const DISCOVERY_BYTES = 64 * 1024;
 
 const trackCleanup = registerAsyncCleanups();
 
@@ -261,21 +255,6 @@ describe('backendSummary', () => {
     expect(backendSummary(['Child exited: code=null, signal=SIGFAKE'])).toBe(
       GENERIC_BACKEND_SUMMARY,
     );
-  });
-
-  test('classifies HTTP status fields and remote error messages', () => {
-    expect(backendSummary([{ status: 503 }])).toBe(
-      'Backend HTTP request failed (503). Open Logs for details.',
-    );
-    expect(backendSummary([{ code: 502 }])).toBe(
-      'Backend HTTP request failed (502). Open Logs for details.',
-    );
-    expect(backendSummary([new Error('The remote server answered 504')])).toBe(
-      'Backend HTTP request failed (504). Open Logs for details.',
-    );
-    expect(
-      backendSummary([new Error('Streamable HTTP error: Error POSTing to endpoint: 401 details')]),
-    ).toBe('Backend HTTP request failed (401). Open Logs for details.');
   });
 
   test('returns generic fallback for unknown errors, circular objects, and getter traps', () => {
@@ -735,488 +714,56 @@ describe('createMount stateless 2026-07-28 stdio bridging and header validation'
   });
 });
 
-describe('createMount upstream HTTP 2026-07-28 bridging', () => {
-  test('forwards configured server.headers, never forwards inbound Authorization, and returns JSON and SSE responses', async () => {
-    const received: Array<{ method: string; headers: IncomingMessage['headers'] }> = [];
-    const upstream = createServer((req, res) => {
-      void (async () => {
-        const text = await readBodyText(req);
-        const body: unknown = JSON.parse(text);
-        if (!isRecord(body) || typeof body.method !== 'string') {
-          res.writeHead(400).end();
-          return;
-        }
-        received.push({ method: body.method, headers: req.headers });
-        if (body.method === 'server/discover') {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: { supportedVersions: [MODERN_VERSION] },
-            }),
-          );
-          return;
-        }
-        if (body.method === 'tools/list') {
-          const params = isRecord(body.params) ? body.params : undefined;
-          if (params?.cursor === 'sse') {
-            res.writeHead(200, { 'content-type': 'text/event-stream' });
-            res.write(
-              `event: message\ndata: ${JSON.stringify({
-                jsonrpc: '2.0',
-                method: 'notifications/progress',
-                params: { progressToken: 'up-1', progress: 1, total: 1 },
-              })}\n\n`,
-            );
-            res.end(
-              `event: message\ndata: ${JSON.stringify({
-                jsonrpc: '2.0',
-                id: body.id,
-                result: { tools: [{ name: 'streamed_remote_tool' }] },
-              })}\n\n`,
-            );
-            return;
-          }
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: { tools: [{ name: 'remote_echo' }] },
-            }),
-          );
-          return;
-        }
-        res.writeHead(404).end();
-      })().catch(() => res.destroy());
+describe('createMount resource and call capacity enforcement', () => {
+  test('BackendCalls(1) refuses concurrent second call with 429 and JSON-RPC 1001, then releases slot on completion', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bear-mcp-calls-'));
+    trackCleanup(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
     });
-    const upstreamPort = await listen(upstream);
-    trackCleanup(() => closeServer(upstream));
+    const arrivedPath = join(tempDir, 'arrived.marker');
+    const releasePath = join(tempDir, 'release.marker');
+
+    const heldScript = `
+const fs = require("node:fs");
+let buffer = "";
+process.stdin.setEncoding("utf8");
+const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let idx;
+  while ((idx = buffer.indexOf("\\n")) >= 0) {
+    const line = buffer.slice(0, idx).trim();
+    buffer = buffer.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "server/discover") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { supportedVersions: ["2026-07-28"] } });
+    } else if (msg.method === "tools/list") {
+      const arrived = process.env.ARRIVED_PATH;
+      const release = process.env.RELEASE_PATH;
+      if (arrived && release && !fs.existsSync(arrived)) {
+        fs.writeFileSync(arrived, "1");
+        const timer = setInterval(() => {
+          if (fs.existsSync(release)) {
+            clearInterval(timer);
+            write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ok" }] } });
+          }
+        }, 10);
+      } else {
+        write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ok" }] } });
+      }
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
 
     const harness = await createMountHarness({
       server: {
-        url: `http://127.0.0.1:${upstreamPort}/mcp`,
-        headers: {
-          'x-upstream-api-key': 'configured-upstream-secret',
-          'x-tenant': 'blue',
-        },
+        command: process.execPath,
+        args: ['-e', heldScript],
+        env: { ARRIVED_PATH: arrivedPath, RELEASE_PATH: releasePath },
       },
-      trackCleanup,
-    });
-
-    // JSON response from upstream
-    const jsonRes = await harness.post(
-      {
-        jsonrpc: '2.0',
-        id: 'up-json-1',
-        method: 'tools/list',
-        params: { _meta: modernMeta() },
-      },
-      {
-        authorization: 'Bearer gateway-inbound-token-must-not-leak',
-        'mcp-protocol-version': MODERN_VERSION,
-        'mcp-method': 'tools/list',
-      },
-    );
-    expect(jsonRes.status).toBe(200);
-    expect(jsonRes.headers.get('content-type')).toContain('application/json');
-    expect(await jsonRes.json()).toEqual({
-      jsonrpc: '2.0',
-      id: 'up-json-1',
-      result: { tools: [{ name: 'remote_echo' }] },
-    });
-
-    // SSE response from upstream
-    const sseRes = await harness.post(
-      {
-        jsonrpc: '2.0',
-        id: 'up-sse-2',
-        method: 'tools/list',
-        params: { cursor: 'sse', _meta: modernMeta() },
-      },
-      {
-        authorization: 'Bearer another-gateway-token-must-not-leak',
-        'mcp-protocol-version': MODERN_VERSION,
-        'mcp-method': 'tools/list',
-      },
-    );
-    expect(sseRes.status).toBe(200);
-    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
-    expect(parseSseMessages(await sseRes.text())).toEqual([
-      {
-        jsonrpc: '2.0',
-        method: 'notifications/progress',
-        params: { progressToken: 'up-1', progress: 1, total: 1 },
-      },
-      {
-        jsonrpc: '2.0',
-        id: 'up-sse-2',
-        result: { tools: [{ name: 'streamed_remote_tool' }] },
-      },
-    ]);
-
-    await harness.waitForIdle();
-    expect(harness.diagnostics).toEqual([]);
-
-    // 1 cached server/discover + 2 tools/list calls
-    expect(received.map((entry) => entry.method)).toEqual([
-      'server/discover',
-      'tools/list',
-      'tools/list',
-    ]);
-    for (const entry of received) {
-      expect(entry.headers['x-upstream-api-key']).toBe('configured-upstream-secret');
-      expect(entry.headers['x-tenant']).toBe('blue');
-      expect(entry.headers.authorization).toBeUndefined();
-      expect(entry.headers['mcp-protocol-version']).toBe(MODERN_VERSION);
-      expect(entry.headers['mcp-method']).toBe(entry.method);
-    }
-  });
-
-  test('refuses upstream HTTP 302 redirects on both discovery and forwarded calls (redirect: error)', async () => {
-    let redirectTargetHits = 0;
-    let redirectOnDiscover = false;
-
-    const upstream = createServer((req, res) => {
-      void (async () => {
-        if (req.url === '/redirected') {
-          redirectTargetHits++;
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }));
-          return;
-        }
-        const text = await readBodyText(req);
-        const body: unknown = JSON.parse(text);
-        if (!isRecord(body) || typeof body.method !== 'string') {
-          res.writeHead(400).end();
-          return;
-        }
-        if (body.method === 'server/discover' && !redirectOnDiscover) {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: { supportedVersions: [MODERN_VERSION] },
-            }),
-          );
-          return;
-        }
-        res.writeHead(302, { location: `http://127.0.0.1:${upstreamPort}/redirected` });
-        res.end();
-      })().catch(() => res.destroy());
-    });
-    const upstreamPort = await listen(upstream);
-    trackCleanup(() => closeServer(upstream));
-
-    // 1. 302 on forwarded tools/list after modern discovery succeeds
-    const callHarness = await createMountHarness({
-      server: { url: `http://127.0.0.1:${upstreamPort}/mcp` },
-      trackCleanup,
-    });
-    const callRes = await callHarness.post(
-      {
-        jsonrpc: '2.0',
-        id: 'redir-call',
-        method: 'tools/list',
-        params: { _meta: modernMeta() },
-      },
-      {
-        'mcp-protocol-version': MODERN_VERSION,
-        'mcp-method': 'tools/list',
-      },
-    );
-    expect(await callRes.json()).toEqual({
-      jsonrpc: '2.0',
-      id: 'redir-call',
-      error: { code: -32603, message: 'MCP server process failed' },
-    });
-    await callHarness.waitForIdle();
-    expect(redirectTargetHits).toBe(0);
-
-    // 2. 302 during server/discover
-    redirectOnDiscover = true;
-    const discoverHarness = await createMountHarness({
-      server: { url: `http://127.0.0.1:${upstreamPort}/mcp` },
-      trackCleanup,
-    });
-    const discoverRes = await discoverHarness.post(
-      {
-        jsonrpc: '2.0',
-        id: 'redir-discover',
-        method: 'tools/list',
-        params: { _meta: modernMeta() },
-      },
-      {
-        'mcp-protocol-version': MODERN_VERSION,
-        'mcp-method': 'tools/list',
-      },
-    );
-    expect(discoverRes.status).toBe(400);
-    expect(await discoverRes.json()).toEqual({
-      jsonrpc: '2.0',
-      id: 'redir-discover',
-      error: {
-        code: -32600,
-        message: 'Only MCP protocol version 2026-07-28 is supported.',
-      },
-    });
-    await discoverHarness.waitForIdle();
-    expect(redirectTargetHits).toBe(0);
-  });
-});
-
-type DiscoveryFormat = 'json' | 'sse';
-type DiscoveryReply =
-  | 'supported'
-  | 'unsupported'
-  | 'malformed'
-  | 'invalid-utf8'
-  | 'at-limit'
-  | 'oversized'
-  | 'reset-before-headers'
-  | 'reset-mid-body'
-  | 'unavailable';
-
-const writeDiscoveryReply = (
-  res: ServerResponse,
-  id: string | number,
-  reply: DiscoveryReply,
-  format: DiscoveryFormat,
-) => {
-  if (reply === 'reset-before-headers') {
-    res.destroy();
-    return;
-  }
-  const encode = (json: string) => Buffer.from(format === 'sse' ? `data: ${json}\n\n` : json);
-  const result = {
-    jsonrpc: '2.0',
-    id,
-    result: {
-      supportedVersions: reply === 'unsupported' ? ['2025-11-25'] : [MODERN_VERSION],
-      note: '',
-    },
-  };
-  let body = encode(JSON.stringify(result));
-  if (reply === 'malformed') body = encode('{');
-  if (reply === 'invalid-utf8') {
-    result.result.note = 'x';
-    body = encode(JSON.stringify(result));
-    body[body.indexOf('"note":"x"') + '"note":"'.length] = 0xff;
-  }
-  if (reply === 'at-limit' || reply === 'oversized') {
-    result.result.note = ' '.repeat(
-      DISCOVERY_BYTES - body.length + (reply === 'oversized' ? 1 : 0),
-    );
-    body = encode(JSON.stringify(result));
-  }
-  res.writeHead(reply === 'unavailable' ? 503 : 200, {
-    'content-type': format === 'sse' ? 'text/event-stream' : 'application/json',
-    'content-length': body.length,
-  });
-  if (reply === 'reset-mid-body') {
-    res.write(body.subarray(0, body.length - 2));
-    const timer = setTimeout(() => res.destroy(), 50);
-    res.once('close', () => clearTimeout(timer));
-  } else {
-    res.end(body);
-  }
-};
-
-describe('UpstreamDiscovery caching, retry, and 64 KiB boundary', () => {
-  const withDiscoveryFixture = async (
-    reply: DiscoveryReply,
-    format: DiscoveryFormat,
-    check: (fixture: {
-      request: () => Promise<{ status: number; body: unknown }>;
-      recover: () => void;
-      discoveries: () => number;
-      forwarded: () => number;
-    }) => Promise<void>,
-  ) => {
-    let discoveries = 0;
-    let forwarded = 0;
-    let recovered = false;
-
-    const upstream = createServer((req, res) => {
-      void (async () => {
-        const text = await readBodyText(req);
-        const message: unknown = JSON.parse(text);
-        if (
-          !isRecord(message) ||
-          (typeof message.id !== 'string' && typeof message.id !== 'number')
-        )
-          throw new Error('Expected JSON-RPC request with id');
-        if (message.method === 'server/discover') {
-          discoveries++;
-          writeDiscoveryReply(res, message.id, recovered ? 'supported' : reply, format);
-        } else {
-          forwarded++;
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }));
-        }
-      })().catch(() => res.destroy());
-    });
-    const upstreamPort = await listen(upstream);
-    trackCleanup(() => closeServer(upstream));
-
-    const harness = await createMountHarness({
-      server: { url: `http://127.0.0.1:${upstreamPort}/mcp` },
-      trackCleanup,
-    });
-
-    await check({
-      request: async () => {
-        const response = await harness.post(
-          {
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'ping',
-            params: { _meta: modernMeta() },
-          },
-          {
-            'mcp-protocol-version': MODERN_VERSION,
-            'mcp-method': 'ping',
-          },
-        );
-        return { status: response.status, body: await response.json() };
-      },
-      recover: () => {
-        recovered = true;
-      },
-      discoveries: () => discoveries,
-      forwarded: () => forwarded,
-    });
-  };
-
-  for (const [label, reply, format] of [
-    ['reset-before-headers', 'reset-before-headers', 'json'],
-    ['json reset-mid-body', 'reset-mid-body', 'json'],
-    ['sse reset-mid-body', 'reset-mid-body', 'sse'],
-    ['HTTP 503 unavailable', 'unavailable', 'json'],
-  ] as const) {
-    test(`transient failure (${label}) is not negative-cached and retries immediately`, async () => {
-      await withDiscoveryFixture(reply, format, async (fixture) => {
-        const first = await fixture.request();
-        expect(first.status).toBe(400);
-        expect(first.body).toMatchObject({ jsonrpc: '2.0', id: 1, error: { code: -32600 } });
-        expect(fixture.discoveries()).toBe(1);
-        expect(fixture.forwarded()).toBe(0);
-
-        fixture.recover();
-        expect(await fixture.request()).toEqual({
-          status: 200,
-          body: { jsonrpc: '2.0', id: 1, result: {} },
-        });
-        expect(fixture.discoveries()).toBe(2);
-        expect(fixture.forwarded()).toBe(1);
-
-        expect(await fixture.request()).toEqual({
-          status: 200,
-          body: { jsonrpc: '2.0', id: 1, result: {} },
-        });
-        expect(fixture.discoveries()).toBe(2);
-        expect(fixture.forwarded()).toBe(2);
-      });
-    });
-  }
-
-  for (const [label, reply, format] of [
-    ['json unsupported version', 'unsupported', 'json'],
-    ['sse unsupported version', 'unsupported', 'sse'],
-    ['json malformed payload', 'malformed', 'json'],
-    ['sse malformed payload', 'malformed', 'sse'],
-    ['json invalid-utf8 0xff', 'invalid-utf8', 'json'],
-    ['sse invalid-utf8 0xff', 'invalid-utf8', 'sse'],
-    ['json oversized 64 KiB + 1', 'oversized', 'json'],
-    ['sse oversized 64 KiB + 1', 'oversized', 'sse'],
-  ] as const) {
-    test(`protocol/framing failure (${label}) stays refused and negative-cached`, async () => {
-      await withDiscoveryFixture(reply, format, async (fixture) => {
-        const first = await fixture.request();
-        expect(first.status).toBe(400);
-        expect(first.body).toMatchObject({ jsonrpc: '2.0', id: 1, error: { code: -32600 } });
-
-        fixture.recover();
-        const second = await fixture.request();
-        expect(second.status).toBe(400);
-        expect(second.body).toMatchObject({ jsonrpc: '2.0', id: 1, error: { code: -32600 } });
-        expect(fixture.discoveries()).toBe(1);
-        expect(fixture.forwarded()).toBe(0);
-      });
-    });
-  }
-
-  for (const format of ['json', 'sse'] as const) {
-    test(`${format}: valid server/discover reply at exact 64 KiB limit succeeds`, async () => {
-      await withDiscoveryFixture('at-limit', format, async (fixture) => {
-        expect(await fixture.request()).toEqual({
-          status: 200,
-          body: { jsonrpc: '2.0', id: 1, result: {} },
-        });
-        expect(fixture.discoveries()).toBe(1);
-        expect(fixture.forwarded()).toBe(1);
-      });
-    });
-  }
-});
-
-describe('createMount resource and call capacity enforcement', () => {
-  test('BackendCalls(1) refuses concurrent second call with 429 and JSON-RPC 1001, then releases slot on completion', async () => {
-    let holdNext = true;
-    let notifyArrived!: () => void;
-    const firstArrived = new Promise<void>((resolve) => {
-      notifyArrived = resolve;
-    });
-    let releaseFirst!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-
-    const upstream = createServer((req, res) => {
-      void (async () => {
-        const text = await readBodyText(req);
-        const body: unknown = JSON.parse(text);
-        if (!isRecord(body) || typeof body.method !== 'string') {
-          res.writeHead(400).end();
-          return;
-        }
-        if (body.method === 'server/discover') {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: { supportedVersions: [MODERN_VERSION] },
-            }),
-          );
-          return;
-        }
-        if (body.method === 'tools/list') {
-          if (holdNext) {
-            holdNext = false;
-            notifyArrived();
-            await gate;
-          }
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: { tools: [{ name: 'ok' }] },
-            }),
-          );
-          return;
-        }
-        res.writeHead(404).end();
-      })().catch(() => res.destroy());
-    });
-    const upstreamPort = await listen(upstream);
-    trackCleanup(() => closeServer(upstream));
-
-    const harness = await createMountHarness({
-      server: { url: `http://127.0.0.1:${upstreamPort}/mcp` },
       calls: new BackendCalls(1),
       trackCleanup,
     });
@@ -1226,7 +773,11 @@ describe('createMount resource and call capacity enforcement', () => {
       { jsonrpc: '2.0', id: 'call-1', method: 'tools/list', params: { _meta: modernMeta() } },
       { 'mcp-protocol-version': MODERN_VERSION, 'mcp-method': 'tools/list' },
     );
-    await firstArrived;
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(arrivedPath)) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for first call to arrive.');
+      await Bun.sleep(10);
+    }
 
     // Concurrent call 2 must be refused with HTTP 429 and JSON-RPC code 1001
     const secondRes = await harness.post(
@@ -1245,7 +796,7 @@ describe('createMount resource and call capacity enforcement', () => {
     expect(BACKEND_CAPACITY_ERROR.code).toBe(1001);
 
     // Release call 1 and confirm it succeeds
-    releaseFirst();
+    writeFileSync(releasePath, '1');
     const firstRes = await firstPromise;
     expect(firstRes.status).toBe(200);
     expect(await firstRes.json()).toEqual({
@@ -1766,113 +1317,5 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
         message: 'MCP server process failed',
       },
     });
-  });
-
-  test('EDGE-10c: upstream SSE cross-chunk CRLF splitting parses cleanly and truncated SSE stream without terminal reply fails with -32603', async () => {
-    const upstream = createServer((req, res) => {
-      void (async () => {
-        const text = await readBodyText(req);
-        const body = JSON.parse(text) as {
-          id?: string | number;
-          method?: string;
-          params?: { cursor?: string };
-        };
-        if (body.method === 'server/discover') {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: body.id,
-              result: { supportedVersions: [MODERN_VERSION] },
-            }),
-          );
-          return;
-        }
-        if (body.method === 'tools/list' && body.params?.cursor === 'split-crlf') {
-          res.writeHead(200, { 'content-type': 'text/event-stream' });
-          const payload = JSON.stringify({
-            jsonrpc: '2.0',
-            id: body.id,
-            result: { tools: [{ name: 'crlf_tool' }] },
-          });
-          res.write(`event: message\r`);
-          await Bun.sleep(15);
-          res.write(`\ndata: ${payload}\r`);
-          await Bun.sleep(15);
-          res.end(`\n\r\n`);
-          return;
-        }
-        if (body.method === 'tools/list' && body.params?.cursor === 'truncated') {
-          res.writeHead(200, { 'content-type': 'text/event-stream' });
-          res.end(
-            `event: message\ndata: ${JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'notifications/progress',
-              params: { progressToken: 'p-trunc', progress: 1, total: 2 },
-            })}\n\n`,
-          );
-          return;
-        }
-        res.writeHead(404).end();
-      })().catch(() => res.destroy());
-    });
-    const upstreamPort = await listen(upstream);
-    trackCleanup(() => closeServer(upstream));
-
-    const harness = await createMountHarness({
-      server: { url: `http://127.0.0.1:${upstreamPort}/mcp` },
-      trackCleanup,
-    });
-
-    // 1. Cross-chunk \r + \n SSE response parses cleanly
-    const splitRes = await harness.post(
-      {
-        jsonrpc: '2.0',
-        id: 'crlf-1',
-        method: 'tools/list',
-        params: { cursor: 'split-crlf', _meta: modernMeta() },
-      },
-      {
-        'mcp-protocol-version': MODERN_VERSION,
-        'mcp-method': 'tools/list',
-      },
-    );
-    expect(splitRes.status).toBe(200);
-    expect(await splitRes.json()).toEqual({
-      jsonrpc: '2.0',
-      id: 'crlf-1',
-      result: { tools: [{ name: 'crlf_tool' }] },
-    });
-
-    // 2. Truncated SSE stream closing after progress notification without terminal reply fails
-    const truncRes = await harness.post(
-      {
-        jsonrpc: '2.0',
-        id: 'trunc-1',
-        method: 'tools/list',
-        params: { cursor: 'truncated', _meta: modernMeta() },
-      },
-      {
-        'mcp-protocol-version': MODERN_VERSION,
-        'mcp-method': 'tools/list',
-      },
-    );
-    expect(truncRes.status).toBe(200);
-    const frames = parseSseMessages(await truncRes.text());
-    expect(frames).toEqual([
-      {
-        jsonrpc: '2.0',
-        method: 'notifications/progress',
-        params: { progressToken: 'p-trunc', progress: 1, total: 2 },
-      },
-      {
-        jsonrpc: '2.0',
-        id: 'trunc-1',
-        error: {
-          code: -32603,
-          message: 'MCP server process failed',
-        },
-      },
-    ]);
   });
 });

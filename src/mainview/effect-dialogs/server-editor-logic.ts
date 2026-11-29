@@ -5,7 +5,7 @@ import {
   isRecord,
   parseConfigDocument,
 } from '@mcp-gateway/shared/config-document';
-import type { ConfigFile, HttpServerConfig, StdioServerConfig } from '@mcp-gateway/shared/types';
+import type { ConfigFile, StdioServerConfig } from '@mcp-gateway/shared/types';
 
 export const KeyValueRowSchema = Schema.Struct({
   id: Schema.String,
@@ -18,13 +18,10 @@ export type KeyValueRow = typeof KeyValueRowSchema.Type;
 export const ServerEditorStateSchema = Schema.Struct({
   original: Schema.NullOr(Schema.String),
   name: Schema.String,
-  type: Schema.Literals(['stdio', 'http']),
   command: Schema.String,
   args: Schema.Array(Schema.String),
   env: Schema.Array(KeyValueRowSchema),
   cwd: Schema.String,
-  url: Schema.String,
-  headers: Schema.Array(KeyValueRowSchema),
   disabled: Schema.Boolean,
   legacyProtocol: Schema.Boolean,
   /** `null` inherits the global key unless `tokenRef` is set; any redacted string is this server's own key. */
@@ -114,23 +111,17 @@ const optStrArr = (v: unknown) => opt(v, (a) => Array.isArray(a) && a.every(isSt
 const stringMap = (v: unknown): v is Record<string, string> =>
   isRecord(v) && !Object.hasOwn(v, '__proto__') && Object.values(v).every(isStr);
 
-const isBackend = (value: unknown): value is StdioServerConfig | HttpServerConfig => {
-  if (
-    !isRecord(value) ||
-    !opt(value.disabled, isBool) ||
-    !opt(value.legacyProtocol, isBool) ||
-    !opt(value.token, isStr) ||
-    !opt(value.tokenRef, isStr)
-  ) {
-    return false;
-  }
-  return 'url' in value
-    ? isStr(value.url) && opt(value.headers, stringMap)
-    : isStr(value.command) &&
-        optStrArr(value.args) &&
-        opt(value.env, stringMap) &&
-        opt(value.cwd, isStr);
-};
+const isBackend = (value: unknown): value is StdioServerConfig =>
+  isRecord(value) &&
+  !('url' in value) &&
+  isStr(value.command) &&
+  optStrArr(value.args) &&
+  opt(value.env, stringMap) &&
+  opt(value.cwd, isStr) &&
+  opt(value.disabled, isBool) &&
+  opt(value.legacyProtocol, isBool) &&
+  opt(value.token, isStr) &&
+  opt(value.tokenRef, isStr);
 
 const isFormConfig = (value: unknown): value is ConfigFile => {
   if (!isRecord(value) || !isRecord(value.gateway) || !isRecord(value.mcpServers)) return false;
@@ -164,13 +155,10 @@ export const formConfig = (text: string, format: ConfigFormat): ConfigFile | nul
 export const emptyEditor = (): ServerEditorState => ({
   original: null,
   name: '',
-  type: 'stdio',
   command: '',
   args: [],
   env: [],
   cwd: '',
-  url: '',
-  headers: [],
   disabled: false,
   legacyProtocol: false,
   token: null,
@@ -184,27 +172,17 @@ export const bearPreset = (name = '') => ({
   args: ['mcp-server'],
 });
 
-export const editorFromServer = (
-  name: string,
-  server: StdioServerConfig | HttpServerConfig,
-): ServerEditorState => {
-  const base: ServerEditorState = {
-    ...emptyEditor(),
-    original: name,
-    name,
-    disabled: server.disabled ?? false,
-    legacyProtocol: server.legacyProtocol ?? false,
-    // Keep the raw reference text; only main expands it on save.
-    token: server.token !== undefined ? Redacted.make(server.token) : null,
-    tokenRef: server.tokenRef ?? null,
-  };
-  return 'url' in server
-    ? { ...base, type: 'http', url: server.url, headers: recordToKeyValueRows(server.headers) }
-    : {
-        ...base,
-        command: server.command,
-        args: [...(server.args ?? [])],
-        env: recordToKeyValueRows(server.env),
-        cwd: server.cwd ?? '',
-      };
-};
+export const editorFromServer = (name: string, server: StdioServerConfig): ServerEditorState => ({
+  ...emptyEditor(),
+  original: name,
+  name,
+  command: server.command,
+  args: [...(server.args ?? [])],
+  env: recordToKeyValueRows(server.env),
+  cwd: server.cwd ?? '',
+  disabled: server.disabled ?? false,
+  legacyProtocol: server.legacyProtocol ?? false,
+  // Keep the raw reference text; only main expands it on save.
+  token: server.token !== undefined ? Redacted.make(server.token) : null,
+  tokenRef: server.tokenRef ?? null,
+});

@@ -1,9 +1,7 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { setTimeout as delay } from 'node:timers/promises';
 
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   isInitializeRequest,
@@ -12,11 +10,10 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 
 import { drained, spawnStdio, writeText } from '@mcp-gateway/core/adapter';
-import { failure, sanitizeErrorText } from '@mcp-gateway/core/errors';
+import { failure } from '@mcp-gateway/core/errors';
 import {
   BACKEND_CAPACITY_ERROR,
   type BackendCalls,
-  boundedBackendResponse,
   type ResourceLease,
   readBackendLines,
   releaseAfterCleanup,
@@ -52,14 +49,6 @@ export interface Command {
   env?: Record<string, string>;
   cwd?: string;
 }
-export interface Upstream {
-  type: 'streamableHttp';
-  url: URL;
-  headers?: Record<string, string>;
-}
-export type Source =
-  | { stdioCmd: Command; upstream?: never }
-  | { upstream: Upstream; stdioCmd?: never };
 export interface ChildrenOwner {
   readonly closing: boolean;
   readonly spawnOptions: SpawnOptions;
@@ -97,28 +86,6 @@ const unrefTimeout = (fn: () => void, ms: number) => {
   const timer = setTimeout(fn, ms);
   timer.unref();
   return timer;
-};
-
-export const readWhile = (response: Response, wait: () => Promise<void> | undefined) => {
-  if (!response.body) return response;
-  const reader = response.body.getReader();
-  const held = new Response(
-    new ReadableStream({
-      async pull(controller) {
-        await wait();
-        const { done, value } = await reader.read();
-        if (done) controller.close();
-        else controller.enqueue(value);
-      },
-      cancel: (reason) => reader.cancel(reason),
-    }),
-    { status: response.status, statusText: response.statusText, headers: response.headers },
-  );
-  Object.defineProperties(held, {
-    url: { value: response.url },
-    redirected: { value: response.redirected },
-  });
-  return held;
 };
 
 class SessionLivenessProbe {
@@ -288,8 +255,8 @@ class Session {
     );
   }
 
-  attach(source: Source, owner: ChildrenOwner, logTraffic: boolean) {
-    this.peer = startBackend(source, owner, this.logger, logTraffic, {
+  attach(cmd: Command, owner: ChildrenOwner, logTraffic: boolean) {
+    this.peer = startBackend(cmd, owner, logTraffic, {
       failure: (_kind, err) => this.fail(err),
       exit: (code, signal) => {
         this.logger.error(`Child exited: code=${code}, signal=${signal}`);
@@ -437,14 +404,14 @@ class Session {
 }
 
 export const createSessions = (options: {
-  source: Source;
+  cmd: Command;
   children: BackendProcesses;
   calls: BackendCalls;
   reserve: () => ResourceLease[];
   log: SessionLog;
   logTraffic?: boolean;
 }): SessionMultiplexer => {
-  const { source, children, calls, reserve, log, logTraffic = false } = options;
+  const { cmd, children, calls, reserve, log, logTraffic = false } = options;
   const localFailure = (error: unknown) => log('error', [error], false);
   const sessions = new Map<string, Session>();
 
@@ -473,7 +440,7 @@ export const createSessions = (options: {
       started = true;
       if (children.closing || ended) throw failure('Closed', 'The request ended.');
       session.attach(
-        source,
+        cmd,
         leasedOwner(children, release, localFailure, (stop) => {
           cleanup = stop;
         }),
@@ -543,7 +510,7 @@ export const createSessions = (options: {
   };
 };
 
-// Release happens only after confirmed process-group absence or upstream session cleanup.
+// Release happens only after confirmed process-group absence.
 const leasedOwner = (
   children: BackendProcesses,
   release: () => void,
@@ -570,94 +537,33 @@ const leasedOwner = (
 };
 
 const startBackend = (
-  source: Source,
+  cmd: Command,
   children: ChildrenOwner,
-  logger: GatewayLogger,
   logTraffic: boolean,
   owner: PeerOwner,
 ): Peer => {
-  if (source.stdioCmd) {
-    const child = spawnStdio(source.stdioCmd, children.spawnOptions, logTraffic, owner.stderr);
-    const stop = children.own(child);
-    child
-      .on('error', (error) => owner.failure('process', error))
-      .on('exit', (code, signal) => owner.exit(code, signal));
-    child.stdin.on('error', (error) => owner.failure('stdin', error));
-    child.stdout.on('error', (error) => owner.failure('stdout', error));
-    readBackendLines(
-      child.stdout,
-      (line) => {
-        if (!line.trim()) return;
-        try {
-          owner.message(JSON.parse(line), line);
-        } catch {
-          owner.nonJson(line);
-        }
-      },
-      (error) => owner.failure('stdout', error),
-      owner.output,
-    );
-    return {
-      write: (message) => void child.stdin.write(`${JSON.stringify(message)}\n`),
-      stop,
-    };
-  }
-  const remote = source.upstream;
-  let initializeId: string | number | undefined;
-  let answered: (() => void) | undefined;
-  const fail = (error: unknown) =>
-    owner.failure('upstream', new Error(sanitizeErrorText(error, 'Upstream request failed.')));
-  const transport = new StreamableHTTPClientTransport(remote.url, {
-    requestInit: { headers: remote.headers },
-    fetch: async (url, init) =>
-      readWhile(
-        boundedBackendResponse(await fetch(url, { ...init, redirect: 'error' }), fail),
-        owner.output,
-      ),
-  });
-  const stop = children.track(async () => {
-    await Promise.race([
-      transport
-        .terminateSession()
-        .catch((error) =>
-          logger.error(
-            'Session: failed to end the upstream session:',
-            sanitizeErrorText(error, 'Upstream session termination failed.'),
-          ),
-        ),
-      delay(2000, undefined, { ref: false }),
-    ]);
-    await transport.close();
-  });
-  transport.onmessage = (message) => {
-    if ('id' in message && message.id === initializeId) {
-      initializeId = undefined;
-      if ('result' in message) {
-        if (typeof message.result.protocolVersion !== 'string')
-          return fail(new Error('Upstream initialization has no protocol version.'));
-        transport.setProtocolVersion(message.result.protocolVersion);
+  const child = spawnStdio(cmd, children.spawnOptions, logTraffic, owner.stderr);
+  const stop = children.own(child);
+  child
+    .on('error', (error) => owner.failure('process', error))
+    .on('exit', (code, signal) => owner.exit(code, signal));
+  child.stdin.on('error', (error) => owner.failure('stdin', error));
+  child.stdout.on('error', (error) => owner.failure('stdout', error));
+  readBackendLines(
+    child.stdout,
+    (line) => {
+      if (!line.trim()) return;
+      try {
+        owner.message(JSON.parse(line), line);
+      } catch {
+        owner.nonJson(line);
       }
-      answered?.();
-    }
-    owner.message(message, JSON.stringify(message));
-  };
-  transport.onerror = (error) =>
-    logger.error('Session: upstream error:', sanitizeErrorText(error, 'Upstream error.'));
-  transport.onclose = () => owner.exit(null, null);
-  let ready = transport.start().catch(fail);
-  return {
-    write: (message) => {
-      const sent = ready.then(() => transport.send(message));
-      void sent.catch(fail);
-      if (!isInitializeRequest(message) || !('id' in message)) return;
-      initializeId = message.id;
-      ready = Promise.all([
-        sent,
-        new Promise<void>((resolve) => {
-          answered = resolve;
-        }),
-      ]).then(() => undefined, fail);
     },
+    (error) => owner.failure('stdout', error),
+    owner.output,
+  );
+  return {
+    write: (message) => void child.stdin.write(`${JSON.stringify(message)}\n`),
     stop,
   };
 };

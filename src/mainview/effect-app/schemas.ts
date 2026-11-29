@@ -12,7 +12,6 @@ import {
   MENU_COMMANDS,
   NETWORK_KINDS,
   SERVER_STATUSES,
-  SERVER_TYPES,
   UPDATE_PHASES,
 } from '@mcp-gateway/shared/types';
 
@@ -61,7 +60,6 @@ export const GatewaySnapshotRedactedSchema = S.Struct({
   servers: S.Array(
     S.Struct({
       name: S.String,
-      type: S.Literals(SERVER_TYPES),
       endpoint: S.String,
       enabled: S.Boolean,
       status: S.Literals(SERVER_STATUSES),

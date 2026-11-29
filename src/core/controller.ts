@@ -6,7 +6,6 @@ import { dirname } from 'node:path';
 import {
   type ConfigDocument,
   ConfigStore,
-  isHttpServer,
   keyRefs,
   literalKeySlots,
   parseConfigWithSlots,
@@ -15,14 +14,7 @@ import {
 import { failure, GatewayError, visible } from '@mcp-gateway/core/errors';
 import { GatewayIngress, type PreventIdleSleep } from '@mcp-gateway/core/ingress';
 import { LogBuffer } from '@mcp-gateway/core/logs';
-import {
-  interfaceChoices,
-  isSelfProxyCancelled,
-  rejectSelfProxy,
-  SELF_PROXY_DEADLINE_MS,
-  type SelfProxyOptions,
-  selectInterface,
-} from '@mcp-gateway/core/network';
+import { interfaceChoices, selectInterface } from '@mcp-gateway/core/network';
 import { createSerialQueue } from '@mcp-gateway/core/serial-queue';
 import {
   editConfigDocument,
@@ -41,6 +33,8 @@ import type {
 
 const WATCH_UNAVAILABLE =
   'Configuration watching is unavailable; reopen the controller before starting.';
+
+const isCancelled = (error: unknown) => error instanceof GatewayError && error.code === 'Cancelled';
 
 const createKeyRef = async (keys: KeyStore, token: string) => {
   const ref = randomUUID();
@@ -97,7 +91,7 @@ export class McpGatewayController implements GatewayController {
     port: number,
   ) {
     const ctrl = new McpGatewayController(configPath, preventIdleSleep, keys);
-    await ctrl.cancellable(ctrl.validationLifetime(), async (control) => {
+    await ctrl.cancellable(ctrl.validationLifetime(), async (signal) => {
       try {
         ctrl.document = await ctrl.store.initialize(async () => {
           const token = randomBytes(32).toString('hex');
@@ -113,7 +107,7 @@ export class McpGatewayController implements GatewayController {
           }
         });
         const parsed = await ctrl.parse(ctrl.document.text);
-        ctrl.config = await ctrl.validate(parsed.config, control);
+        ctrl.config = ctrl.validate(parsed.config);
         ctrl.slotCache = { revision: ctrl.document.revision, slots: parsed.slots };
         ctrl.logController('info', 'Configuration loaded.');
       } catch (error) {
@@ -125,7 +119,7 @@ export class McpGatewayController implements GatewayController {
       ctrl.configError = ctrl.startWatch() ?? ctrl.configError;
       if (ctrl.config?.gateway.autoStart && !ctrl.configError) {
         try {
-          await ctrl.startOwned(control);
+          await ctrl.startOwned(signal);
         } catch (error) {
           ctrl.operationalError = visible(error);
         }
@@ -168,10 +162,10 @@ export class McpGatewayController implements GatewayController {
         clearTimeout(this.watchTimer);
         this.watchTimer = setTimeout(() => {
           this.watchTimer = undefined;
-          void this.cancellable(signal, async (control) => {
+          void this.cancellable(signal, async (activeSignal) => {
             if (this.closed || this.closing || !this.watchHealthy || !(await verify())) return;
-            await this.refresh(control);
-          }).catch((e) => !isSelfProxyCancelled(e) && this.report(visible(e)));
+            await this.refresh(activeSignal);
+          }).catch((e) => !isCancelled(e) && this.report(visible(e)));
         }, 20);
       });
       this.watchHealthy = true;
@@ -201,7 +195,6 @@ export class McpGatewayController implements GatewayController {
         (running ? this.ingress?.snapshots() : undefined) ??
         Object.entries(config?.mcpServers ?? {}).map(([name, s]) => ({
           name,
-          type: isHttpServer(s) ? ('http' as const) : ('stdio' as const),
           endpoint: `http://${config?.gateway.host}:${config?.gateway.port}/mcp/${name}`,
           enabled: !s.disabled,
           status: s.disabled ? ('disabled' as const) : ('stopped' as const),
@@ -234,9 +227,8 @@ export class McpGatewayController implements GatewayController {
     return { gateway: this.slotCache.slots.gateway, servers: [...this.slotCache.slots.servers] };
   }
 
-  private async validate(config: GatewayConfig, control: SelfProxyOptions) {
+  private validate(config: GatewayConfig) {
     selectInterface(config.gateway.host);
-    await rejectSelfProxy(config, control);
     return config;
   }
 
@@ -263,13 +255,13 @@ export class McpGatewayController implements GatewayController {
 
   private cancellable<A>(
     signal: AbortSignal | undefined,
-    work: (control: SelfProxyOptions) => Promise<A>,
+    work: (signal: AbortSignal) => Promise<A>,
   ) {
     const activeSignal = signal ?? this.validationLifetime();
     return this.serial(async () => {
       if (activeSignal.aborted)
         throw failure('Cancelled', 'The request was cancelled because the gateway stopped.');
-      return work({ signal: activeSignal, deadline: Date.now() + SELF_PROXY_DEADLINE_MS });
+      return work(activeSignal);
     });
   }
 
@@ -288,18 +280,18 @@ export class McpGatewayController implements GatewayController {
     text: string,
     expectedRevision: string,
     preValidated: boolean,
-    control: SelfProxyOptions,
+    signal: AbortSignal,
   ) =>
     this.store.save(text, expectedRevision, preValidated).catch(async (error) => {
-      await this.refresh(control);
+      await this.refresh(signal);
       throw error;
     });
 
-  private async startOwned(control: SelfProxyOptions) {
+  private async startOwned(signal: AbortSignal) {
     this.ensureOpen();
     this.requireWatchHealthy();
     if (this.ingress?.running) return;
-    await this.refresh(control);
+    await this.refresh(signal);
     if (this.configError?.code === 'KeyUnavailable') throw new GatewayError(this.configError);
     if (!this.config || this.configError)
       throw failure('InvalidConfig', 'Correct the on-disk configuration before starting.');
@@ -309,7 +301,6 @@ export class McpGatewayController implements GatewayController {
         this.config,
         this.report,
         this.logs,
-        control,
         this.awaitInterface,
         this.preventIdleSleep,
       ).catch((error) => {
@@ -321,7 +312,7 @@ export class McpGatewayController implements GatewayController {
       this.ensureOpen();
       this.requireWatchHealthy();
       this.ingress = ingress;
-      this.ingressSignal = control.signal;
+      this.ingressSignal = signal;
       this.closingIngress = undefined;
       this.cancelInterfaceRecovery();
       this.operationalError = null;
@@ -352,12 +343,12 @@ export class McpGatewayController implements GatewayController {
   }
 
   start = (operation?: GatewayOperation) =>
-    this.cancellable(operation?.signal, async (control) => {
+    this.cancellable(operation?.signal, async (signal) => {
       try {
-        await this.startOwned(control);
+        await this.startOwned(signal);
         return this.snapshot();
       } catch (error) {
-        if (!isSelfProxyCancelled(error)) this.report(visible(error));
+        if (!isCancelled(error)) this.report(visible(error));
         throw error;
       }
     });
@@ -374,14 +365,14 @@ export class McpGatewayController implements GatewayController {
         return;
       }
       this.cancelInterfaceRecovery();
-      void this.cancellable(signal, async (control) => {
+      void this.cancellable(signal, async (activeSignal) => {
         if (this.ingress?.running) return;
-        await this.startOwned(control);
+        await this.startOwned(activeSignal);
         this.logController(
           'info',
           'The selected interface returned; the gateway listener restarted.',
         );
-      }).catch((e) => !isSelfProxyCancelled(e) && this.report(visible(e)));
+      }).catch((e) => !isCancelled(e) && this.report(visible(e)));
     }, 1_000);
     timer.unref();
     this.interfaceRecovery = timer;
@@ -415,19 +406,19 @@ export class McpGatewayController implements GatewayController {
   }
 
   saveConfig = (text: string, expectedRevision: string, operation?: GatewayOperation) =>
-    this.cancellable(operation?.signal, async (control) => {
+    this.cancellable(operation?.signal, async (signal) => {
       this.ensureOpen();
       if (this.configError?.code === 'KeySetupFailed') throw new GatewayError(this.configError);
       const parsed = await this.parse(text);
-      const next = await this.validate(parsed.config, control);
-      const document = await this.saveWithRefresh(text, expectedRevision, true, control);
+      const next = this.validate(parsed.config);
+      const document = await this.saveWithRefresh(text, expectedRevision, true, signal);
       this.slotCache = { revision: document.revision, slots: parsed.slots };
-      await this.apply(document, next, control);
+      await this.apply(document, next, signal);
       return this.snapshot();
     });
 
   migrateKeys = (slots: KeyMigration, expectedRevision: string, operation?: GatewayOperation) =>
-    this.cancellable(operation?.signal, async (control) => {
+    this.cancellable(operation?.signal, async (signal) => {
       this.ensureOpen();
       if (!this.keys || !this.config)
         throw failure('InvalidConfig', 'Keys can move to Keychain only in the signed app.');
@@ -455,13 +446,13 @@ export class McpGatewayController implements GatewayController {
         delete slot.token;
       }
       const text = editConfigDocument(this.document.text, file, this.store.format);
-      const document = await this.saveWithRefresh(text, expectedRevision, false, control);
-      await this.apply(document, this.config, control);
+      const document = await this.saveWithRefresh(text, expectedRevision, false, signal);
+      await this.apply(document, this.config, signal);
       this.logController('info', 'Keys were moved to Keychain.');
       return this.snapshot();
     });
 
-  private async apply(document: ConfigDocument, next: GatewayConfig, control: SelfProxyOptions) {
+  private async apply(document: ConfigDocument, next: GatewayConfig, signal: AbortSignal) {
     const prev = this.config?.gateway;
     const running = this.ingress?.running ?? false;
     this.document = document;
@@ -477,25 +468,25 @@ export class McpGatewayController implements GatewayController {
         JSON.stringify(prev?.allowedPeers) !== JSON.stringify(ng.allowedPeers)
       ) {
         await this.stopOwned();
-        await this.startOwned(control);
-      } else await this.ingress?.reconcile(next, control);
+        await this.startOwned(signal);
+      } else await this.ingress?.reconcile(next);
     } catch (error) {
       this.report(visible(error));
       await this.stopOwned().catch(() => undefined);
     }
   }
 
-  private async refresh(control: SelfProxyOptions) {
+  private async refresh(signal: AbortSignal) {
     let document: ConfigDocument | undefined;
     try {
       document = await this.store.read();
       if (document.revision === this.document.revision && !this.configError) return;
       const parsed = await this.parse(document.text);
-      const next = await this.validate(parsed.config, control);
+      const next = this.validate(parsed.config);
       this.slotCache = { revision: document.revision, slots: parsed.slots };
-      await this.apply(document, next, control);
+      await this.apply(document, next, signal);
     } catch (error) {
-      if (control.signal?.aborted || isSelfProxyCancelled(error)) throw error;
+      if (signal.aborted || isCancelled(error)) throw error;
       if (document) this.document = document;
       this.logController('error', error);
       this.configError = visible(error);

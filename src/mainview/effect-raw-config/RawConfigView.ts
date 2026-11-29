@@ -348,10 +348,6 @@ const SCHEMA_EXAMPLE = `{
       "command": "/usr/local/bin/server",
       "args": ["--flag"],
       "env": { "API_KEY": "\${API_KEY}" }
-    },
-    "http-example": {
-      "url": "https://example.com/mcp",
-      "headers": { "Authorization": "Bearer \${TOKEN}" }
     }
   }
 }`;

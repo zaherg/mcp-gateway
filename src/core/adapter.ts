@@ -13,17 +13,12 @@ import {
   type JSONRPCNotification,
   type JSONRPCRequest,
 } from '@modelcontextprotocol/sdk/types.js';
-import { createParser } from 'eventsource-parser';
 
-import { isHttpServer } from '@mcp-gateway/core/config';
 import { failure } from '@mcp-gateway/core/errors';
 import {
   BACKEND_CAPACITY_ERROR,
   type BackendCalls,
-  BackendOutputLimitError,
-  boundedBackendResponse,
   type JsonRpcErrorBody,
-  MAX_SSE_EVENT_BYTES,
   type ResourceAdmission,
   type ResourceLease,
   readBackendLines,
@@ -37,11 +32,9 @@ import {
   createSessions,
   type GatewayLogger,
   type GatewayRequest,
-  type Source,
-  type Upstream,
 } from '@mcp-gateway/core/sessions';
 import { isRecord } from '@mcp-gateway/shared/config-document';
-import type { HttpServerConfig, LogLevel, StdioServerConfig } from '@mcp-gateway/shared/types';
+import type { LogLevel, StdioServerConfig } from '@mcp-gateway/shared/types';
 
 export interface GatewayMount {
   handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
@@ -50,7 +43,6 @@ export interface GatewayMount {
 
 const SHUTDOWN_MS = 8_000;
 export const MODERN_VERSION = '2026-07-28';
-const SPEAKS_FOR_MS = 60_000;
 const CONTINUATION_TIMEOUT = 300_000;
 const RETAINED_CHILD_LIMIT = 64;
 const FINISH_GRACE_MS = 5_000;
@@ -89,11 +81,6 @@ const decodedHeader = (value: string | undefined) => {
   }
 };
 
-const encodedHeader = (value: string) =>
-  /^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(value) && !isEncoded(value)
-    ? value
-    : `${ENCODED_PREFIX}${Buffer.from(value, 'utf8').toString('base64')}${ENCODED_SUFFIX}`;
-
 class HeaderMismatch extends Error {
   readonly code = HEADER_MISMATCH;
   constructor(readonly header: string) {
@@ -109,16 +96,6 @@ const headerValue =
     const h = req.headers[name];
     return Array.isArray(h) ? h.join(', ') : h;
   };
-
-const paramHeaders = (req: IncomingMessage) => {
-  const value = headerValue(req);
-  const headers: Record<string, string> = {};
-  for (const name of Object.keys(req.headers)) {
-    const header = name.startsWith('mcp-param-') ? value(name) : undefined;
-    if (header !== undefined) headers[name] = header;
-  }
-  return headers;
-};
 
 const requestIdOf = (body: unknown) => {
   const id = isRecord(body) ? body.id : undefined;
@@ -185,34 +162,11 @@ export function spawnStdio(
   return child;
 }
 
-export function createBoundedSseParser(maxBytes: number, onData: (data: string) => void) {
-  return createParser({
-    maxBufferSize: maxBytes,
-    onError: (error) => {
-      if (error.type === 'max-buffer-size-exceeded') throw new BackendOutputLimitError();
-    },
-    onEvent: ({ data }) => {
-      if (Buffer.byteLength(data) > maxBytes) throw new BackendOutputLimitError();
-      if (data) onData(data);
-    },
-  });
-}
-
 const NAME_FIELDS = new Map([
   ['tools/call', 'name'],
   ['prompts/get', 'name'],
   ['resources/read', 'uri'],
 ]);
-
-const mirroredHeaders = (message: JSONRPCMessage) => {
-  const headers: Record<string, string> = {};
-  if (!('method' in message)) return headers;
-  headers['mcp-method'] = encodedHeader(message.method);
-  const field = NAME_FIELDS.get(message.method);
-  const name = field && isRecord(message.params) ? message.params[field] : undefined;
-  if (typeof name === 'string') headers['mcp-name'] = encodedHeader(name);
-  return headers;
-};
 
 const validateModernHeaders = (message: JSONRPCMessage, header: HeaderValue) => {
   if (!('id' in message) || !('method' in message)) return;
@@ -352,18 +306,13 @@ const classifyInbound = (req: GatewayRequest, value: HeaderValue): InboundRoute 
   return { kind: 'legacy' };
 };
 
-const admit = async (
-  req: GatewayRequest,
-  res: ServerResponse,
-  value: HeaderValue,
-  speaks: () => boolean | Promise<boolean>,
-) => {
+const admit = (req: GatewayRequest, res: ServerResponse, value: HeaderValue) => {
   const reject = (status: number, code: number, message: string) => {
     rejectWith(req, res, status, { code, message });
     return true;
   };
   const route = classifyInbound(req, value);
-  if (route.kind === 'legacy' || !(await speaks())) return false;
+  if (route.kind === 'legacy') return false;
   if (!(value('content-type') ?? '').toLowerCase().includes('application/json'))
     return reject(415, SERVER_ERROR, 'Content-Type must be application/json');
   if (route.kind === 'reject') return reject(route.httpStatus, route.code, route.message);
@@ -755,7 +704,7 @@ class ModernRequest {
 
 export const createMount = (
   name: string,
-  server: StdioServerConfig | HttpServerConfig,
+  server: StdioServerConfig,
   onDiagnostic: (summary: string) => void,
   admission: ResourceAdmission,
   calls: BackendCalls,
@@ -763,10 +712,9 @@ export const createMount = (
   logs = new LogBuffer(),
 ): GatewayMount => {
   let closing = false;
-  const http = isHttpServer(server);
   const serverSecrets = [
     ...(server.token ? [server.token] : []),
-    ...Object.values((http ? server.headers : server.env) ?? {}),
+    ...Object.values(server.env ?? {}),
   ];
   if (serverSecrets.length > 0) logs.registerSecrets?.(serverSecrets);
   const logTraffic = Boolean((server as { logTraffic?: boolean }).logTraffic);
@@ -774,15 +722,7 @@ export const createMount = (
   const capture = (level: LogLevel, args: unknown[], diagnose = true) => {
     const stderr = typeof args[0] === 'string' && args[0].startsWith('Child stderr:');
     logs.append({ server: name, level, source: stderr ? 'stderr' : 'logger' }, args);
-    const upstreamClosed = http && args[0] === 'Child exited: code=null, signal=null';
-    if (
-      diagnose &&
-      !closing &&
-      level === 'error' &&
-      !stderr &&
-      !upstreamClosed &&
-      !clientCaused(args)
-    )
+    if (diagnose && !closing && level === 'error' && !stderr && !clientCaused(args))
       onDiagnostic(backendSummary(args));
   };
   const diagnostic = (...args: unknown[]) => capture('error', args);
@@ -792,19 +732,12 @@ export const createMount = (
     debug: (...args) => capture('debug', args),
     warn: (...args) => capture('warn', args),
   };
-  const upstreamUrl = http ? URL.parse(server.url) : null;
-  if (http && !upstreamUrl)
-    throw failure('BackendFailure', 'The backend mount could not be created.');
-  const source: Source = http
-    ? { upstream: { type: 'streamableHttp', url: upstreamUrl as URL, headers: server.headers } }
-    : {
-        stdioCmd: {
-          command: server.command,
-          args: server.args ?? [],
-          env: server.env,
-          cwd: server.cwd,
-        },
-      };
+  const cmd: Command = {
+    command: server.command,
+    args: server.args ?? [],
+    env: server.env,
+    cwd: server.cwd,
+  };
   const children = new BackendProcesses(logger);
   const reserve = () => {
     if (children.closing) throw failure('Closed', 'The backend is closing.');
@@ -813,24 +746,25 @@ export const createMount = (
     return lease;
   };
 
-  abstract class LeasedChild implements ModernChild {
+  class LeasedStdio implements ModernChild {
     onmessage?: (message: JSONRPCMessage) => void;
     onerror?: (error: Error) => void;
     onclose?: () => void;
-    protected closed = false;
     cleanedUp = false;
     readonly close: () => Promise<void>;
+    private closed = false;
+    private child?: ChildProcessWithoutNullStreams;
+    private stop?: () => Promise<void>;
 
-    constructor(lease: ResourceLease, stop: () => Promise<void>) {
+    constructor(lease: ResourceLease) {
       this.close = children.track(() =>
         releaseAfterCleanup(
           (async () => {
             if (!this.closed) {
               this.closed = true;
-              this.onClosing();
               this.onclose?.();
             }
-            await stop();
+            await this.stop?.();
           })(),
           () => {
             lease.release();
@@ -840,32 +774,15 @@ export const createMount = (
       );
     }
 
-    protected onClosing() {}
-    protected reportFailure(label: string, error: unknown) {
+    private reportFailure(label: string, error: unknown) {
       if (this.closed) return;
       logger.error(label, error);
       this.onerror?.(error instanceof Error ? error : new Error(String(error)));
       void this.close();
     }
 
-    abstract start(): Promise<void>;
-    abstract send(message: JSONRPCMessage): Promise<void>;
-    abstract hold(drainedPromise: Promise<void> | undefined): void;
-    abstract finish(): Promise<void>;
-  }
-
-  class LeasedStdio extends LeasedChild {
-    private child?: ChildProcessWithoutNullStreams;
-    private stop?: () => Promise<void>;
-
-    constructor(lease: ResourceLease) {
-      if (!source.stdioCmd) throw new Error('Expected stdio source');
-      super(lease, async () => void (await this.stop?.()));
-    }
-
     async start() {
-      if (!source.stdioCmd) throw new Error('Expected stdio source');
-      const child = spawnStdio(source.stdioCmd, children.spawnOptions, logTraffic, (text) =>
+      const child = spawnStdio(cmd, children.spawnOptions, logTraffic, (text) =>
         logger.error(`Child stderr: ${text}`),
       );
       this.child = child;
@@ -926,97 +843,7 @@ export const createMount = (
     }
   }
 
-  class LeasedUpstream extends LeasedChild {
-    private readonly aborting = new AbortController();
-    private readonly inflight = new Set<Promise<void>>();
-    private held: Promise<void> | undefined;
-
-    constructor(
-      lease: ResourceLease,
-      private readonly declared: { version: string | undefined; params: Record<string, string> },
-    ) {
-      if (!source.upstream) throw new Error('Expected upstream source');
-      super(lease, async () => void (await Promise.allSettled(this.inflight)));
-    }
-
-    protected override onClosing() {
-      this.aborting.abort();
-    }
-    async start() {}
-    hold(drainedPromise: Promise<void> | undefined) {
-      this.held = drainedPromise;
-    }
-    async finish() {
-      await Promise.all(this.inflight);
-    }
-
-    private track<T>(work: Promise<T>) {
-      const entry = work.then(
-        () => undefined,
-        () => undefined,
-      );
-      this.inflight.add(entry);
-      void entry.finally(() => this.inflight.delete(entry));
-      return work;
-    }
-
-    send(message: JSONRPCMessage) {
-      return this.track(this.sendInternal(message));
-    }
-
-    private async sendInternal(message: JSONRPCMessage) {
-      if (this.closed || !source.upstream) throw new Error('Upstream request is closed');
-      const call = 'method' in message && message.method === 'tools/call';
-      const response = await fetch(source.upstream.url, {
-        method: 'POST',
-        redirect: 'error',
-        signal: this.aborting.signal,
-        headers: {
-          ...source.upstream.headers,
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          ...(this.declared.version === undefined
-            ? {}
-            : { 'mcp-protocol-version': encodedHeader(this.declared.version) }),
-          ...mirroredHeaders(message),
-          ...(call ? this.declared.params : {}),
-        },
-        body: JSON.stringify(message),
-      });
-      const awaited = 'id' in message && 'method' in message ? message.id : undefined;
-      void this.track(
-        this.read(boundedBackendResponse(response), awaited).catch((e: unknown) =>
-          this.reportFailure('Upstream request failed:', e),
-        ),
-      );
-    }
-
-    private async read(response: Response, awaited?: string | number) {
-      const type = response.headers.get('content-type') ?? '';
-      let answered = awaited === undefined;
-      const deliver = (value: unknown) => {
-        const message = JSONRPCMessageSchema.parse(value);
-        if ('id' in message && !('method' in message) && message.id === awaited) answered = true;
-        this.onmessage?.(message);
-      };
-      if (type.includes('text/event-stream')) {
-        if (!response.body) throw new Error('Upstream event stream has no body');
-        const parser = createBoundedSseParser(MAX_SSE_EVENT_BYTES, (d) => deliver(JSON.parse(d)));
-        const decoder = new TextDecoder('utf-8', { fatal: true });
-        for await (const chunk of response.body) {
-          parser.feed(decoder.decode(chunk, { stream: true }));
-          await this.held;
-        }
-        parser.feed(decoder.decode());
-      } else if (type.includes('application/json')) deliver(await response.json());
-      else if (!response.ok) throw new Error(`The remote server answered ${response.status}`);
-      if (!answered) throw new Error('The remote server ended its answer without a reply');
-    }
-  }
-
   try {
-    const discovery = source.upstream ? new UpstreamDiscovery(source.upstream) : undefined;
-    const speaks = discovery?.speaks ?? (() => true);
     const active = new Set<() => Promise<void>>();
     const retained = new RetainedChildren({
       idleMs: CONTINUATION_TIMEOUT,
@@ -1025,7 +852,7 @@ export const createMount = (
     });
     const sessions = server.legacyProtocol
       ? createSessions({
-          source,
+          cmd,
           children,
           calls,
           reserve: () => {
@@ -1045,7 +872,7 @@ export const createMount = (
 
     const handlePost = async (req: GatewayRequest, res: ServerResponse) => {
       const value = headerValue(req);
-      const route = await admit(req, res, value, speaks);
+      const route = admit(req, res, value);
       if (res.destroyed || res.writableEnded || children.closing) return;
       if (typeof route === 'boolean') {
         if (!route) {
@@ -1094,12 +921,7 @@ export const createMount = (
           let lease: ResourceLease | undefined;
           try {
             lease = reserve();
-            child = source.stdioCmd
-              ? new LeasedStdio(lease)
-              : new LeasedUpstream(lease, {
-                  version: value('mcp-protocol-version'),
-                  params: paramHeaders(req),
-                });
+            child = new LeasedStdio(lease);
           } catch (error) {
             lease?.release();
             throw error;
@@ -1141,7 +963,6 @@ export const createMount = (
       close: async () => {
         closing = true;
         await Promise.all([
-          discovery?.close(),
           retained.close(),
           ...[...active].map((stop) => stop()),
           children.close(),
@@ -1171,7 +992,7 @@ const exitSummary = (text: string) => {
   return `Backend process exited (code ${exit[1]}, signal ${exit[2]}). Open Logs for details.`;
 };
 
-/** Only allowlisted codes and numeric statuses may enter status summaries. */
+/** Only allowlisted codes and exit descriptions may enter status summaries. */
 export const backendSummary = (args: readonly unknown[]) => {
   const pending = [...args];
   const seen = new Set<object>();
@@ -1186,16 +1007,8 @@ export const backendSummary = (args: readonly unknown[]) => {
         const code = own(value, 'code');
         if (typeof code === 'string' && ERROR_CODES.has(code))
           return `Backend failed (${code}). Check the executable, permissions or connection. Open Logs for details.`;
-        const status = own(value, 'status') ?? (typeof code === 'number' ? code : undefined);
-        if (Number.isInteger(status) && status >= 400 && status <= 599)
-          return `Backend HTTP request failed (${status}). Open Logs for details.`;
         const message = own(value, 'message');
         if (typeof message === 'string') {
-          const http =
-            /^(?:The remote server answered |Streamable HTTP error: Error POSTing to endpoint: )([45]\d{2})(?:\b|$)/.exec(
-              message,
-            );
-          if (http) return `Backend HTTP request failed (${http[1]}). Open Logs for details.`;
           const exit = exitSummary(message);
           if (exit) return exit;
         }
@@ -1234,110 +1047,3 @@ export const closeMount = async (mount: GatewayMount, onFailure?: (error: unknow
     clearTimeout(timer);
   }
 };
-
-const MAX_DISCOVERY_BYTES = 64 * 1024;
-const DISCOVERY_TIMEOUT_MS = 10_000;
-const DISCOVERY_ID = 'mcp-gateway-discover';
-const DISCOVERY_BODY = JSON.stringify({
-  jsonrpc: '2.0',
-  id: DISCOVERY_ID,
-  method: 'server/discover',
-  params: {
-    _meta: {
-      'io.modelcontextprotocol/protocolVersion': MODERN_VERSION,
-      'io.modelcontextprotocol/clientInfo': { name: 'mcp-gateway', version: '0.9.0' },
-      'io.modelcontextprotocol/clientCapabilities': {},
-    },
-  },
-});
-
-const discoveryResult = (data: string) => {
-  const message = JSONRPCMessageSchema.parse(JSON.parse(data));
-  if (!('id' in message) || 'method' in message || message.id !== DISCOVERY_ID) return undefined;
-  if (!('result' in message)) return false;
-  const versions = message.result.supportedVersions;
-  return (
-    Array.isArray(versions) &&
-    versions.every((v) => typeof v === 'string') &&
-    versions.includes(MODERN_VERSION)
-  );
-};
-
-class UpstreamDiscovery {
-  private readonly lifetime = new AbortController();
-  private last: { at: number; result: Promise<boolean> } | undefined;
-  constructor(private readonly upstream: Upstream) {}
-
-  readonly speaks = () => {
-    if (this.lifetime.signal.aborted) return Promise.resolve(false);
-    if (this.last && Date.now() - this.last.at < SPEAKS_FOR_MS) return this.last.result;
-    const last = {
-      at: Date.now(),
-      result: this.discover().then((speaks) => {
-        if (speaks === undefined && this.last === last) this.last = undefined;
-        return speaks ?? false;
-      }),
-    };
-    this.last = last;
-    return last.result;
-  };
-
-  async close() {
-    this.lifetime.abort();
-    await this.last?.result;
-  }
-
-  private async discover() {
-    try {
-      const response = await fetch(this.upstream.url, {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)]),
-        headers: {
-          ...this.upstream.headers,
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          'mcp-protocol-version': MODERN_VERSION,
-          'mcp-method': 'server/discover',
-        },
-        body: DISCOVERY_BODY,
-      }).catch(() => undefined);
-      if (!response) return undefined;
-      if (!response.body || !response.ok) {
-        await response.body?.cancel().catch(() => undefined);
-        return response.status >= 500 ? undefined : false;
-      }
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      const decoder = new TextDecoder('utf-8', { fatal: true });
-      let result: boolean | undefined;
-      const parser = response.headers.get('content-type')?.includes('text/event-stream')
-        ? createBoundedSseParser(MAX_DISCOVERY_BYTES, (data) => {
-            result ??= discoveryResult(data);
-          })
-        : undefined;
-      let length = 0;
-      try {
-        for (;;) {
-          const read = await reader.read().catch(() => undefined);
-          if (!read) return undefined;
-          if (read.done) break;
-          length += read.value.byteLength;
-          if (length > MAX_DISCOVERY_BYTES) return false;
-          if (parser) {
-            parser.feed(decoder.decode(read.value, { stream: true }));
-            if (result !== undefined) return result;
-          } else chunks.push(read.value);
-        }
-        if (!parser) return discoveryResult(decoder.decode(Buffer.concat(chunks))) ?? false;
-        parser.feed(decoder.decode());
-        return result ?? false;
-      } finally {
-        await reader.cancel().catch(() => undefined);
-        reader.releaseLock();
-      }
-    } catch {
-      return false;
-    }
-  }
-}

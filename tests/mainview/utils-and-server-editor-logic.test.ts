@@ -117,7 +117,7 @@ describe('ServerEditor key-value row helpers', () => {
       NODE_ENV: 'production',
       API_TOKEN: 'secret-value',
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal environment variable reference syntax.
-      Authorization: 'Bearer ${UPSTREAM_TOKEN}',
+      AUTH_HEADER: 'Bearer ${API_TOKEN}',
     });
 
     expect(rows).toHaveLength(3);
@@ -128,7 +128,7 @@ describe('ServerEditor key-value row helpers', () => {
       { key: 'NODE_ENV', value: 'production', secret: false },
       { key: 'API_TOKEN', value: 'secret-value', secret: true },
       // biome-ignore lint/suspicious/noTemplateCurlyInString: literal environment variable reference syntax.
-      { key: 'Authorization', value: 'Bearer ${UPSTREAM_TOKEN}', secret: false },
+      { key: 'AUTH_HEADER', value: 'Bearer ${API_TOKEN}', secret: false },
     ]);
   });
 
@@ -186,7 +186,7 @@ describe('bearPreset', () => {
 });
 
 describe('formConfig', () => {
-  test('parses valid JSON configs with stdio and http servers and preserves unknown fields', () => {
+  test('parses valid JSON configs with stdio servers and preserves unknown fields', () => {
     const raw = JSON.stringify({
       gateway: {
         host: '127.0.0.1',
@@ -207,12 +207,11 @@ describe('formConfig', () => {
           legacyProtocol: false,
           token: 'server-token',
         },
-        remote: {
-          url: 'https://mcp.example/v1',
-          headers: { Authorization: 'Bearer token' },
+        notes: {
+          command: '/usr/local/bin/notes-mcp',
           disabled: true,
           legacyProtocol: true,
-          tokenRef: 'server:remote',
+          tokenRef: 'server:notes',
         },
       },
       extraForNativeValidation: true,
@@ -231,12 +230,11 @@ describe('formConfig', () => {
       legacyProtocol: false,
       token: 'server-token',
     });
-    expect(parsed?.mcpServers.remote).toEqual({
-      url: 'https://mcp.example/v1',
-      headers: { Authorization: 'Bearer token' },
+    expect(parsed?.mcpServers.notes).toEqual({
+      command: '/usr/local/bin/notes-mcp',
       disabled: true,
       legacyProtocol: true,
-      tokenRef: 'server:remote',
+      tokenRef: 'server:notes',
     });
     expect((parsed as unknown as Record<string, unknown>).extraForNativeValidation).toBe(true);
   });
@@ -303,7 +301,7 @@ describe('formConfig', () => {
     }
   });
 
-  test('returns null when any stdio or http server entry has invalid field types or __proto__ maps', () => {
+  test('returns null when any server entry has invalid field types, remote HTTP url, or __proto__ maps', () => {
     const gateway = { host: '127.0.0.1', port: 3100, token: 'secret' };
     const invalidServers = [
       null,
@@ -317,9 +315,8 @@ describe('formConfig', () => {
       { command: 'node', legacyProtocol: 1 },
       { command: 'node', token: 99 },
       { command: 'node', tokenRef: false },
-      { url: 123 },
-      { url: 'https://example.com', headers: { 'X-Count': 1 } },
-      { url: 'https://example.com', headers: ['bad'] },
+      { url: 'https://example.com/mcp' },
+      { url: 'https://example.com/mcp', headers: { Authorization: 'Bearer tok' } },
     ];
 
     for (const server of invalidServers) {
@@ -331,10 +328,6 @@ describe('formConfig', () => {
     const protoEnvRaw =
       '{"gateway":{"host":"127.0.0.1","port":3100,"token":"secret"},"mcpServers":{"s":{"command":"node","env":{"__proto__":"bad"}}}}';
     expect(formConfig(protoEnvRaw, 'json')).toBeNull();
-
-    const protoHeadersRaw =
-      '{"gateway":{"host":"127.0.0.1","port":3100,"token":"secret"},"mcpServers":{"s":{"url":"https://example.com","headers":{"__proto__":"bad"}}}}';
-    expect(formConfig(protoHeadersRaw, 'json')).toBeNull();
   });
 });
 

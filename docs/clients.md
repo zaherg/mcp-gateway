@@ -206,16 +206,13 @@ By default, an endpoint speaks only MCP protocol `2026-07-28`.
 This version is stateless: every message is a `POST` to `/mcp/<name>` with `Content-Type: application/json` (else `415`) and `Accept` including both `application/json` and `text/event-stream` (else `406`), along with matching `_meta` and `mcp-*` headers.
 `GET` and `DELETE` return `405`.
 Requests that use an older protocol version or the `initialize` handshake return `400`.
-The gateway bridges stdio and HTTP servers directly using its built-in `2026-07-28` adapter and `@modelcontextprotocol/sdk` Streamable HTTP transports.
-An HTTP server must answer `server/discover` with `2026-07-28`, or the gateway refuses it.
-The gateway reuses that answer for 60 seconds; a check that timed out, lost its connection or got a 5xx reply is asked again on the next request.
+The gateway bridges local stdio MCP servers directly using its built-in `2026-07-28` adapter and `@modelcontextprotocol/sdk` Streamable HTTP transports.
 
 Some clients do not support `2026-07-28` yet.
 For them, turn on **Allow session-based clients** for a server, or set `"legacyProtocol": true` on it in `mcp.json`.
 That endpoint then also accepts session-based MCP (`2025-11-25` and earlier, whichever the client asks for).
 This includes the official `StreamableHTTPClientTransport`, with `initialize`, the `Mcp-Session-Id` header, the `GET` event stream and `DELETE`.
-On such an endpoint, an HTTP server is reached with sessions too, so it does not need to speak `2026-07-28`.
-Each session runs its own backend process or upstream session.
+Each session runs its own backend process.
 At most 8 sessions can be open across all endpoints.
 Each session also takes one of the 16 shared backend slots.
 A new session beyond either limit gets `429`.

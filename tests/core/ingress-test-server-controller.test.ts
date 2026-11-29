@@ -13,7 +13,6 @@ import { checkEndpoint } from '@mcp-gateway/core/test-server';
 import { isRecord } from '@mcp-gateway/shared/config-document';
 import type { KeyStore, VisibleError } from '@mcp-gateway/shared/types';
 import {
-  deferred,
   expectAsyncGatewayError,
   expectGatewayError,
   registerTempDirLifecycle,
@@ -91,46 +90,41 @@ const startMockServer = async (
   return listen(server);
 };
 
-const startModernMcpUpstream = async () =>
-  startMockServer(async (req, res) => {
-    if (req.method !== 'POST') {
-      res.writeHead(405).end();
-      return;
+const MODERN_STDIO_SCRIPT = `
+let buffer = "";
+process.stdin.setEncoding("utf8");
+const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let idx;
+  while ((idx = buffer.indexOf("\\n")) >= 0) {
+    const line = buffer.slice(0, idx).trim();
+    buffer = buffer.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "server/discover") {
+      write({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          supportedVersions: ["2026-07-28"],
+          serverInfo: { name: "modern-fixture", version: "1.0.0" },
+          capabilities: {},
+        },
+      });
+    } else if (msg.method === "ping") {
+      write({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.id !== undefined) {
+      write({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32601, message: "Method not found" },
+      });
     }
-    const message = await readBodyJson(req);
-    if (!isRecord(message)) {
-      res.writeHead(400).end();
-      return;
-    }
-    if (message.method === 'server/discover') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: message.id,
-          result: {
-            supportedVersions: [MODERN_VERSION],
-            serverInfo: { name: 'modern-fixture', version: '1.0.0' },
-            capabilities: {},
-          },
-        }),
-      );
-      return;
-    }
-    if (message.method === 'ping') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }));
-      return;
-    }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: message.id ?? null,
-        error: { code: -32601, message: 'Method not found' },
-      }),
-    );
-  });
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
 
 interface RawHttpResponse {
   statusCode: number;
@@ -512,48 +506,19 @@ describe('GatewayIngress admission guards and lifecycle', () => {
   });
 
   test('enforces 32-request concurrency limit (429 on 33rd request), clientError 400 on malformed raw HTTP, and testServer guards', async () => {
-    const holdGate = deferred();
-    const upstreamPort = await startMockServer(async (req, res) => {
-      const message = await readBodyJson(req);
-      if (!isRecord(message)) {
-        res.writeHead(400).end();
-        return;
-      }
-      if (message.method === 'server/discover') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: message.id,
-            result: {
-              supportedVersions: [MODERN_VERSION],
-              serverInfo: { name: 'concurrency-fixture', version: '1.0.0' },
-              capabilities: {},
-            },
-          }),
-        );
-        return;
-      }
-      if (message.method === 'ping') {
-        await holdGate.promise;
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }));
-        return;
-      }
-      res.writeHead(400).end();
-    });
-
     const port = await reservePort();
     const errors: VisibleError[] = [];
     const ingress = await GatewayIngress.open(
       buildConfig(port, {
         mcpServers: {
           alpha: {
-            url: `http://127.0.0.1:${upstreamPort}/mcp`,
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
             legacyProtocol: true,
           },
           disabledServer: {
-            url: `http://127.0.0.1:${upstreamPort}/mcp`,
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
             disabled: true,
           },
         },
@@ -611,7 +576,6 @@ describe('GatewayIngress admission guards and lifecycle', () => {
       expect(overflowRes.status).toBe(429);
     } finally {
       for (const socket of heldSockets) socket.destroy();
-      holdGate.resolve();
     }
 
     await waitFor(
@@ -644,19 +608,16 @@ describe('GatewayIngress admission guards and lifecycle', () => {
     );
 
     // Concurrent testServer lock and mid-test abort on ingress.close()
-    const checkStarted = deferred();
-    const checkGate = deferred();
-    const slowUpstreamPort = await startMockServer(async (_req, res) => {
-      checkStarted.resolve();
-      await checkGate.promise;
-      if (!res.destroyed) res.writeHead(500).end();
-    });
+    const markerDir = await makeTempDir();
+    const startedMarker = join(markerDir, 'started.marker');
+    const hangingScript = `require("node:fs").writeFileSync(${JSON.stringify(startedMarker)}, "1"); setInterval(() => {}, 1000);`;
 
     await ingress.reconcile(
       buildConfig(port, {
         mcpServers: {
           alpha: {
-            url: `http://127.0.0.1:${slowUpstreamPort}/mcp`,
+            command: process.execPath,
+            args: ['-e', hangingScript],
             legacyProtocol: false,
           },
         },
@@ -664,7 +625,16 @@ describe('GatewayIngress admission guards and lifecycle', () => {
     );
 
     const firstTest = ingress.testServer('alpha');
-    await checkStarted.promise;
+    const deadline = Date.now() + 5_000;
+    while (true) {
+      const exists = await fs
+        .stat(startedMarker)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) break;
+      if (Date.now() > deadline) throw new Error('Timed out waiting for hanging server to start.');
+      await Bun.sleep(10);
+    }
 
     // While one testServer is in flight, a second concurrent testServer rejects
     await expectAsyncGatewayError(
@@ -680,7 +650,6 @@ describe('GatewayIngress admission guards and lifecycle', () => {
       'Cancelled',
       'The test stopped because the gateway or this server changed.',
     );
-    checkGate.resolve();
     await closePromise;
   });
 
@@ -705,7 +674,6 @@ describe('GatewayIngress admission guards and lifecycle', () => {
       initialConfig,
       (error) => errors.push(error),
       logs,
-      undefined,
       undefined,
       preventIdleSleep,
     );
@@ -797,46 +765,6 @@ describe('GatewayIngress admission guards and lifecycle', () => {
 });
 
 describe('checkEndpoint', () => {
-  test('rejects link-local/cloud-metadata url or server.url and invalid upstream URLs', async () => {
-    const controller = new AbortController();
-
-    await expectAsyncGatewayError(
-      () =>
-        checkEndpoint({
-          url: new URL('http://169.254.169.254/mcp'),
-          token: GLOBAL_TOKEN,
-          server: { command: process.execPath },
-          stopped: controller.signal,
-        }),
-      'NetworkPolicy',
-      'Link-local and cloud metadata upstream addresses are not allowed.',
-    );
-
-    await expectAsyncGatewayError(
-      () =>
-        checkEndpoint({
-          url: new URL('http://127.0.0.1:41234/mcp/cloud'),
-          token: GLOBAL_TOKEN,
-          server: { url: 'http://169.254.169.254/mcp' },
-          stopped: controller.signal,
-        }),
-      'NetworkPolicy',
-      'Link-local and cloud metadata upstream addresses are not allowed.',
-    );
-
-    await expectAsyncGatewayError(
-      () =>
-        checkEndpoint({
-          url: new URL('http://127.0.0.1:41234/mcp/bad'),
-          token: GLOBAL_TOKEN,
-          server: { url: 'not-a-url' },
-          stopped: controller.signal,
-        }),
-      'InvalidConfig',
-      'An upstream URL is invalid.',
-    );
-  });
-
   test('succeeds against a live 2026-07-28 endpoint and a legacy 2025-03-26 session endpoint', async () => {
     const seenAuth: string[] = [];
     const modernPort = await startMockServer(async (req, res) => {
@@ -863,7 +791,7 @@ describe('checkEndpoint', () => {
     const modernResult = await checkEndpoint({
       url: new URL(`http://127.0.0.1:${modernPort}/mcp/modern`),
       token: GLOBAL_TOKEN,
-      server: { url: `http://127.0.0.1:${modernPort}/upstream`, legacyProtocol: false },
+      server: { command: process.execPath, legacyProtocol: false },
       stopped: new AbortController().signal,
     });
     expect(modernResult).toEqual({ protocolVersion: MODERN_VERSION });
@@ -916,7 +844,7 @@ describe('checkEndpoint', () => {
     expect(terminatedSession).toBe(true);
   });
 
-  test('explains -32601, -32603 (missing binary vs existing binary vs http), gateway HTTP refusals, 504 timeout, fallback handshake failures, and pre-aborted signals', async () => {
+  test('explains -32601, -32603 (missing binary vs existing binary), gateway HTTP refusals, 504 timeout, fallback handshake failures, and pre-aborted signals', async () => {
     // -32601 METHOD_NOT_FOUND when legacyProtocol: false
     const methodNotFoundPort = await startMockServer(async (req, res) => {
       const message = await readBodyJson(req);
@@ -975,32 +903,6 @@ describe('checkEndpoint', () => {
       () => ingress.testServer('exitsImmediately'),
       'BackendFailure',
       "The server stopped before it answered. If Command starts another program, add that program's folder to PATH in Environment, save, and test again. See Logs.",
-    );
-
-    // -32603 PROCESS_FAILED on an HTTP server entry
-    const processFailedPort = await startMockServer(async (req, res) => {
-      const message = await readBodyJson(req);
-      const id = isRecord(message) ? (message.id ?? null) : null;
-      res.writeHead(500, { 'content-type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32603, message: 'Upstream failed' },
-        }),
-      );
-    });
-
-    await expectAsyncGatewayError(
-      () =>
-        checkEndpoint({
-          url: new URL(`http://127.0.0.1:${processFailedPort}/mcp/remote`),
-          token: GLOBAL_TOKEN,
-          server: { url: `http://127.0.0.1:${processFailedPort}/upstream` },
-          stopped: new AbortController().signal,
-        }),
-      'BackendFailure',
-      'The upstream server did not answer. Check Upstream URL and Headers. See Logs.',
     );
 
     // Gateway HTTP refusals (401 and 403)
@@ -1213,7 +1115,6 @@ describe('McpGatewayController lifecycle and invariants', () => {
   });
 
   test('supports autoStart, start, testServer, readLogs/clearLogs, and stop', async () => {
-    const upstreamPort = await startModernMcpUpstream();
     const port = await reservePort();
     const configPath = await createTempConfigPath();
     await fs.writeFile(
@@ -1227,7 +1128,8 @@ describe('McpGatewayController lifecycle and invariants', () => {
         },
         mcpServers: {
           modern: {
-            url: `http://127.0.0.1:${upstreamPort}/mcp`,
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
           },
           off: {
             command: process.execPath,

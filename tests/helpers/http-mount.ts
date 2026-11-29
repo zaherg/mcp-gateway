@@ -15,7 +15,7 @@ import {
 } from '@mcp-gateway/core/limits';
 import { LogBuffer } from '@mcp-gateway/core/logs';
 import type { GatewayRequest } from '@mcp-gateway/core/sessions';
-import type { HttpServerConfig, StdioServerConfig } from '@mcp-gateway/shared/types';
+import type { StdioServerConfig } from '@mcp-gateway/shared/types';
 
 export const encodeBase64Header = (value: string) =>
   `=?base64?${Buffer.from(value, 'utf8').toString('base64')}?=`;
@@ -105,7 +105,7 @@ const defaultTrackCleanup = registerAsyncCleanups();
 
 export const createMountHarness = async (options: {
   name?: string;
-  server: (StdioServerConfig | HttpServerConfig) & { logTraffic?: boolean };
+  server: StdioServerConfig & { logTraffic?: boolean };
   admission?: ResourceAdmission;
   calls?: BackendCalls;
   sessionAdmission?: ResourceAdmission;

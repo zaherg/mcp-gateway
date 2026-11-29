@@ -31,8 +31,7 @@ const baseProps: typeof OverviewProps.Type = {
   servers: [
     {
       name: 'bear',
-      transport: 'http',
-      target: 'http://127.0.0.1:4001/mcp',
+      target: '/Applications/Bear.app/Contents/MacOS/bearcli mcp-server',
       disabled: false,
       status: 'mounted',
       hasLive: true,
@@ -122,11 +121,11 @@ describe('OverviewView Play tests', () => {
         // Operational error alert dismiss.
         const opPlay = yield* HtmlPlay.make(OverviewView, {
           ...baseProps,
-          operationalError: { code: 'BridgeTimeout', message: 'Upstream timed out' },
+          operationalError: { code: 'BridgeTimeout', message: 'Backend timed out' },
         });
         yield* opPlay
           .expect(HtmlLocator.role('alert'))
-          .toHaveText('BridgeTimeout: Upstream timed out');
+          .toHaveText('BridgeTimeout: Backend timed out');
         yield* opPlay.click(HtmlLocator.role('button', { name: t('common.dismissError') }));
         assert.deepStrictEqual(opPlay.root.emitted, [OverviewEvent.DismissedOperationalError()]);
       }).pipe(Effect.provide(env));

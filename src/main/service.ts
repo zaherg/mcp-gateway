@@ -6,10 +6,8 @@ import { dirname, isAbsolute, join } from 'node:path';
 import * as z from 'zod/v4';
 
 import {
-  BLOCKED_UPSTREAM_HEADER,
   ENV_KEY_PATTERN,
   effectiveServerToken,
-  isDisallowedUpstreamUrl,
   parseConfig,
   previewConfig,
 } from '@mcp-gateway/core/config';
@@ -100,37 +98,10 @@ const cleanStringMap = (value: unknown, allowKey: (key: string) => boolean) => {
   return Object.keys(out).length > 0 ? out : undefined;
 };
 
-const parseExternalServerEntry = (entry: unknown, gatewayHost: string, gatewayPort: number) => {
-  if (!isRecord(entry)) return null;
-  const hasUrl = Object.hasOwn(entry, 'url');
-  if (hasUrl === Object.hasOwn(entry, 'command')) return null;
+const parseExternalServerEntry = (entry: unknown) => {
+  if (!isRecord(entry) || Object.hasOwn(entry, 'url') || !Object.hasOwn(entry, 'command'))
+    return null;
   const disabled = typeof entry.disabled === 'boolean' ? { disabled: entry.disabled } : {};
-
-  if (hasUrl) {
-    if (typeof entry.url !== 'string' || !entry.url.trim()) return null;
-    const u = URL.parse(entry.url);
-    if (
-      !u ||
-      !['http:', 'https:'].includes(u.protocol) ||
-      u.username ||
-      u.password ||
-      u.hash ||
-      isDisallowedUpstreamUrl(u)
-    )
-      return null;
-    const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
-    if (
-      [gatewayHost, '127.0.0.1', 'localhost'].includes(u.hostname) &&
-      port === gatewayPort &&
-      u.pathname.startsWith('/mcp/')
-    )
-      return null;
-    const headers = cleanStringMap(entry.headers, (k) => !BLOCKED_UPSTREAM_HEADER.test(k));
-    return headers === null
-      ? null
-      : { url: entry.url, ...(headers ? { headers } : {}), ...disabled };
-  }
-
   if (typeof entry.command !== 'string' || !entry.command.trim()) return null;
   if (
     entry.args !== undefined &&
@@ -437,11 +408,7 @@ export class AppService {
           for (const [name, raw] of Object.entries(parsedJson.mcpServers)) {
             if (!SAFE_NAME.test(name) || Object.hasOwn(nextServers, name)) continue;
             if (Object.keys(nextServers).length >= 64) break;
-            const valid = parseExternalServerEntry(
-              raw,
-              currentConfig.gateway.host,
-              currentConfig.gateway.port,
-            );
+            const valid = parseExternalServerEntry(raw);
             if (!valid) continue;
             nextServers[name] = valid;
             importedCount += 1;

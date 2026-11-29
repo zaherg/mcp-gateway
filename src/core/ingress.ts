@@ -8,7 +8,7 @@ import {
   createMount,
   type GatewayMount,
 } from '@mcp-gateway/core/adapter';
-import { effectiveServerToken, isHttpServer, serverFingerprint } from '@mcp-gateway/core/config';
+import { effectiveServerToken, serverFingerprint } from '@mcp-gateway/core/config';
 import { failure, visible } from '@mcp-gateway/core/errors';
 import {
   BackendCalls,
@@ -22,8 +22,6 @@ import {
   type CompiledPeerRange,
   compileAllowedPeers,
   peerAllowed,
-  rejectSelfProxy,
-  type SelfProxyOptions,
   selectInterface,
   validateHostHeader,
   validateOriginHeader,
@@ -129,14 +127,12 @@ export class GatewayIngress {
     config: GatewayConfig,
     report: (error: VisibleError) => void,
     logs = new LogBuffer(),
-    control?: SelfProxyOptions,
     onInterfaceLost?: (ingress: GatewayIngress) => void,
     preventIdleSleep?: PreventIdleSleep,
   ) {
-    await rejectSelfProxy(config, control);
     const ingress = new GatewayIngress(config, report, logs, onInterfaceLost, preventIdleSleep);
     try {
-      await ingress.reconcile(config, control);
+      await ingress.reconcile(config);
       await new Promise<void>((resolve, reject) => {
         const failed = (error: Error) =>
           reject(
@@ -178,7 +174,6 @@ export class GatewayIngress {
       const error = this.backendErrors.get(name);
       return {
         name,
-        type: isHttpServer(server) ? 'http' : 'stdio',
         endpoint: `${this.address}/mcp/${name}`,
         enabled: !server.disabled,
         status: server.disabled
@@ -225,8 +220,7 @@ export class GatewayIngress {
     }
   }
 
-  async reconcile(config: GatewayConfig, control?: SelfProxyOptions) {
-    await rejectSelfProxy(config, control);
+  async reconcile(config: GatewayConfig) {
     if (this.closed) throw failure('Closed', 'The listener is closed.');
     const previous = this.config;
     this.config = config;

@@ -1,6 +1,6 @@
 import { afterEach } from 'bun:test';
 import { chmod, writeFile } from 'node:fs/promises';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 import { Layer } from 'effect';
@@ -16,7 +16,6 @@ import {
   WhatsNewStore,
 } from '@mcp-gateway/main/preferences-store';
 import { AppService, type LoginManager } from '@mcp-gateway/main/service';
-import { isRecord } from '@mcp-gateway/shared/config-document';
 import { CATALOG_LOCALES } from '@mcp-gateway/shared/i18n';
 import type {
   AppClient,
@@ -28,7 +27,7 @@ import type {
 } from '@mcp-gateway/shared/types';
 import { registerTempDirLifecycle } from './core';
 import { installDomEnvironment, type MountedView, mountEffectView } from './dom';
-import { closeServer, listen, readBodyText } from './http-mount';
+import { closeServer, listen } from './http-mount';
 import { makeUpdateStatus, setNavigatorLanguages } from './mainview';
 
 const activeCleanups: Array<() => Promise<void> | void> = [];
@@ -73,130 +72,6 @@ export const STDIO_MCP_SERVER_SCRIPT = [
   '}',
   '});',
 ].join(' ');
-
-export interface RecordedUpstreamRequest {
-  method: string;
-  headers: Record<string, string | string[] | undefined>;
-  body: unknown;
-}
-
-export interface UpstreamHttpMcpServer {
-  url: string;
-  requests: RecordedUpstreamRequest[];
-  close: () => Promise<void>;
-}
-
-const sendJson = (res: ServerResponse, status: number, payload: unknown) => {
-  res.writeHead(status, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(payload));
-};
-
-export const startUpstreamHttpMcpServer = async () => {
-  const requests: RecordedUpstreamRequest[] = [];
-  const handlePost = async (req: IncomingMessage, res: ServerResponse) => {
-    const raw = await readBodyText(req);
-    const body: unknown = raw.length > 0 ? JSON.parse(raw) : null;
-    requests.push({ method: req.method ?? 'POST', headers: { ...req.headers }, body });
-    if (!isRecord(body)) {
-      res.writeHead(400).end();
-      return;
-    }
-    const method = typeof body.method === 'string' ? body.method : '';
-    const params = isRecord(body.params) ? body.params : undefined;
-    if (method === 'server/discover') {
-      sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: body.id,
-        result: {
-          supportedVersions: [MODERN_VERSION],
-          protocolVersion: MODERN_VERSION,
-          capabilities: { tools: {} },
-          serverInfo: { name: 'e2e-http', version: '1.0.0' },
-        },
-      });
-    } else if (method === 'initialize') {
-      const requested =
-        typeof params?.protocolVersion === 'string' ? params.protocolVersion : MODERN_VERSION;
-      sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: body.id,
-        result: {
-          protocolVersion: requested,
-          capabilities: { tools: {} },
-          serverInfo: { name: 'e2e-http', version: '1.0.0' },
-        },
-      });
-    } else if (method === 'notifications/initialized') {
-      res.writeHead(202).end();
-    } else if (method === 'ping') {
-      sendJson(res, 200, { jsonrpc: '2.0', id: body.id, result: {} });
-    } else if (method === 'tools/list') {
-      sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: body.id,
-        result: {
-          tools: [
-            {
-              name: 'echo_http',
-              description: 'Echo HTTP input and upstream key header',
-              inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
-            },
-          ],
-        },
-      });
-    } else if (method === 'tools/call') {
-      const args = isRecord(params?.arguments) ? params.arguments : undefined;
-      sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: body.id,
-        result: {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                text: args?.text ?? null,
-                upstreamKey: req.headers['x-upstream-key'] ?? null,
-              }),
-            },
-          ],
-        },
-      });
-    } else {
-      sendJson(res, 200, {
-        jsonrpc: '2.0',
-        id: body.id,
-        error: { code: -32601, message: 'Method not found' },
-      });
-    }
-  };
-
-  const server = createServer((req, res) => {
-    if (req.method === 'DELETE') {
-      requests.push({ method: 'DELETE', headers: { ...req.headers }, body: null });
-      res.writeHead(200).end();
-      return;
-    }
-    if (req.method !== 'POST') {
-      res.writeHead(405).end();
-      return;
-    }
-    void handlePost(req, res).catch(() => {
-      if (!res.headersSent) res.writeHead(500);
-      res.end();
-    });
-  });
-
-  const port = await listen(server);
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await closeServer(server);
-  };
-  activeCleanups.push(close);
-
-  return { url: `http://127.0.0.1:${port}/mcp`, requests, close };
-};
 
 export const createMemoryKeyStore = () => {
   const entries = new Map<string, string>();
