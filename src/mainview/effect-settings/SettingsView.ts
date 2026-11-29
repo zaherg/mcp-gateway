@@ -353,7 +353,7 @@ export const SettingsView = Html.component({
         .value(value)
         .on('input', ({ value: v }) => onChange(v))
         .on('change', ({ value: v }) => onChange(v))
-        .on('blur', onCommit)
+        .on('blur', () => onCommit())
         .on('keydown', (e) => (e.key === 'Enter' ? onCommit() : undefined), {
           preventDefault: true,
         });

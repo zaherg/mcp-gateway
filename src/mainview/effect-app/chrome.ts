@@ -39,14 +39,15 @@ const PHASE_TITLES: Record<UpdateStatusValue['phase'], MessageKey> = {
   error: 'sidebarUpdates.attention',
 };
 const SIDEBAR_UPDATE_BASE =
-  'sidebar-updates-button group/upd flex w-full min-w-0 cursor-pointer flex-col items-start justify-center gap-1 min-h-9 rounded-mac-item border border-transparent bg-transparent px-3 py-2 text-left whitespace-normal select-none transition-[background-color,color,opacity] outline-none focus-visible:shadow-[var(--mac-focus-ring)] disabled:cursor-not-allowed disabled:opacity-72 data-disabled:cursor-not-allowed data-disabled:opacity-72 enabled:active:bg-[linear-gradient(var(--mac-control-pressed),var(--mac-control-pressed))]';
+  'sidebar-updates-button group/upd flex w-full min-w-0 cursor-pointer flex-col items-start justify-center gap-1 min-h-9 rounded-mac-item border px-3 py-2 text-left whitespace-normal select-none transition-[background-color,color,opacity] outline-none focus-visible:shadow-[var(--mac-focus-ring)] disabled:cursor-not-allowed disabled:opacity-72 data-disabled:cursor-not-allowed data-disabled:opacity-72 enabled:active:bg-[linear-gradient(var(--mac-control-pressed),var(--mac-control-pressed))]';
 const ACCENT_UPDATE_PHASE =
   'bg-mac-fill-tertiary border-[color-mix(in_srgb,var(--mac-accent)_45%,var(--mac-border))] text-mac-label enabled:hover:bg-mac-fill-secondary';
 const SIDEBAR_UPDATE_PHASE: Record<UpdateStatusValue['phase'], string> = {
-  idle: 'text-mac-label-secondary enabled:hover:bg-mac-fill-tertiary enabled:hover:text-mac-label',
-  checking: 'text-mac-label enabled:hover:bg-mac-fill-tertiary',
-  restarting: 'text-mac-label enabled:hover:bg-mac-fill-tertiary',
-  downloading: 'bg-mac-fill-tertiary text-mac-label enabled:hover:bg-mac-fill-secondary',
+  idle: 'border-transparent bg-transparent text-mac-label-secondary enabled:hover:bg-mac-fill-tertiary enabled:hover:text-mac-label',
+  checking: 'border-transparent bg-transparent text-mac-label enabled:hover:bg-mac-fill-tertiary',
+  restarting: 'border-transparent bg-transparent text-mac-label enabled:hover:bg-mac-fill-tertiary',
+  downloading:
+    'border-transparent bg-mac-fill-tertiary text-mac-label enabled:hover:bg-mac-fill-secondary',
   available: ACCENT_UPDATE_PHASE,
   ready: ACCENT_UPDATE_PHASE,
   error:

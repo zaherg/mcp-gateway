@@ -155,7 +155,12 @@ export const openNativeDesktop = (path: string) => {
     preventIdleSleep: () => {
       const activity = symbols.mcp_begin_idle_sleep_assertion();
       if (!activity) throw new Error('macOS did not grant the idle sleep assertion.');
-      return () => symbols.mcp_end_idle_sleep_assertion(activity);
+      let ended = false;
+      return () => {
+        if (ended) return;
+        ended = true;
+        symbols.mcp_end_idle_sleep_assertion(activity);
+      };
     },
     setMinimumWindowSize: (window: { ptr: Pointer | null }, width: number, height: number) => {
       if (!window.ptr) throw new Error('The window no longer exists.');

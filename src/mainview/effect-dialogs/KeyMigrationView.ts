@@ -98,7 +98,7 @@ export const KeyMigrationView = Html.component({
         ...items.map(([label, msg, variant = 'secondary', disabled = false]) =>
           button(h, variant, 'xl')
             .disabled(busy || disabled)
-            .on('click', msg)
+            .on('click', () => msg())
             .children(label),
         ),
       );

@@ -138,7 +138,8 @@ static void markQuitSignal(int value) { (void)value; atomic_store_explicit(&quit
 MCP_EXPORT int mcp_quit_signal_install(void) {
   __block int result = 0;
   // Install on the main queue after Electrobun sets SIG_IGN so it cannot overwrite our handler.
-  dispatch_sync(dispatch_get_main_queue(), ^{
+  // Run inline on the main thread instead of deadlocking; the SIG_IGN check reports early calls.
+  mcpRunOnMain(^{
     struct sigaction prevInt, prevTerm, observer = {0};
     if (sigaction(SIGINT, NULL, &prevInt) != 0 || sigaction(SIGTERM, NULL, &prevTerm) != 0) { result = -1; return; }
     if (prevInt.sa_handler == markQuitSignal && prevTerm.sa_handler == markQuitSignal) return;

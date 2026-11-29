@@ -173,16 +173,18 @@ pre {
 .led.error {
   background: var(--mac-red);
 }
-h1 {
-  font-size: 26px;
-  font-weight: 600;
-  letter-spacing: -0.4px;
-  line-height: 1.2;
-}
-h2,
-h3 {
-  font-size: 15px;
-  font-weight: 600;
+@layer base {
+  h1 {
+    font-size: 26px;
+    font-weight: 600;
+    letter-spacing: -0.4px;
+    line-height: 1.2;
+  }
+  h2,
+  h3 {
+    font-size: 15px;
+    font-weight: 600;
+  }
 }
 .raw-code-editor {
   width: 100%;

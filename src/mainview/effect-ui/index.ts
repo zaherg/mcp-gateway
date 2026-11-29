@@ -151,7 +151,8 @@ export const button = <M>(
   h.button
     .attrs({ type: 'button', 'data-slot': 'button', 'data-variant': variant, 'data-size': size })
     .class(
-      `${BUTTON_BASE} ${BUTTON_VARIANTS[variant]} ${BUTTON_SIZES[size]}${extra ? ` ${extra}` : ''}`,
+      // Link buttons sit inline in text, so size padding and height must not override them.
+      `${BUTTON_BASE} ${BUTTON_VARIANTS[variant]}${variant === 'link' ? '' : ` ${BUTTON_SIZES[size]}`}${extra ? ` ${extra}` : ''}`,
     );
 
 export const alertClasses = (kind: AlertKind = 'error', extra?: string) =>

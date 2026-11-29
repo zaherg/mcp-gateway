@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams, type SpawnOptions, spawn } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { constants } from 'node:os';
@@ -26,12 +26,14 @@ import {
   writeJsonRpcError,
 } from '@mcp-gateway/core/limits';
 import { LogBuffer } from '@mcp-gateway/core/logs';
-import { BackendProcesses, childEnvironment } from '@mcp-gateway/core/process';
+import { BackendProcesses } from '@mcp-gateway/core/process';
 import {
   type Command,
   createSessions,
+  drained,
   type GatewayLogger,
   type GatewayRequest,
+  spawnStdio,
 } from '@mcp-gateway/core/sessions';
 import { isRecord } from '@mcp-gateway/shared/config-document';
 import type { LogLevel, StdioServerConfig } from '@mcp-gateway/shared/types';
@@ -62,8 +64,6 @@ const SSE_HEADERS = {
   Connection: 'keep-alive',
   'X-Accel-Buffering': 'no',
 };
-const SUPPRESSED_STDERR =
-  'Child stderr output suppressed (enable traffic logging or inspect redacted diagnostics).';
 
 const ENCODED_PREFIX = '=?base64?';
 const ENCODED_SUFFIX = '?=';
@@ -113,54 +113,6 @@ const endStatus = (res: ServerResponse, status: number) => {
   res.statusCode = status;
   res.end();
 };
-
-export function writeText(res: ServerResponse, status: number, body: string) {
-  if (res.headersSent || res.destroyed) return;
-  const payload = Buffer.from(body, 'utf8');
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Content-Length', String(payload.byteLength));
-  res.end(payload);
-}
-
-export function untilDrained(res: ServerResponse): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      res.off('drain', done).off('close', done);
-      resolve();
-    };
-    res.on('drain', done).on('close', done);
-  });
-}
-
-export function drained(responses: Iterable<ServerResponse>): Promise<void> | undefined {
-  const full = [...responses].filter((res) => res.writableNeedDrain);
-  return full.length ? Promise.all(full.map(untilDrained)).then(() => {}) : undefined;
-}
-
-export function spawnStdio(
-  cmd: Command,
-  spawnOptions: SpawnOptions,
-  logTraffic: boolean,
-  onStderr: (text: string) => void,
-): ChildProcessWithoutNullStreams {
-  const child = spawn(cmd.command, cmd.args, {
-    ...spawnOptions,
-    cwd: cmd.cwd,
-    env: childEnvironment(cmd.env),
-    stdio: 'pipe',
-    shell: false,
-  });
-  let reported = false;
-  child.stderr.on('data', (chunk: Buffer) => {
-    if (logTraffic) onStderr(chunk.toString('utf8'));
-    else if (!reported) {
-      reported = true;
-      onStderr(SUPPRESSED_STDERR);
-    }
-  });
-  return child;
-}
 
 const NAME_FIELDS = new Map([
   ['tools/call', 'name'],

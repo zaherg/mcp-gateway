@@ -83,7 +83,7 @@ const preflight = async () => {
 };
 
 const parseRelease = (text: string) => {
-  const r = parseJsonObject(text, 'The release description from gh is not JSON.');
+  const r = parseJsonObject(text, 'The release description from gh');
   if (
     !Array.isArray(r.assets) ||
     !r.assets.every((a) => typeof (a as { name?: unknown })?.name === 'string') ||

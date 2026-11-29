@@ -1,4 +1,9 @@
-import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import {
+  type ChildProcess,
+  type ChildProcessWithoutNullStreams,
+  type SpawnOptions,
+  spawn,
+} from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
@@ -9,7 +14,6 @@ import {
   type JSONRPCMessage,
 } from '@modelcontextprotocol/sdk/types.js';
 
-import { drained, spawnStdio, writeText } from '@mcp-gateway/core/adapter';
 import { failure } from '@mcp-gateway/core/errors';
 import {
   BACKEND_CAPACITY_ERROR,
@@ -20,8 +24,59 @@ import {
   type WorkOwner,
   writeJsonRpcError,
 } from '@mcp-gateway/core/limits';
-import type { BackendProcesses } from '@mcp-gateway/core/process';
+import { type BackendProcesses, childEnvironment } from '@mcp-gateway/core/process';
 import type { LogLevel } from '@mcp-gateway/shared/types';
+
+const SUPPRESSED_STDERR =
+  'Child stderr output suppressed (enable traffic logging or inspect redacted diagnostics).';
+
+export function writeText(res: ServerResponse, status: number, body: string) {
+  if (res.headersSent || res.destroyed) return;
+  const payload = Buffer.from(body, 'utf8');
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Length', String(payload.byteLength));
+  res.end(payload);
+}
+
+function untilDrained(res: ServerResponse): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off('drain', done).off('close', done);
+      resolve();
+    };
+    res.on('drain', done).on('close', done);
+  });
+}
+
+export function drained(responses: Iterable<ServerResponse>): Promise<void> | undefined {
+  const full = [...responses].filter((res) => res.writableNeedDrain);
+  return full.length ? Promise.all(full.map(untilDrained)).then(() => {}) : undefined;
+}
+
+export function spawnStdio(
+  cmd: Command,
+  spawnOptions: SpawnOptions,
+  logTraffic: boolean,
+  onStderr: (text: string) => void,
+): ChildProcessWithoutNullStreams {
+  const child = spawn(cmd.command, cmd.args, {
+    ...spawnOptions,
+    cwd: cmd.cwd,
+    env: childEnvironment(cmd.env),
+    stdio: 'pipe',
+    shell: false,
+  });
+  let reported = false;
+  child.stderr.on('data', (chunk: Buffer) => {
+    if (logTraffic) onStderr(chunk.toString('utf8'));
+    else if (!reported) {
+      reported = true;
+      onStderr(SUPPRESSED_STDERR);
+    }
+  });
+  return child;
+}
 
 // Session-based MCP (2025-11-25 and earlier) for endpoints that opt in.
 const SESSION_IDLE_MS = 60_000;

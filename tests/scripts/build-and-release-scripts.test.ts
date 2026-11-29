@@ -499,7 +499,7 @@ describe('scripts/update-artifacts.ts', () => {
         verifyEmbeddedMetadata('{bad json', { identifier: PRODUCTION_IDENTIFIER }),
       ).toThrow('Embedded metadata contains invalid JSON.');
       expect(() => verifyEmbeddedMetadata('[]', { identifier: PRODUCTION_IDENTIFIER })).toThrow(
-        'Update metadata must be an object.',
+        'Embedded metadata must be an object.',
       );
 
       const valid = {

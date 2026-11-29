@@ -76,14 +76,14 @@ export const redactedUrl = (raw: string) => {
   }
 };
 
-export const parseJsonObject = (text: string, invalidJsonMessage: string) => {
+export const parseJsonObject = (text: string, label: string) => {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
-    throw new Error(invalidJsonMessage);
+    throw new Error(`${label} contains invalid JSON.`);
   }
-  if (!isRecord(value)) throw new Error('Update metadata must be an object.');
+  if (!isRecord(value)) throw new Error(`${label} must be an object.`);
   return value;
 };
 
@@ -98,7 +98,7 @@ export const verifyEmbeddedMetadata = (
   text: string,
   exp: { identifier: string; channel?: string; version?: string; hash?: string; baseUrl?: string },
 ) => {
-  const m = parseJsonObject(text, 'Embedded metadata contains invalid JSON.');
+  const m = parseJsonObject(text, 'Embedded metadata');
   if (
     m.identifier !== exp.identifier ||
     m.channel !== (exp.channel ?? 'stable') ||
@@ -113,8 +113,8 @@ export const verifyEmbeddedMetadata = (
 
 const parseManifest = (text: string, identifier: string, version?: string) => {
   const { updates } = releaseFiles(identifier);
-  const m = parseJsonObject(text, 'Update manifest contains invalid JSON.');
-  if (!isRecord(m.artifact)) throw new Error('Update metadata must be an object.');
+  const m = parseJsonObject(text, 'Update manifest');
+  if (!isRecord(m.artifact)) throw new Error('Update manifest artifact must be an object.');
   const { artifact } = m;
   if (
     m.schemaVersion !== 1 ||

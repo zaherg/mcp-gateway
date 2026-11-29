@@ -104,18 +104,52 @@ const streamFromSubscribe = <A, B = A>(
       )
     : Stream.never;
 
-const keys = (s: string) => s.split(' ') as (keyof GatewayRpcRequests)[];
-const SNAP_KEYS = keys('snapshot start stop dismissKeyReminder setLanguage setAppearance');
-const PASS_KEYS = keys(
-  'confirmDiscard confirmDeleteServer testServer copyEndpoint copyClientConfig revealConfig openConfigInEditor dismissWhatsNew updatesCheck updatesInstall updatesSetAutomatic readLogs clearLogs',
-);
-const TEST_UNAVAIL_KEYS = keys(
-  'snapshot start stop saveConfig migrateKeys dismissKeyReminder importExternalServers updatesCheck updatesInstall updatesSetAutomatic setLanguage setAppearance',
-);
-const TEST_NULL_KEYS =
-  'copyEndpoint copyClientConfig revealConfig openConfigInEditor dismissWhatsNew updatesRestart'.split(
-    ' ',
-  );
+type RpcKeys = readonly (keyof GatewayRpcRequests)[];
+const SNAP_KEYS = [
+  'snapshot',
+  'start',
+  'stop',
+  'dismissKeyReminder',
+  'setLanguage',
+  'setAppearance',
+] as const satisfies RpcKeys;
+const PASS_KEYS = [
+  'confirmDiscard',
+  'confirmDeleteServer',
+  'testServer',
+  'copyEndpoint',
+  'copyClientConfig',
+  'revealConfig',
+  'openConfigInEditor',
+  'dismissWhatsNew',
+  'updatesCheck',
+  'updatesInstall',
+  'updatesSetAutomatic',
+  'readLogs',
+  'clearLogs',
+] as const satisfies RpcKeys;
+const TEST_UNAVAIL_KEYS = [
+  'snapshot',
+  'start',
+  'stop',
+  'saveConfig',
+  'migrateKeys',
+  'dismissKeyReminder',
+  'importExternalServers',
+  'updatesCheck',
+  'updatesInstall',
+  'updatesSetAutomatic',
+  'setLanguage',
+  'setAppearance',
+] as const satisfies RpcKeys;
+const TEST_NULL_KEYS = [
+  'copyEndpoint',
+  'copyClientConfig',
+  'revealConfig',
+  'openConfigInEditor',
+  'dismissWhatsNew',
+  'updatesRestart',
+] as const satisfies readonly (keyof GatewayRpcShape)[];
 
 export class GatewayRpc extends Context.Service<GatewayRpc, GatewayRpcShape>()(
   'mcp-gateway/GatewayRpc',

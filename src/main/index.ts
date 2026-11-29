@@ -50,10 +50,21 @@ const SERVER_STATUS_META = {
   disabled: ['○', 'overview.status.disabled'],
   stopped: ['○', 'overview.status.stopped'],
 } as const;
-const WRAPPED_HANDLERS = (
-  'start stop saveConfig importExternalServers migrateKeys dismissKeyReminder dismissWhatsNew ' +
-  'updatesCheck updatesInstall updatesSetAutomatic setLanguage setAppearance updatesRestart'
-).split(' ');
+const WRAPPED_HANDLERS = [
+  'start',
+  'stop',
+  'saveConfig',
+  'importExternalServers',
+  'migrateKeys',
+  'dismissKeyReminder',
+  'dismissWhatsNew',
+  'updatesCheck',
+  'updatesInstall',
+  'updatesSetAutomatic',
+  'setLanguage',
+  'setAppearance',
+  'updatesRestart',
+] as const satisfies readonly (keyof AppRPC['bun']['requests'])[];
 
 const originalBunServe = Bun.serve.bind(Bun);
 Bun.serve = ((options: Parameters<typeof Bun.serve>[0]) =>

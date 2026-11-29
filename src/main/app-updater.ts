@@ -411,9 +411,11 @@ export class AppUpdater implements UpdateRuntime {
     if (entry.status === 'error') return this.fail(errorMessage(entry.message), {}, publish);
     if (entry.status === 'update-available' || entry.status === 'download-complete') {
       const ready = entry.status === 'download-complete';
-      if (this.eligible(info.version))
-        this.setPhase(ready ? 'ready' : 'available', { availableVersion: info.version }, publish);
-      else if (publish)
+      if (this.eligible(info.version)) {
+        // A live download becomes ready only after performDownload verifies it.
+        if (!(ready && publish))
+          this.setPhase(ready ? 'ready' : 'available', { availableVersion: info.version }, publish);
+      } else if (publish)
         this.fail(
           'The offered update version is not eligible.',
           ready ? {} : { availableVersion: null },

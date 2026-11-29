@@ -201,7 +201,7 @@ export const AttachCodeMirror = Mount.makeStream(
             });
 
             const prev = lastSynced;
-            const cleanOutOfSync = !args.dirty && view.state.doc.toString() !== nextRawText;
+            const cleanOutOfSync = !args.dirty && view.state.sliceDoc() !== nextRawText;
             if (
               cleanOutOfSync ||
               prev.text !== nextRawText ||

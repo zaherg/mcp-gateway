@@ -145,6 +145,7 @@ describe('src/core/process.ts — environment isolation', () => {
     const serverEnv = {
       PATH: '/custom/bin:/usr/bin',
       CUSTOM_API_URL: 'https://example.internal',
+      NODE_OPTIONS_PROFILE: 'kept',
       NODE_OPTIONS: '--max-old-space-size=4096',
       bun_options: '--smol',
       DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
@@ -163,6 +164,7 @@ describe('src/core/process.ts — environment isolation', () => {
       LC_ALL: 'en_US.UTF-8',
       XDG_CONFIG_HOME: '/Users/tester/.config',
       CUSTOM_API_URL: 'https://example.internal',
+      NODE_OPTIONS_PROFILE: 'kept',
     });
     expect(parentEnv).toEqual(parentSnapshot);
     expect(serverEnv).toEqual(serverSnapshot);

@@ -33,7 +33,14 @@ const unreleasedRange = (text: string) => {
 const render = async () => {
   let result: Awaited<ReturnType<typeof captureCommand>>;
   try {
-    result = await captureCommand(['git-cliff', '--unreleased']);
+    result = await captureCommand([
+      'git-cliff',
+      '--repository',
+      PROJECT_ROOT,
+      '--config',
+      join(PROJECT_ROOT, 'cliff.toml'),
+      '--unreleased',
+    ]);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT')
       throw new Error('git-cliff is not installed. Install it, then run this again.');

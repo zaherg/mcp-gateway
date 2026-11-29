@@ -22,7 +22,7 @@ const SAFE_PARENT_ENV_KEYS = new Set(
 );
 
 export const isBlockedEnvironmentKey = (key: string) =>
-  /^(?:NODE_OPTIONS|BUN_OPTIONS|(?:DY)?LD_)/i.test(key);
+  /^(?:(?:NODE|BUN)_OPTIONS$|(?:DY)?LD_)/i.test(key);
 
 export const childEnvironment = (
   serverEnv?: Readonly<Record<string, string>>,

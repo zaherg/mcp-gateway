@@ -221,7 +221,7 @@ export type AppRPC = {
       confirmDiscard: Req<boolean>;
       confirmDeleteServer: Req<boolean, { name: string }>;
       copyEndpoint: Req<null, { name: string }>;
-      copyClientConfig: Req<null, { name: string }>;
+      copyClientConfig: Req<null, { name: string; redact?: boolean }>;
       openSocialLink: Req<null, { target: SocialLinkTarget }>;
       revealConfig: Req<null>;
       openConfigInEditor: Req<null>;
