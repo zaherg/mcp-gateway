@@ -3,7 +3,11 @@ import { Html } from '@effect/ui/html';
 import { Effect, Layer, Schema, Stream } from 'effect';
 
 import { LocaleSchema, OperationalErrorSchema } from '@mcp-gateway/mainview/effect-app/schemas';
-import { formatRpcError, GatewayRpc } from '@mcp-gateway/mainview/effect-app/services';
+import {
+  formatRpcError,
+  GatewayRpc,
+  type RpcOutcome,
+} from '@mcp-gateway/mainview/effect-app/services';
 import {
   isTestOutdated,
   resolveTestBlockedKey,
@@ -53,6 +57,16 @@ export const TestServerOutcome = UiSchema.TaggedEnum({
   Unavailable: {},
 });
 export type TestServerOutcomeValue = typeof TestServerOutcome.Type;
+
+const toTestOutcome = (
+  o: RpcOutcome<{ readonly protocolVersion: string }>,
+): TestServerOutcomeValue => {
+  if (o.ok) return TestServerOutcome.Passed({ protocolVersion: o.value.protocolVersion });
+  if (o.error.kind === 'bridge') return TestServerOutcome.Unavailable();
+  if (o.error.code === 'Cancelled')
+    return TestServerOutcome.Cancelled({ message: o.error.message });
+  return TestServerOutcome.Failed({ message: o.error.message });
+};
 
 export const OverviewProps = S.Struct({
   locale: LocaleSchema,
@@ -156,13 +170,7 @@ export class TestServer extends Command.Service<TestServer>()('mcp-gateway/overv
             OverviewMessage.TestServerCompleted({
               name,
               revision: expectedRevision,
-              outcome: o.ok
-                ? TestServerOutcome.Passed({ protocolVersion: o.value.protocolVersion })
-                : o.error.kind === 'bridge'
-                  ? TestServerOutcome.Unavailable()
-                  : o.error.code === 'Cancelled'
-                    ? TestServerOutcome.Cancelled({ message: o.error.message })
-                    : TestServerOutcome.Failed({ message: o.error.message }),
+              outcome: toTestOutcome(o),
             }),
           ),
     ),
@@ -185,15 +193,21 @@ const resolveTestOutcome = (
   outcome: TestServerOutcomeValue,
 ): ServerTestRecord => {
   const t = translator(locale);
-  const state: ServerTestState =
-    outcome._tag === 'Passed' ? 'passed' : outcome._tag === 'Cancelled' ? 'cancelled' : 'failed';
-  const message =
-    outcome._tag === 'Passed'
-      ? t('overview.testPassed', { version: outcome.protocolVersion })
-      : outcome._tag === 'Unavailable'
-        ? t('overview.testUnavailable')
-        : outcome.message;
-  return { name, revision, state, message };
+  switch (outcome._tag) {
+    case 'Passed':
+      return {
+        name,
+        revision,
+        state: 'passed',
+        message: t('overview.testPassed', { version: outcome.protocolVersion }),
+      };
+    case 'Cancelled':
+      return { name, revision, state: 'cancelled', message: outcome.message };
+    case 'Unavailable':
+      return { name, revision, state: 'failed', message: t('overview.testUnavailable') };
+    case 'Failed':
+      return { name, revision, state: 'failed', message: outcome.message };
+  }
 };
 
 type OverviewStep = Component.Step<

@@ -395,13 +395,10 @@ class Session {
   private fromClient(msg: JSONRPCMessage) {
     if (this.probe.accept(msg)) return;
     if ('id' in msg && 'method' in msg) {
-      const refused = this.calls.holds(this.work, msg.id)
-        ? DUPLICATE_REQUEST_ERROR
-        : !this.calls.admit(this.work, msg.id)
-          ? BACKEND_CAPACITY_ERROR
-          : undefined;
-      if (refused) {
-        const response: JSONRPCMessage = { jsonrpc: '2.0', id: msg.id, error: refused };
+      const duplicate = this.calls.holds(this.work, msg.id);
+      if (duplicate || !this.calls.admit(this.work, msg.id)) {
+        const error = duplicate ? DUPLICATE_REQUEST_ERROR : BACKEND_CAPACITY_ERROR;
+        const response: JSONRPCMessage = { jsonrpc: '2.0', id: msg.id, error };
         return this.fromChild(response, JSON.stringify(response), false);
       }
       this.pending.add(msg.id);

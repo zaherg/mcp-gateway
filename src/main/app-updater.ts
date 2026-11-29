@@ -159,11 +159,9 @@ const readPreference = async (dataDirectory: string) => {
       ? record.automaticUpdates
       : undefined;
   });
-  return result.status === 'missing'
-    ? { automaticUpdates: true, error: null }
-    : result.status === 'invalid'
-      ? { automaticUpdates: false, error: PREFERENCE_ERROR }
-      : { automaticUpdates: result.value, error: null };
+  if (result.status === 'missing') return { automaticUpdates: true, error: null };
+  if (result.status === 'invalid') return { automaticUpdates: false, error: PREFERENCE_ERROR };
+  return { automaticUpdates: result.value, error: null };
 };
 
 const errorMessage = (error: unknown, fallback = 'The update operation failed.') =>
@@ -186,12 +184,10 @@ const extractDownloadProgress = (entry?: UpdateStatusEntry, previous?: UpdateSta
   const rawProgress = pickNumber(details?.progress, info.progress, -Infinity, false, false);
   const downloadedBytes = rawBytes ?? previous?.downloadedBytes ?? 0;
   const totalBytes = rawTotal ?? previous?.totalBytes ?? null;
-  const progressPercent =
-    rawProgress !== null
-      ? clampPercent(rawProgress)
-      : totalBytes !== null && totalBytes > 0 && (rawBytes !== null || downloadedBytes > 0)
-        ? clampPercent((downloadedBytes / totalBytes) * 100)
-        : (previous?.progressPercent ?? 0);
+  let progressPercent = previous?.progressPercent ?? 0;
+  if (rawProgress !== null) progressPercent = clampPercent(rawProgress);
+  else if (totalBytes !== null && totalBytes > 0 && (rawBytes !== null || downloadedBytes > 0))
+    progressPercent = clampPercent((downloadedBytes / totalBytes) * 100);
   return { progressPercent, downloadedBytes, totalBytes };
 };
 
@@ -361,18 +357,17 @@ export class AppUpdater implements UpdateRuntime {
       const info = await Updater.checkForUpdate();
       if (this.stopped) return this.status();
       const eligible = info.updateAvailable && this.eligible(info.version);
-      this.setPhase(
-        eligible ? 'available' : info.updateAvailable || info.error ? 'error' : 'idle',
-        {
-          availableVersion: eligible ? info.version : null,
-          error: info.error
-            ? errorMessage(info.error)
-            : info.updateAvailable && !eligible
-              ? 'The offered update version is not eligible.'
-              : null,
-          checkedAt: new Date().toISOString(),
-        },
-      );
+      let error: string | null = null;
+      if (info.error) error = errorMessage(info.error);
+      else if (info.updateAvailable && !eligible)
+        error = 'The offered update version is not eligible.';
+      let phase: UpdateStatus['phase'] = error ? 'error' : 'idle';
+      if (eligible) phase = 'available';
+      this.setPhase(phase, {
+        availableVersion: eligible ? info.version : null,
+        error,
+        checkedAt: new Date().toISOString(),
+      });
       if (eligible && this.value.automaticUpdates) void this.download().catch(() => undefined);
     } catch (error) {
       if (!this.stopped) this.fail(errorMessage(error));

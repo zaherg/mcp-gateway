@@ -106,13 +106,13 @@ const runLogRpc = (
 ) =>
   effect.pipe(
     Effect.timeoutOption(`${LOG_LIMITS.requestTimeoutMs} millis`),
-    Effect.map((maybe) =>
-      Option.isNone(maybe)
-        ? onFailure({ kind: 'bridge', message: 'Local log request timed out.' })
-        : maybe.value.ok
-          ? onSuccess(maybe.value.value)
-          : onFailure({ kind: maybe.value.error.kind, message: formatRpcError(maybe.value.error) }),
-    ),
+    Effect.map((maybe) => {
+      if (Option.isNone(maybe))
+        return onFailure({ kind: 'bridge', message: 'Local log request timed out.' });
+      const outcome = maybe.value;
+      if (outcome.ok) return onSuccess(outcome.value);
+      return onFailure({ kind: outcome.error.kind, message: formatRpcError(outcome.error) });
+    }),
   );
 
 export class ReadLogsPage extends Command.Service<ReadLogsPage>()('mcp-gateway/logs/ReadLogsPage', {

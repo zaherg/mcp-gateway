@@ -27,12 +27,11 @@ export const updateCheckedLabel = (value: string | null, t: Translate): string =
       });
 };
 
-export const formatBytes = (bytes: number): string =>
-  bytes < 1024
-    ? `${bytes} B`
-    : bytes < 1024 * 1024
-      ? `${(bytes / 1024).toFixed(1)} KB`
-      : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+export const formatBytes = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
 
 const VERSIONED_STATUS: Partial<
   Record<UpdateStatusValue['phase'], readonly [MessageKey, MessageKey]>
