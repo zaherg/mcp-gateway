@@ -98,6 +98,7 @@ describe('effect-app services', () => {
         const tested = yield* rpc.testServer({ name: 'bear', expectedRevision: 'rev-1' });
         const copyEp = yield* rpc.copyEndpoint({ name: 'bear' });
         const copyCfg = yield* rpc.copyClientConfig({ name: 'bear', redact: true });
+        const social = yield* rpc.openSocialLink({ target: 'github' });
         const reveal = yield* rpc.revealConfig();
         const openEd = yield* rpc.openConfigInEditor();
         const dismissWN = yield* rpc.dismissWhatsNew();
@@ -134,6 +135,7 @@ describe('effect-app services', () => {
           tested,
           copyEp,
           copyCfg,
+          social,
           reveal,
           openEd,
           dismissWN,
@@ -165,6 +167,8 @@ describe('effect-app services', () => {
     assert.deepStrictEqual(results.tested, { ok: true, value: { protocolVersion: '2025-11-25' } });
     assert.deepStrictEqual(results.copyEp, { ok: true, value: null });
     assert.deepStrictEqual(results.copyCfg, { ok: true, value: null });
+    assert.deepStrictEqual(results.social, { ok: true, value: null });
+    assert.deepStrictEqual(bundle.calls.openSocialLink, [{ target: 'github' }]);
     assert.deepStrictEqual(results.reveal, { ok: true, value: null });
     assert.deepStrictEqual(results.openEd, { ok: true, value: null });
     assert.deepStrictEqual(results.dismissWN, { ok: true, value: null });

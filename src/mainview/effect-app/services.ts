@@ -46,7 +46,7 @@ type RpcMethod<R> = R extends { params: infer P; response: AppResult<infer T> }
     : (params: RedactParams<P>) => Effect.Effect<RpcOutcome<RedactValue<T>>>
   : never;
 
-type GatewayRpcRequests = Omit<AppRPC['bun']['requests'], 'openSocialLink' | 'updatesRestart'>;
+type GatewayRpcRequests = Omit<AppRPC['bun']['requests'], 'updatesRestart'>;
 
 export type GatewayRpcShape = {
   readonly [K in keyof GatewayRpcRequests]: RpcMethod<GatewayRpcRequests[K]>;
@@ -115,6 +115,7 @@ const PASS_KEYS = [
   'testServer',
   'copyEndpoint',
   'copyClientConfig',
+  'openSocialLink',
   'revealConfig',
   'openConfigInEditor',
   'dismissWhatsNew',
@@ -140,6 +141,7 @@ const TEST_UNAVAIL_KEYS = [
 const TEST_NULL_KEYS = [
   'copyEndpoint',
   'copyClientConfig',
+  'openSocialLink',
   'revealConfig',
   'openConfigInEditor',
   'dismissWhatsNew',

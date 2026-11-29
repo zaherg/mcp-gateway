@@ -892,8 +892,9 @@ describe('src/core/sessions.ts — Step 2: duplicate ID guard, cancelled-call ov
     const suppressedStderr = suppressedEntries.filter((entry) => entry.source === 'stderr');
     expect(suppressedStderr).toHaveLength(1);
     expect(suppressedStderr[0]?.text).toContain(
-      'Child stderr output suppressed (enable traffic logging or inspect redacted diagnostics).',
+      'Child stderr output suppressed to protect private data.',
     );
+    expect(suppressedStderr[0]?.text).not.toContain('enable traffic logging');
     for (const entry of suppressedEntries) {
       expect(entry.text).not.toContain('SECRET_STDERR_LINE_1');
       expect(entry.text).not.toContain('SECRET_STDERR_LINE_2');

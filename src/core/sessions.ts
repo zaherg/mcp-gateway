@@ -27,8 +27,7 @@ import {
 import { type BackendProcesses, childEnvironment } from '@mcp-gateway/core/process';
 import type { LogLevel } from '@mcp-gateway/shared/types';
 
-const SUPPRESSED_STDERR =
-  'Child stderr output suppressed (enable traffic logging or inspect redacted diagnostics).';
+const SUPPRESSED_STDERR = 'Child stderr output suppressed to protect private data.';
 
 export function writeText(res: ServerResponse, status: number, body: string) {
   if (res.headersSent || res.destroyed) return;

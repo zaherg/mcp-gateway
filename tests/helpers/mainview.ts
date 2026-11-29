@@ -5,6 +5,7 @@ import type {
   AppSnapshot,
   GatewaySnapshot,
   MenuCommand,
+  SocialLinkTarget,
   UpdateStatus,
 } from '@mcp-gateway/shared/types';
 import { fireEvent } from './dom';
@@ -132,6 +133,7 @@ export interface MockClientBundle {
     testServer: Array<{ name: string; expectedRevision: string }>;
     migrateKeys: Array<{ gateway: boolean; servers: string[]; expectedRevision: string }>;
     validateConfig: Array<{ text: string }>;
+    openSocialLink: Array<{ target: SocialLinkTarget }>;
     revealConfig: number;
     openConfigInEditor: number;
     dismissKeyReminder: number;
@@ -162,6 +164,7 @@ export const createMockAppClient = (
     testServer: [],
     migrateKeys: [],
     validateConfig: [],
+    openSocialLink: [],
     revealConfig: 0,
     openConfigInEditor: 0,
     dismissKeyReminder: 0,
@@ -261,7 +264,10 @@ export const createMockAppClient = (
     },
     copyEndpoint: async () => ({ ok: true, value: null }),
     copyClientConfig: async () => ({ ok: true, value: null }),
-    openSocialLink: async () => ({ ok: true, value: null }),
+    openSocialLink: async (params) => {
+      calls.openSocialLink.push(params);
+      return { ok: true, value: null };
+    },
     revealConfig: async () => {
       calls.revealConfig += 1;
       return { ok: true, value: null };

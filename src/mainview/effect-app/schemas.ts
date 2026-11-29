@@ -12,6 +12,7 @@ import {
   MENU_COMMANDS,
   NETWORK_KINDS,
   SERVER_STATUSES,
+  SOCIAL_LINK_TARGETS,
   UPDATE_PHASES,
 } from '@mcp-gateway/shared/types';
 
@@ -25,6 +26,7 @@ export const ConfigFormatSchema = S.Literals(['json', 'jsonc']);
 export const AppearancePreferenceSchema = S.Literals(APPEARANCE_PREFERENCES);
 export const MenuCommandSchema = S.Literals(MENU_COMMANDS);
 export const NetworkKindSchema = S.Literals(NETWORK_KINDS);
+export const SocialLinkTargetSchema = S.Literals(SOCIAL_LINK_TARGETS);
 const GatewayErrorCodeSchema = S.Literals(GATEWAY_ERROR_CODES);
 
 export const InterfaceChoiceSchema = S.Struct({

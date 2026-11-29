@@ -22,6 +22,7 @@ import {
   MAX_CONFIG_BYTES,
   parseConfigTree,
   SAFE_NAME,
+  TOKEN_PATTERN,
 } from '@mcp-gateway/shared/config-document';
 import type {
   ConfigFile,
@@ -141,7 +142,6 @@ const structureIssue = (value: unknown) => {
 };
 
 const TOKEN_RULE = '32 to 512 printable non-space ASCII characters.';
-const TOKEN_PATTERN = /^[\x21-\x7e]{32,512}$/;
 const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const KEY_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_ALLOWED_PEERS = 16;

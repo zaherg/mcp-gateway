@@ -26,6 +26,7 @@ import {
   KeyMigrationSchema,
   LocaleSchema,
   MenuCommandSchema,
+  SocialLinkTargetSchema,
   type Tab,
   TabSchema,
   UpdateStatusSchema,
@@ -97,6 +98,7 @@ export const GatewayOpActionSchema = UiSchema.TaggedEnum({
   Start: {},
   Stop: {},
   SaveConfig: { text: RedactedStr, expectedRevision: S.String, closeEditorOnSuccess: S.Boolean },
+  OpenSocialLink: { target: SocialLinkTargetSchema },
   RevealConfig: {},
   OpenConfigInEditor: {},
   DismissKeyReminder: {},
@@ -180,6 +182,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   RequestedDeleteServer: { name: S.String },
   ChangedLanguage: { preference: S.String },
   ChangedAppearance: { preference: S.String },
+  RequestedOpenSocialLink: { target: SocialLinkTargetSchema },
   RequestedRevealConfig: {},
   RequestedOpenConfigInEditor: {},
   RequestedDismissKeyReminder: {},
@@ -264,6 +267,8 @@ export class RunGatewayOperation extends Command.Service<RunGatewayOperation>()(
           return snap(rpc.stop());
         case 'DismissKeyReminder':
           return snap(rpc.dismissKeyReminder());
+        case 'OpenSocialLink':
+          return unit(rpc.openSocialLink(omitTag(action)));
         case 'RevealConfig':
           return unit(rpc.revealConfig());
         case 'OpenConfigInEditor':
@@ -805,6 +810,8 @@ export const AppView = Html.component({
         ? launchUnlockedOp($, GatewayOpActionSchema.SetAppearance({ preference: parsed }))
         : $.model;
     },
+    RequestedOpenSocialLink: ($, { target }) =>
+      launchUnlockedOp($, GatewayOpActionSchema.OpenSocialLink({ target })),
     RequestedRevealConfig: ($) => launchUnlockedOp($, GatewayOpActionSchema.RevealConfig()),
     RequestedOpenConfigInEditor: ($) =>
       launchUnlockedOp($, GatewayOpActionSchema.OpenConfigInEditor()),
@@ -1056,7 +1063,9 @@ export const AppView = Html.component({
       title: model.title,
       snapshot,
       locale,
+      socialLinksDisabled: busy || configurationLocked,
       onSelectTab: (next) => AppMessage.SelectedTab({ tab: next }),
+      onOpenSocialLink: (target) => AppMessage.RequestedOpenSocialLink({ target }),
       sidebarUpdates: renderSidebarUpdates(h, {
         updateState,
         disabled: d.updatesTriggerDisabled,

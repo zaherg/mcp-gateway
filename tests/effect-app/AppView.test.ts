@@ -172,6 +172,7 @@ describe('AppView command service layers', () => {
           start: record('start', ok(snap)),
           stop: record('stop', ok(snap)),
           saveConfig: record('saveConfig', ok(snap)),
+          openSocialLink: record('openSocialLink', ok(null)),
           revealConfig: record('revealConfig', ok(null)),
           openConfigInEditor: record('openConfigInEditor', ok(null)),
           dismissKeyReminder: record('dismissKeyReminder', ok(snap)),
@@ -259,6 +260,12 @@ describe('AppView command service layers', () => {
         yield* run(GatewayOpActionSchema.SetAppearance({ preference: 'dark' }));
         yield* run(GatewayOpActionSchema.DismissKeyReminder());
 
+        const socialMsg = yield* run(GatewayOpActionSchema.OpenSocialLink({ target: 'docs' }));
+        if (socialMsg._tag === 'GatewayOpFinished') {
+          assert.isNull(socialMsg.snapshot);
+          assert.isNull(socialMsg.error);
+        }
+
         const revealMsg = yield* run(GatewayOpActionSchema.RevealConfig());
         if (revealMsg._tag === 'GatewayOpFinished') {
           assert.isNull(revealMsg.snapshot);
@@ -279,6 +286,7 @@ describe('AppView command service layers', () => {
             'setLanguage',
             'setAppearance',
             'dismissKeyReminder',
+            'openSocialLink',
             'revealConfig',
             'openConfigInEditor',
             'updatesRestart',
@@ -1274,6 +1282,7 @@ describe('AppView Story tests', () => {
     story.send(AppMessage.ChangedAppearance({ preference: 'sepia' }));
     assert.isFalse(story.model.busy);
 
+    launchAndFinish(AppMessage.RequestedOpenSocialLink({ target: 'github' }), 'OpenSocialLink');
     launchAndFinish(AppMessage.RequestedRevealConfig(), 'RevealConfig');
     launchAndFinish(AppMessage.RequestedOpenConfigInEditor(), 'OpenConfigInEditor');
     launchAndFinish(AppMessage.RequestedDismissKeyReminder(), 'DismissKeyReminder');
@@ -1312,6 +1321,7 @@ describe('AppView Story tests', () => {
     );
     lockedStory.send(AppMessage.ChangedLanguage({ preference: 'de_DE' }));
     lockedStory.send(AppMessage.ChangedAppearance({ preference: 'dark' }));
+    lockedStory.send(AppMessage.RequestedOpenSocialLink({ target: 'x' }));
     lockedStory.send(AppMessage.RequestedRevealConfig());
     lockedStory.send(AppMessage.RequestedOpenConfigInEditor());
     lockedStory.send(AppMessage.RequestedDismissKeyReminder());

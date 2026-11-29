@@ -1137,11 +1137,19 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     await b4.view.unmount();
   });
 
-  test('renderShell displays NETWORK_NOTICES for loading/unavailable/lan/tailscale/tunnel, .led.on state, flex-col on logs tab, and tab selection', async () => {
-    const Msg = UiSchema.TaggedEnum({ SelectTab: { tab: S.String } });
+  test('renderShell displays NETWORK_NOTICES for loading/unavailable/lan/tailscale/tunnel, .led.on state, flex-col on logs tab, tab selection, social links, and app version', async () => {
+    const Msg = UiSchema.TaggedEnum({
+      SelectTab: { tab: S.String },
+      OpenSocialLink: { target: S.String },
+    });
 
-    const renderShellCase = (tab: Tab, snapshot: AppSnapshotRedacted | null) => {
+    const renderShellCase = (
+      tab: Tab,
+      snapshot: AppSnapshotRedacted | null,
+      socialLinksDisabled = false,
+    ) => {
       const selected: string[] = [];
+      const socialLinks: string[] = [];
       return renderView<typeof Msg.Type>(
         (h) =>
           renderShell(h, {
@@ -1149,20 +1157,26 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
             title: 'MCP Gateway',
             snapshot,
             locale: 'en_US',
+            socialLinksDisabled,
             sidebarUpdates: null,
             gatewayToggle: null,
             children: h.div.children('Body'),
             dialogs: null,
             onSelectTab: (next) => Msg.SelectTab({ tab: next }),
+            onOpenSocialLink: (target) => Msg.OpenSocialLink({ target }),
           }),
-        (m) => selected.push(m.tab),
-      ).then((view) => ({ view, selected }));
+        (m) => {
+          if (m._tag === 'SelectTab') selected.push(m.tab);
+          else socialLinks.push(m.target);
+        },
+      ).then((view) => ({ view, selected, socialLinks }));
     };
 
     // Loading (snapshot === null) and unavailable (network === null)
     const loadingRes = await renderShellCase('overview', null);
     expect(loadingRes.view.getByText(t('shell.network.loading'))).toBeTruthy();
     expect(loadingRes.view.getByText(t('shell.network.loadingDetail'))).toBeTruthy();
+    expect(loadingRes.view.queryByText(/^v\d+\.\d+\.\d+$/)).toBeNull();
     expect(must(loadingRes.view.container.querySelector('.led')).classList.contains('on')).toBe(
       false,
     );
@@ -1173,11 +1187,43 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
 
     const unavailRes = await renderShellCase(
       'overview',
-      toRedactedSnapshot(makeSnapshot({ gateway: { network: null, running: false } })),
+      toRedactedSnapshot(
+        makeSnapshot({
+          gateway: { network: null, running: false },
+          update: { installedVersion: null },
+        }),
+      ),
+      true,
     );
     expect(unavailRes.view.getByText(t('shell.network.unavailable'))).toBeTruthy();
     expect(unavailRes.view.getByText(t('shell.network.unavailableDetail'))).toBeTruthy();
+    expect(unavailRes.view.queryByText(/^v\d+\.\d+\.\d+$/)).toBeNull();
+    const disabledGroup = unavailRes.view.getByRole('group', { name: t('shell.projectLinks') });
+    expect(disabledGroup.getAttribute('data-window-no-drag')).toBe('true');
+    for (const key of ['shell.link.docs', 'shell.link.github', 'shell.link.x'] as const) {
+      const btn = unavailRes.view.getByRole('button', { name: t(key) }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+    }
     await unavailRes.view.unmount();
+
+    const socialRes = await renderShellCase(
+      'overview',
+      toRedactedSnapshot(makeSnapshot({ update: { installedVersion: '1.2.3' } })),
+    );
+    expect(socialRes.view.getByText('v1.2.3')).toBeTruthy();
+    for (const [key, expected] of [
+      ['shell.link.docs', 'docs'],
+      ['shell.link.github', 'github'],
+      ['shell.link.x', 'x'],
+    ] as const) {
+      const btn = socialRes.view.getByRole('button', { name: t(key) });
+      expect(btn.getAttribute('title')).toBe(t(key));
+      fireEvent.click(btn);
+      await flushDom();
+      expect(socialRes.socialLinks.at(-1)).toBe(expected);
+    }
+    expect(socialRes.socialLinks).toEqual(['docs', 'github', 'x']);
+    await socialRes.view.unmount();
 
     const networkCases: Array<{
       kind: NetworkKind;

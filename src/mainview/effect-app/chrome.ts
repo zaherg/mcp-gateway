@@ -8,9 +8,9 @@ import type {
   UpdateStatusValue,
   VisibleErrorValue,
 } from '@mcp-gateway/mainview/effect-app/schemas';
-import { button, icon } from '@mcp-gateway/mainview/effect-ui';
+import { button, type IconName, icon } from '@mcp-gateway/mainview/effect-ui';
 import { type Locale, type MessageKey, type Translate, translator } from '@mcp-gateway/shared/i18n';
-import type { NetworkKind } from '@mcp-gateway/shared/types';
+import type { NetworkKind, SocialLinkTarget } from '@mcp-gateway/shared/types';
 
 const INTERACTIVE_DRAG_EXCLUSION_SELECTOR =
   'button, a, input, textarea, select, [role="button"], [contenteditable="true"]';
@@ -230,6 +230,15 @@ export const renderConfigBlockerBar = <M>(
 };
 
 const NAV_TABS: readonly Tab[] = ['overview', 'settings', 'logs'];
+const SOCIAL_LINKS: readonly {
+  readonly target: SocialLinkTarget;
+  readonly icon: IconName;
+  readonly labelKey: MessageKey;
+}[] = [
+  { target: 'docs', icon: 'bookOpen', labelKey: 'shell.link.docs' },
+  { target: 'github', icon: 'github', labelKey: 'shell.link.github' },
+  { target: 'x', icon: 'xBrand', labelKey: 'shell.link.x' },
+];
 const NAV_ITEM_BASE =
   'flex w-full cursor-pointer items-center gap-2 rounded-mac-item border border-transparent px-3 py-2 text-left text-[13px] font-medium select-none transition-[background-color,color] duration-120 focus-visible:mac-focus-ring active:bg-mac-control-pressed';
 
@@ -240,15 +249,18 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
     readonly title: string;
     readonly snapshot: AppSnapshotRedacted | null;
     readonly locale: Locale;
+    readonly socialLinksDisabled: boolean;
     readonly sidebarUpdates: View.Input<M, R1>;
     readonly gatewayToggle: View.Input<M, R2>;
     readonly children: View.Input<M, R3>;
     readonly dialogs: View.Input<M, R4>;
     readonly onSelectTab: (tab: Tab) => M;
+    readonly onOpenSocialLink: (target: SocialLinkTarget) => M;
   },
 ) => {
   const { tab, snapshot } = opts;
   const t = translator(opts.locale);
+  const installedVersion = snapshot?.update.installedVersion ?? null;
   const [networkTitle, networkDetail]: readonly [MessageKey, MessageKey] = !snapshot
     ? ['shell.network.loading', 'shell.network.loadingDetail']
     : snapshot.gateway.network
@@ -296,24 +308,45 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
                 .children(t(`shell.tab.${item}`)),
             ),
           ),
-        h.div
-          .class('mt-auto pt-4')
-          .children(
-            opts.sidebarUpdates,
+        h.div.class('mt-auto pt-4').children(
+          opts.sidebarUpdates,
+          h.div
+            .class('flex items-start gap-2 px-2 text-[11px] leading-[1.4] text-mac-label-secondary')
+            .children(
+              h.span.class(`led mt-1 ${snapshot?.gateway.running ? 'on' : ''}`),
+              h.span.children(
+                t(networkTitle),
+                h.small
+                  .class('mt-0.5 block text-[11px] text-mac-label-secondary')
+                  .children(t(networkDetail)),
+              ),
+            ),
+          h.div.class('mt-3 flex items-center justify-between gap-2 pr-2 pl-0.5').children(
             h.div
-              .class(
-                'flex items-start gap-2 px-2 text-[11px] leading-[1.4] text-mac-label-secondary',
-              )
+              .class('sidebar-social-links flex items-center gap-1')
+              .attrs({
+                role: 'group',
+                'aria-label': t('shell.projectLinks'),
+                'data-window-no-drag': 'true',
+              })
               .children(
-                h.span.class(`led mt-1 ${snapshot?.gateway.running ? 'on' : ''}`),
-                h.span.children(
-                  t(networkTitle),
-                  h.small
-                    .class('mt-0.5 block text-[11px] text-mac-label-secondary')
-                    .children(t(networkDetail)),
+                ...SOCIAL_LINKS.map((item) =>
+                  button(h, 'ghost', 'icon-lg', 'text-mac-label-secondary hover:text-mac-label')
+                    .attrs({
+                      'aria-label': t(item.labelKey),
+                      title: t(item.labelKey),
+                    })
+                    .disabled(opts.socialLinksDisabled)
+                    .on('click', () => opts.onOpenSocialLink(item.target))
+                    .children(icon(h, item.icon)),
                 ),
               ),
+            installedVersion &&
+              h.span
+                .class('text-[11px] leading-[14px] text-mac-label-secondary tabular-nums')
+                .children(`v${installedVersion}`),
           ),
+        ),
       ),
     h.main
       .class(

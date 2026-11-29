@@ -38,7 +38,7 @@ export const sensitiveEnvOverrides = (env: Readonly<Record<string, string>> | un
   env ? Object.keys(env).filter((key) => SENSITIVE_ENV_KEYS.has(key.toUpperCase())) : [];
 
 const ENV_REFERENCE_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
-const LITERAL_TOKEN_PATTERN = /^[\x21-\x7e]{32,512}$/;
+export const TOKEN_PATTERN = /^[\x21-\x7e]{32,512}$/;
 const SECRET_KEY_NAME_PATTERN = /(?:key|token|secret|password|authorization)/i;
 const WELL_KNOWN_SECRET_PREFIX_PATTERN =
   /(?:^|[\s=:])(?:Bearer\s+\S{8,}|Basic\s+\S{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{16,})/i;
@@ -54,7 +54,7 @@ const isLiteralTokenSlot = (slot: unknown) =>
   isRecord(slot) &&
   slot.tokenRef === undefined &&
   isUnexpandedLiteral(slot.token) &&
-  LITERAL_TOKEN_PATTERN.test(slot.token);
+  TOKEN_PATTERN.test(slot.token);
 
 const hasLiteralSecretValue = (key: string, value: unknown) =>
   isUnexpandedLiteral(value) &&
