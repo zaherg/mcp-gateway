@@ -30,11 +30,11 @@ bun run build
 ```
 
 Unless `MCP_GATEWAY_BUILD_ROOT` is set, the unsigned development app is `build/dev-macos-arm64/MCP Gateway-dev.app`.
-For the signed `MCP Gateway Dev.app` build with Keychain support, see [Testing updates](UPDATE-TESTING.md#build-and-verify-two-versions).
+For the signed `MCP Gateway Dev.app` build with Keychain support, see [Testing updates](RELEASING.md#testing-updates).
 `bun run build` and release builds load the bundled files and need no development server.
 A running app can read or change its configuration; see [Configuration](docs/configuration.md).
 
-The build prepares the toolchain by itself and compiles the Objective-C sources in `src/native/` (`keychain.m`, `locale.m`, `login.m`, `notifications.m`, `power.m`, `signals.m`, `tray.m`, `window.m`) into `.cache/native/login.dylib`, linked against `Foundation`, `ServiceManagement`, `AppKit`, `Security` and `UserNotifications`.
+The build prepares the toolchain by itself and compiles `src/native/macos.m` into `.cache/native/login.dylib`, linked against `Foundation`, `Security`, `ServiceManagement`, `AppKit` and `UserNotifications`.
 It writes generated files under `.cache/`, `.hutch/`, `.hutch-home/`, `dist/`, `assets/` and the chosen build folder.
 Builds share these folders, so use a separate checkout for each build that runs at the same time.
 

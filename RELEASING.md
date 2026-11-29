@@ -80,11 +80,32 @@ The DMG holds an installer wrapper that replaces itself on first launch.
 Production builds use the fixed feed `https://github.com/zaherg/mcp-gateway/releases/latest/download`; only `release:test` builds use another feed.
 Before restarting to apply an update, the updater verifies the v2 manifest metadata when present, resolves the staged `.app` bundle inside Electrobun's staging directory, checks it with `codesign --verify --deep --strict`, and requires its Apple `TeamIdentifier` to match the installed app.
 Version `0.3.0` has no updater and must be upgraded by hand with the DMG.
-Passing the verifier does not prove that in-app updates work; test them with [UPDATE-TESTING.md](UPDATE-TESTING.md).
+Passing the verifier does not prove that in-app updates work; rehearse them with signed test builds as described in [Testing updates](#testing-updates).
 
 ## Testing updates
 
-To rehearse an in-app update with signed test builds before a release, follow [UPDATE-TESTING.md](UPDATE-TESTING.md).
+To rehearse an in-app update with signed, non-notarized test builds (`MCP Gateway Dev.app`, identifier `com.zaherg.mcpgateway.test`, default port `8766`, Keychain service `MCP Gateway APP Test`):
+
+1. Build a signed test release pointing at an HTTPS (or loopback HTTP) feed without a trailing slash:
+
+   ```sh
+   MCP_GATEWAY_TEST_FEED=https://example.com/mcp-gateway/test/stable bun run release:test
+   ```
+
+   Outputs land in `build/test-v<version>/` and `artifacts/test-v<version>/`.
+2. Verify signatures, manifests and embedded metadata for the test build:
+
+   ```sh
+   bun scripts/verify-release.ts --identifier com.zaherg.mcpgateway.test --feed "$MCP_GATEWAY_TEST_FEED"
+   ```
+
+3. Optionally publish the update artifacts to an S3 `rclone` remote with `MCP_GATEWAY_TEST_FEED`, `MCP_GATEWAY_TEST_FEED_REMOTE` and `MCP_GATEWAY_TEST_FEED_S3_PATH` set:
+
+   ```sh
+   bun scripts/publish-test-feed.ts artifacts/test-v<version>
+   ```
+
+   Remove the test feed files afterwards with `bun scripts/publish-test-feed.ts --cleanup`.
 
 ## Changelog
 

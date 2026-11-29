@@ -1,7 +1,7 @@
 # MCP Gateway
 
 MCP Gateway is a macOS menu-bar app.
-It shares local stdio MCP servers with other devices on a trusted LAN.
+It exposes local stdio MCP servers over Streamable HTTP for other devices on a trusted LAN.
 
 > [!NOTE]
 > There will be no more changes for the next few weeks/months as I have everything I need from the project. So unless there is something broken I don't think anything will change any soon.
@@ -33,7 +33,7 @@ Copy the app to a writable location, then open it.
 
 If an existing configuration contains plaintext keys, **Settings → Security → Move keys to Keychain** moves them without changing the keys your clients use.
 
-Each server gets its own endpoint, such as `http://192.168.1.120:8765/mcp/bear`.
+Each server gets its own Streamable HTTP endpoint, such as `http://192.168.1.120:8765/mcp/bear`.
 [Getting started](docs/getting-started.md) walks through the same steps with the fields to fill in.
 
 ## Screenshots

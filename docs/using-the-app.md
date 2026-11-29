@@ -49,7 +49,7 @@ The application menu bar includes:
 
 - **MCP Gateway**: **About MCP Gateway**, **Settings…** (`Cmd+,`), **Check for Updates…** (when supported), **Hide MCP Gateway** (`Cmd+H`), **Hide Others** (`Cmd+Option+H`), **Show All** and **Quit MCP Gateway** (`Cmd+Q`).
 - **Edit**: standard Undo, Redo, Cut, Copy, Paste and Select All.
-- **View**: **Servers** (`Cmd+1`), **Logs** (`Cmd+2`), **Settings** (`Cmd+3`), **Raw Config** (`Cmd+4`) and **Reload Configuration** (`Cmd+R`).
+- **View**: **Servers** (`Cmd+1`), **Logs** (`Cmd+2`), **Settings** (`Cmd+3`), **Authoritative configuration** (`Cmd+4`) and **Reload Configuration** (`Cmd+R`).
 - **Server**: **Add server…** (`Cmd+N`).
 - **Window**: **Minimize** (`Cmd+M`) and **Close Window** (`Cmd+W`).
 - **Help**: **Documentation**, **Show Configuration in Finder** and **GitHub Repository**.
@@ -108,7 +108,7 @@ The single-row toolbar provides:
 - Level filter, Server filter and Search input (`Cmd+F` focuses and selects the search box).
 - A **Follow Tail** switch (on by default), which scrolls to new entries automatically, pauses when you scroll up and resumes when you scroll back to the bottom.
 - An eraser **Clear logs** icon button (clearing the list does not fix the failure behind an entry).
-- A **`?`** info button that shows the sensitive-data warning and retention limits (500 entries, 2 MiB total, 16 KiB per entry, with oversized entries marked `truncated`).
+- A **`?`** info button that shows the sensitive-data warning and retention limits (500 entries, 4 MiB total, 32 KiB per entry, with oversized entries marked `truncated`).
 
 Entries display as single-line rows with timestamp, color-coded level pill, server name (or `App`), message and a per-row copy button.
 The tab says when earlier entries were removed by retention limits.
@@ -146,5 +146,5 @@ Closing the window without dismissing the notes leaves them pending, so a later 
 `0.3.2` is the first release that can update itself.
 `0.3.0` cannot update, so install the `0.3.2` or later DMG by hand.
 A local rehearsal updated a signed test build that was not notarized.
-It used a loopback feed that redirected to an HTTPS test feed; see [UPDATE-TESTING.md](../UPDATE-TESTING.md).
+It used a loopback feed that redirected to an HTTPS test feed; see [Testing updates](../RELEASING.md#testing-updates).
 Updating from one published GitHub release to the next has not been tested yet.

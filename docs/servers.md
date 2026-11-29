@@ -19,7 +19,7 @@ The dialog uses structured row editors instead of raw JSON text boxes:
 
 - **Arguments (JSON array)** lists one row per argument; choose **Add Argument** (or press `Return` in an argument input) to add a row and `-` to remove one.
 - **Environment (JSON object)** uses a key-value table with **Add Row** and `-`.
-  Keys that look like secrets (such as `Authorization`, `X-API-Key`, or names ending in `token`, `secret`, `password` or `key`) are masked automatically unless the value contains an environment reference `${NAME}`, which shows a lock icon; other rows can be masked or revealed with the eye button.
+  Keys whose names contain `key`, `token`, `secret`, `password` or `authorization` (case-insensitively) are masked automatically unless the value contains an environment reference `${NAME}`, which shows a lock icon; other rows can be masked or revealed with the eye button.
 
 The dialog validates the server name and key-value rows live (flagging duplicate names, invalid names, empty keys, duplicate keys and reserved prototype keys).
 When an environment table overrides sensitive execution variables (`PATH`, `HOME`, `PYTHONSTARTUP`, `PYTHONPATH`, `NODE_EXTRA_CA_CERTS`, `GIT_SSH_COMMAND`, `BASH_ENV`, `ZDOTDIR`), a warning banner lists them.
