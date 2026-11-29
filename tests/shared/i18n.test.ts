@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
+import { parseConfigTree } from '@mcp-gateway/shared/config-document';
 import {
   CATALOG_LOCALES,
   type Locale,
@@ -36,15 +39,18 @@ describe('localeTag', () => {
 });
 
 describe('resolveLocale', () => {
-  test('matches exact language and region tags with hyphen or underscore', () => {
+  test('matches exact language and region tags with hyphen or underscore and lowercase region', () => {
     expect(resolveLocale(['de-DE'])).toBe('de_DE');
+    expect(resolveLocale(['de-de'])).toBe('de_DE');
     expect(resolveLocale(['tr_TR'])).toBe('tr_TR');
     expect(resolveLocale(['fr-FR'])).toBe('fr_FR');
+    expect(resolveLocale(['fr-fr'])).toBe('fr_FR');
     expect(resolveLocale(['en_US'])).toBe('en_US');
   });
 
-  test('handles script subtags and case normalization', () => {
+  test('handles script subtags (hyphen and underscore) and case normalization', () => {
     expect(resolveLocale(['fr-Latn-FR'])).toBe('fr_FR');
+    expect(resolveLocale(['tr_Latn_TR'])).toBe('tr_TR');
     expect(resolveLocale(['DE-at'])).toBe('de_DE');
   });
 
@@ -100,27 +106,53 @@ describe('parseLanguagePreference and languageState', () => {
 });
 
 describe('messageTemplate, languageName, and translator', () => {
-  test('messageTemplate returns raw catalog text and languageName returns native locale name', () => {
+  test('messageTemplate returns raw catalog text and languageName returns native locale name for all 4 locales', () => {
     expect(messageTemplate('en_US', 'common.quitApp')).toBe('Quit {app}');
+    expect(languageName('en_US')).toBe('English (United States)');
     expect(languageName('fr_FR')).toBe('Français (France)');
+    expect(languageName('de_DE')).toBe('Deutsch (Deutschland)');
+    expect(languageName('tr_TR')).toBe('Türkçe (Türkiye)');
   });
 
-  test('translator substitutes string and numeric placeholders including zero', () => {
-    const t = translator('en_US');
-    expect(t('common.quitApp', { app: 'MCP Gateway' })).toBe('Quit MCP Gateway');
-    expect(t('keys.moveMany', { count: 0 })).toBe('Move 0 keys to Keychain');
-    expect(t('raw.issueAt', { message: 'Invalid token', line: 0, column: 12 })).toBe(
+  test('translator substitutes string and numeric placeholders across all 4 locales including zero', () => {
+    const tEn = translator('en_US');
+    expect(tEn('common.quitApp', { app: 'MCP Gateway' })).toBe('Quit MCP Gateway');
+    expect(tEn('keys.moveMany', { count: 0 })).toBe('Move 0 keys to Keychain');
+    expect(tEn('raw.issueAt', { message: 'Invalid token', line: 0, column: 12 })).toBe(
       'Invalid token (line 0, column 12)',
     );
+
+    const tFr = translator('fr_FR');
+    expect(tFr('common.quitApp', { app: 'MCP Gateway' })).toBe(
+      frFR['common.quitApp'].replace('{app}', 'MCP Gateway'),
+    );
+    expect(tFr('keys.moveMany', { count: 3 })).toBe(frFR['keys.moveMany'].replace('{count}', '3'));
+
+    const tDe = translator('de_DE');
+    expect(tDe('common.quitApp', { app: 'MCP Gateway' })).toBe(
+      deDE['common.quitApp'].replace('{app}', 'MCP Gateway'),
+    );
+    expect(tDe('keys.moveMany', { count: 3 })).toBe(deDE['keys.moveMany'].replace('{count}', '3'));
+
+    const tTr = translator('tr_TR');
+    expect(tTr('common.quitApp', { app: 'MCP Gateway' })).toBe(
+      trTR['common.quitApp'].replace('{app}', 'MCP Gateway'),
+    );
+    expect(tTr('keys.moveMany', { count: 3 })).toBe(trTR['keys.moveMany'].replace('{count}', '3'));
   });
 
-  test('translator preserves unsupplied placeholders literally', () => {
+  test('translator preserves unsupplied placeholders and explicit own undefined properties literally', () => {
     const t = translator('en_US');
     expect(t('common.quitApp')).toBe('Quit {app}');
     expect(t('common.quitApp', {})).toBe('Quit {app}');
-    expect(t('raw.issueAt', { message: 'Bad syntax', line: 3 })).toBe(
-      'Bad syntax (line 3, column {column})',
-    );
+    expect(t('common.quitApp', { app: undefined as unknown as string })).toBe('Quit {app}');
+    expect(
+      t('raw.issueAt', {
+        message: 'Bad syntax',
+        line: 3,
+        column: undefined as unknown as number,
+      }),
+    ).toBe('Bad syntax (line 3, column {column})');
   });
 
   test('translator ignores inherited prototype properties (SEC-13 Object.hasOwn guard)', () => {
@@ -156,22 +188,38 @@ describe('locale catalog integrity', () => {
     }
   });
 
-  test('no locale contains empty string values', () => {
+  test('raw JSON locale files contain no syntax issues or duplicate keys', () => {
+    for (const locale of CATALOG_LOCALES) {
+      const raw = readFileSync(
+        resolve(import.meta.dir, `../../src/shared/locales/${locale}.json`),
+        'utf8',
+      );
+      expect(parseConfigTree(raw, 'json').ok).toBe(true);
+    }
+  });
+
+  test('no locale contains empty values or leading/trailing whitespace', () => {
     for (const locale of CATALOG_LOCALES) {
       for (const key of sourceKeys) {
         const value = CATALOGS[locale][key];
         expect(typeof value).toBe('string');
         expect(value?.trim().length).toBeGreaterThan(0);
+        expect(value).toBe(value?.trim());
       }
     }
   });
 
-  test('every translated string preserves the exact placeholder set from en_US.json', () => {
+  test('every translated string preserves the exact placeholder set from en_US.json and has no unmatched or malformed braces', () => {
     for (const locale of CATALOG_LOCALES) {
       for (const key of sourceKeys) {
+        const value = CATALOGS[locale][key] ?? '';
         const expected = extractPlaceholders(enUS[key as keyof typeof enUS]);
-        const actual = extractPlaceholders(CATALOGS[locale][key] ?? '');
+        const actual = extractPlaceholders(value);
         expect(actual).toEqual(expected);
+
+        const withoutValidPlaceholders = value.replace(/\{\w+\}/g, '');
+        expect(withoutValidPlaceholders).not.toContain('{');
+        expect(withoutValidPlaceholders).not.toContain('}');
       }
     }
   });

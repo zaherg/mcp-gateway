@@ -10,7 +10,7 @@ import {
   visible,
 } from '@mcp-gateway/core/errors';
 import { LogBuffer, redactText } from '@mcp-gateway/core/logs';
-import { ownRecord } from '@mcp-gateway/core/schema';
+import { anyNumber, ownRecord } from '@mcp-gateway/core/schema';
 import { createSerialQueue } from '@mcp-gateway/core/serial-queue';
 import { LOG_LIMITS, type LogEntry } from '@mcp-gateway/shared/types';
 import { deferred } from '../helpers/core';
@@ -39,6 +39,14 @@ describe('src/core/errors', () => {
 
     expect(second.code).toBe('InvalidConfig');
     expect(issueNumber(second.occurrenceId)).toBe(issueNumber(first.occurrenceId) + 1);
+  });
+
+  test('RequestError sets code to InvalidRequest and preserves message', () => {
+    const err = new RequestError('Malformed payload');
+    expect(err).toBeInstanceOf(Error);
+    expect(err).toBeInstanceOf(RequestError);
+    expect(err.code).toBe('InvalidRequest');
+    expect(err.message).toBe('Malformed payload');
   });
 
   test('visible preserves GatewayError fields and masks unknown errors as BackendFailure', () => {
@@ -73,11 +81,27 @@ describe('src/core/errors', () => {
 
     expect(
       sanitizeErrorText(
+        'primary https://u1:p1@a.example.com and mirror http://tok@b.example.com/x',
+        'fallback',
+      ),
+    ).toBe('primary https://[REDACTED]@a.example.com and mirror http://[REDACTED]@b.example.com/x');
+
+    expect(
+      sanitizeErrorText(
         'https://example.com/mcp?token=abc&api_key=def&apikey=123&key=456&secret=789&access_token=xyz&password=ghi#top',
         'fallback',
       ),
     ).toBe(
       'https://example.com/mcp?token=[REDACTED]&api_key=[REDACTED]&apikey=[REDACTED]&key=[REDACTED]&secret=[REDACTED]&access_token=[REDACTED]&password=[REDACTED]#top',
+    );
+
+    expect(
+      sanitizeErrorText(
+        'https://example.com/mcp?TOKEN=UPPER1&PASSWORD=UPPER2 bearer lower_tok basic dXNlcjpwYXNz',
+        'fallback',
+      ),
+    ).toBe(
+      'https://example.com/mcp?TOKEN=[REDACTED]&PASSWORD=[REDACTED] bearer [REDACTED] basic [REDACTED]',
     );
 
     expect(
@@ -87,6 +111,8 @@ describe('src/core/errors', () => {
     expect(sanitizeErrorText(new Error('Bearer secret_in_error'), 'fallback')).toBe(
       'Bearer [REDACTED]',
     );
+    expect(sanitizeErrorText(new Error(''), 'fallback')).toBe('fallback');
+    expect(sanitizeErrorText(new Error('   \t\r\n  '), 'fallback')).toBe('fallback');
 
     expect(sanitizeErrorText('', 'fallback')).toBe('fallback');
     expect(sanitizeErrorText('   \t\n  ', 'fallback')).toBe('fallback');
@@ -106,15 +132,32 @@ describe('src/core/errors', () => {
     expect(defaultTruncated).toBe(`${'b'.repeat(237)}...`);
 
     expect(sanitizeErrorText('0123456789abcdef', 'fallback', 10)).toBe('0123456...');
+    expect(sanitizeErrorText('abcdef', 'fallback', 2)).toBe('...');
+    expect(sanitizeErrorText('abcdef', 'fallback', 0)).toBe('...');
+    expect(sanitizeErrorText('ab', 'fallback', 2)).toBe('ab');
   });
 });
 
 describe('src/core/schema', () => {
-  test('ownRecord validates literal __proto__ keys and preserves valid own properties', () => {
+  test('anyNumber accepts finite numbers, NaN, and Infinity while rejecting non-numbers', () => {
+    expect(anyNumber.safeParse(8787).success).toBe(true);
+    const nanResult = anyNumber.safeParse(Number.NaN);
+    expect(nanResult.success).toBe(true);
+    if (nanResult.success) expect(Number.isNaN(nanResult.data)).toBe(true);
+    expect(anyNumber.safeParse(Number.POSITIVE_INFINITY).success).toBe(true);
+    expect(anyNumber.safeParse('8787').success).toBe(false);
+    expect(anyNumber.safeParse(null).success).toBe(false);
+  });
+
+  test('ownRecord validates literal __proto__ keys, reports issue paths, transforms values, and handles empty objects', () => {
     const schema = ownRecord(z.string());
 
     const invalidProto: unknown = JSON.parse('{"__proto__": 123}');
-    expect(schema.safeParse(invalidProto).success).toBe(false);
+    const invalidProtoResult = schema.safeParse(invalidProto);
+    expect(invalidProtoResult.success).toBe(false);
+    if (!invalidProtoResult.success) {
+      expect(invalidProtoResult.error.issues[0]?.path).toEqual(['__proto__']);
+    }
 
     const validProto: unknown = JSON.parse('{"__proto__": "safe", "normal": "value"}');
     const parsed = schema.safeParse(validProto);
@@ -127,7 +170,21 @@ describe('src/core/schema', () => {
       expect(Object.getPrototypeOf(parsed.data)).toBe(Object.prototype);
     }
 
-    expect(schema.safeParse({ ok: 'yes', bad: 42 }).success).toBe(false);
+    const invalidNormal = schema.safeParse({ ok: 'yes', bad: 42 });
+    expect(invalidNormal.success).toBe(false);
+    if (!invalidNormal.success) {
+      expect(invalidNormal.error.issues[0]?.path).toEqual(['bad']);
+    }
+
+    const empty = schema.safeParse({});
+    expect(empty.success).toBe(true);
+    if (empty.success) expect(empty.data).toEqual({});
+
+    const trimmed = ownRecord(z.string().transform((value) => value.trim().toUpperCase()));
+    const transformed = trimmed.safeParse({ a: ' hello ', b: ' world ' });
+    expect(transformed.success).toBe(true);
+    if (transformed.success) expect(transformed.data).toEqual({ a: 'HELLO', b: 'WORLD' });
+
     expect(schema.safeParse(null).success).toBe(false);
     expect(schema.safeParse(['a', 'b']).success).toBe(false);
     expect(schema.safeParse('string').success).toBe(false);
@@ -192,17 +249,46 @@ describe('src/core/serial-queue', () => {
     await expect(third).resolves.toBe('recovered');
     expect(order).toEqual(['first', 'second', 'third']);
   });
+
+  test('createSerialQueue supports reentrant enqueueing without deadlocking', async () => {
+    const enqueue = createSerialQueue();
+    const order: string[] = [];
+    let nestedPromise: Promise<string> | undefined;
+
+    const outer = enqueue(async () => {
+      order.push('outer:start');
+      nestedPromise = enqueue(() => {
+        order.push('nested');
+        return 'from-nested';
+      });
+      await Promise.resolve();
+      order.push('outer:end');
+      return 'from-outer';
+    });
+
+    const sibling = enqueue(() => {
+      order.push('sibling');
+      return 'from-sibling';
+    });
+
+    expect(await outer).toBe('from-outer');
+    expect(await sibling).toBe('from-sibling');
+    expect(nestedPromise).toBeDefined();
+    expect(await nestedPromise).toBe('from-nested');
+    expect(order).toEqual(['outer:start', 'outer:end', 'sibling', 'nested']);
+  });
 });
 
 describe('src/core/logs', () => {
   test('redactText scrubs auth headers, custom headers, JSON fields, URL params, well-known tokens, and runtime secrets', () => {
-    // Authorization headers
+    // Authorization headers (including raw token without scheme)
     expect(redactText('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9')).toBe(
       'Authorization: Bearer [REDACTED]',
     );
     expect(redactText('authorization: Basic dXNlcjpwYXNz')).toBe('authorization: Basic [REDACTED]');
     expect(redactText('Authorization: Token tok_abc123')).toBe('Authorization: Token [REDACTED]');
     expect(redactText('Authorization: Digest opaque123')).toBe('Authorization: Digest [REDACTED]');
+    expect(redactText('authorization: rawtoken123')).toBe('authorization: [REDACTED]');
 
     // API key / secret / token headers
     expect(redactText('X-API-Key: supersecretkey')).toBe('X-API-Key: [REDACTED]');
@@ -210,7 +296,7 @@ describe('src/core/logs', () => {
     expect(redactText('my-secret: topsecretvalue')).toBe('my-secret: [REDACTED]');
     expect(redactText('custom-token=tok987654')).toBe('custom-token=[REDACTED]');
 
-    // JSON properties
+    // JSON properties (including whitespace around ':' and uppercase keys)
     const jsonInput = JSON.stringify({
       token: 'v1',
       authorization: 'v2',
@@ -237,6 +323,9 @@ describe('src/core/logs', () => {
       'x-api-key': '[REDACTED]',
       safe: 'kept',
     });
+    expect(redactText('{ "TOKEN" : "spaced-secret", "PASSWORD" : "pw123" }')).toBe(
+      '{ "TOKEN" : "[REDACTED]", "PASSWORD" : "[REDACTED]" }',
+    );
 
     // URL query parameters
     expect(
@@ -247,24 +336,28 @@ describe('src/core/logs', () => {
       'GET https://api.example.com?token=[REDACTED]&api_key=[REDACTED]&apikey=[REDACTED]&key=[REDACTED]&secret=[REDACTED]&access_token=[REDACTED]&password=[REDACTED]&ok=1',
     );
 
-    // Standalone well-known token prefixes
+    // Standalone well-known token prefixes (all xox[baprs]- variants)
     expect(
       redactText(
-        'keys: sk-1234567890abcdef ghp_1234567890abcdefghij github_pat_1234567890abcdefghij xoxb-1234567890abcdef',
+        'keys: sk-1234567890abcdef ghp_1234567890abcdefghij github_pat_1234567890abcdefghij xoxb-1234567890abcdef xoxp-1234567890abcdef xoxa-1234567890abcdef xoxr-1234567890abcdef xoxs-1234567890abcdef',
       ),
-    ).toBe('keys: [REDACTED] [REDACTED] [REDACTED] [REDACTED]');
+    ).toBe(
+      'keys: [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]',
+    );
 
-    // Runtime secrets: longest-first matching for overlaps, ignore < 8 chars
+    // Runtime secrets: exact 8-char boundary, repeated occurrences, regex metacharacters, duplicates
+    const metaSecret = 'a+b*c?^$()[].\\|';
     expect(
-      redactText('prefix=my-secret-extended short=tiny123', [
-        'my-secret',
-        'my-secret-extended',
-        'tiny123',
-      ]),
-    ).toBe('prefix=[REDACTED] short=tiny123');
+      redactText(
+        `prefix=my-secret-extended short=tiny123 exact=12345678 repeat=12345678 meta=${metaSecret} again=${metaSecret}`,
+        ['my-secret', 'my-secret-extended', 'tiny123', '12345678', '12345678', metaSecret],
+      ),
+    ).toBe(
+      'prefix=[REDACTED] short=tiny123 exact=[REDACTED] repeat=[REDACTED] meta=[REDACTED] again=[REDACTED]',
+    );
   });
 
-  test('LogBuffer formats primitives, symbol keys, circular refs, deep objects, >100 keys, getters, and throwing proxies safely', () => {
+  test('LogBuffer formats primitives, symbol keys, circular refs, shared DAGs, Errors, deep objects, >100 keys, getters, and proxies safely', () => {
     const buffer = new LogBuffer();
     buffer.registerSecrets(['runtime-secret-value', 'short7']);
 
@@ -274,6 +367,9 @@ describe('src/core/logs', () => {
 
     const circular: Record<string, unknown> = { label: 'root' };
     circular.self = circular;
+
+    const sharedLeaf = { leaf: 'shared' };
+    const sharedDag = { first: sharedLeaf, second: sharedLeaf };
 
     let deep: Record<string, unknown> = { leaf: 'bottom' };
     for (let i = 0; i < 10; i++) {
@@ -313,6 +409,20 @@ describe('src/core/logs', () => {
       },
     );
 
+    const missingDescriptorProxy = new Proxy(
+      { present: 'yes' },
+      {
+        ownKeys() {
+          return ['ghost', 'present'];
+        },
+        getOwnPropertyDescriptor(target, prop) {
+          if (prop === 'ghost') return undefined;
+          return Reflect.getOwnPropertyDescriptor(target, prop);
+        },
+      },
+    );
+
+    const sampleError = new Error('boom-message');
     const symbolKeyed = { [Symbol('tag')]: 'secret-free' };
 
     buffer.append(meta, [
@@ -328,28 +438,38 @@ describe('src/core/logs', () => {
       'short7',
     ]);
     buffer.append(meta, [circular]);
+    buffer.append(meta, [sharedDag]);
     buffer.append(meta, [deep]);
     buffer.append(meta, [wide]);
     buffer.append(meta, [withAccessor]);
     buffer.append(meta, [throwingProxy]);
+    buffer.append(meta, [missingDescriptorProxy]);
+    buffer.append(meta, [sampleError]);
     buffer.append(meta, [symbolKeyed]);
+    buffer.append(meta, ['x '.repeat(Math.ceil(LOG_LIMITS.entryBytes / 2)), 'dropped-second-arg']);
 
     const page = buffer.read({ after: 0 });
-    expect(page.entries).toHaveLength(7);
+    expect(page.entries).toHaveLength(11);
 
     const [
       primitives,
       circEntry,
+      dagEntry,
       deepEntry,
       wideEntry,
       accessorEntry,
       proxyEntry,
+      missingDescEntry,
+      errorEntry,
       symbolKeyedEntry,
+      multiArgTruncated,
     ] = page.entries;
     expect(primitives?.text).toBe(
       'str 42 true null undefined 99 [function] [symbol] [REDACTED] short7',
     );
     expect(circEntry?.text).toContain('[circular]');
+    expect(dagEntry?.text).toContain('first: {leaf: shared, }');
+    expect(dagEntry?.text).toContain('second: [circular]');
     expect(deepEntry?.text).toContain('[depth limit]');
     expect(wideEntry?.text).toContain('[property limit]');
     expect(wideEntry?.text).not.toContain('k100:');
@@ -359,33 +479,41 @@ describe('src/core/logs', () => {
     expect(toJsonInvoked).toBe(0);
     expect(toStringInvoked).toBe(0);
     expect(proxyEntry?.text).toContain('[unreadable object]');
+    expect(missingDescEntry?.text).toContain('present: yes');
+    expect(missingDescEntry?.text).not.toContain('ghost');
+    expect(errorEntry?.text).toContain('message: boom-message');
+    expect(errorEntry?.text).toContain('stack: ');
     expect(symbolKeyedEntry?.text).toContain('[symbol]: secret-free');
+    expect(multiArgTruncated?.text).not.toContain('dropped-second-arg');
   });
 
-  test('LogBuffer truncates entries exceeding LOG_LIMITS.entryBytes', () => {
+  test('LogBuffer truncates entries exceeding LOG_LIMITS.entryBytes including multi-byte UTF-8 and redacts before truncation', () => {
     const buffer = new LogBuffer();
+    const secret = 'very-sensitive-runtime-token';
+    buffer.registerSecrets([secret]);
 
     buffer.append(meta, ['short message']);
     buffer.append(meta, ['word '.repeat(Math.ceil((LOG_LIMITS.entryBytes + 4096) / 5))]);
     // Escaped quotes double serialized length even when raw bytes are under entryBytes.
     buffer.append(meta, ['"'.repeat(Math.floor(LOG_LIMITS.entryBytes * 0.75))]);
+    // Multi-byte UTF-8 emoji: 4 bytes each, 2 UTF-16 code units each.
+    buffer.append(meta, ['🚀'.repeat(Math.ceil(LOG_LIMITS.entryBytes / 3))]);
+    // Redaction runs before truncation so secrets near the boundary are never left partially visible.
+    buffer.append(meta, [`${secret} ${'pad '.repeat(Math.ceil(LOG_LIMITS.entryBytes / 4))}`]);
 
     const page = buffer.read({ after: 0 });
-    expect(page.entries).toHaveLength(3);
+    expect(page.entries).toHaveLength(5);
 
-    const [shortEntry, rawOversized, escapedOversized] = page.entries;
+    const [shortEntry, rawOversized, escapedOversized, emojiOversized, redactedOversized] =
+      page.entries;
     expect(shortEntry?.truncated).toBe(false);
-    expect(rawOversized?.truncated).toBe(true);
-    expect(rawOversized?.text.endsWith('\n[entry truncated]')).toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(rawOversized))).toBeLessThanOrEqual(
-      LOG_LIMITS.entryBytes,
-    );
-
-    expect(escapedOversized?.truncated).toBe(true);
-    expect(escapedOversized?.text.endsWith('\n[entry truncated]')).toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(escapedOversized))).toBeLessThanOrEqual(
-      LOG_LIMITS.entryBytes,
-    );
+    for (const entry of [rawOversized, escapedOversized, emojiOversized, redactedOversized]) {
+      expect(entry?.truncated).toBe(true);
+      expect(entry?.text.endsWith('\n[entry truncated]')).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThanOrEqual(LOG_LIMITS.entryBytes);
+    }
+    expect(redactedOversized?.text.startsWith('[REDACTED] ')).toBe(true);
+    expect(redactedOversized?.text).not.toContain(secret);
   });
 
   test('LogBuffer evicts oldest entries when exceeding LOG_LIMITS.entries or LOG_LIMITS.bytes', () => {
@@ -423,12 +551,75 @@ describe('src/core/logs', () => {
       byteBuffer.append(meta, [`${i} ${chunk}`]);
     }
 
-    const firstBytePage = byteBuffer.read({ after: 0 });
-    expect(firstBytePage.gap).toBe(true);
-    expect(firstBytePage.entries[0]?.id).toBeGreaterThan(1);
+    const retained: LogEntry[] = [];
+    let byteCursor = 0;
+    let byteFirstGap: boolean | undefined;
+    while (true) {
+      const page = byteBuffer.read({ after: byteCursor });
+      if (byteFirstGap === undefined) byteFirstGap = page.gap;
+      retained.push(...page.entries);
+      byteCursor = page.cursor;
+      if (!page.hasMore) break;
+    }
+
+    expect(byteFirstGap).toBe(true);
+    expect(retained[0]?.id).toBeGreaterThan(1);
+    const totalRetainedBytes = retained.reduce(
+      (sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)) + 1,
+      2,
+    );
+    expect(totalRetainedBytes).toBeLessThanOrEqual(LOG_LIMITS.bytes);
   });
 
-  test('LogBuffer read paginates by entry count and batchBytes cap, reports gap on stale or future cursors, and clear increments generation', () => {
+  test('LogBuffer read handles empty buffers, cursor boundaries, shallow copy isolation, pagination, and clear()', () => {
+    // Empty buffer behavior
+    const emptyBuffer = new LogBuffer();
+    expect(emptyBuffer.read({ after: 0 })).toEqual({
+      entries: [],
+      cursor: 0,
+      generation: 0,
+      gap: false,
+      hasMore: false,
+    });
+    expect(emptyBuffer.read({ after: 5 })).toEqual({
+      entries: [],
+      cursor: 0,
+      generation: 0,
+      gap: true,
+      hasMore: false,
+    });
+    expect(emptyBuffer.read({ after: -1 })).toEqual({
+      entries: [],
+      cursor: 0,
+      generation: 0,
+      gap: true,
+      hasMore: false,
+    });
+
+    // Exact oldest - 1 vs oldest - 2 boundary after eviction, plus shallow copy isolation
+    const boundaryBuffer = new LogBuffer();
+    const overflowCount = LOG_LIMITS.entries + 10;
+    for (let i = 1; i <= overflowCount; i++) {
+      boundaryBuffer.append(meta, [`item-${i}`]);
+    }
+    const oldest = 11;
+    const exactNoGap = boundaryBuffer.read({ after: oldest - 1 });
+    expect(exactNoGap.gap).toBe(false);
+    expect(exactNoGap.entries[0]?.id).toBe(oldest);
+
+    const oneBehindGap = boundaryBuffer.read({ after: oldest - 2 });
+    expect(oneBehindGap.gap).toBe(true);
+    expect(oneBehindGap.entries[0]?.id).toBe(oldest);
+
+    const negativeGap = boundaryBuffer.read({ after: -5 });
+    expect(negativeGap.gap).toBe(true);
+    expect(negativeGap.entries[0]?.id).toBe(oldest);
+
+    // Mutating returned entry must not affect subsequent reads
+    if (exactNoGap.entries[0]) exactNoGap.entries[0].text = 'mutated';
+    expect(boundaryBuffer.read({ after: oldest - 1 }).entries[0]?.text).toBe(`item-${oldest}`);
+
+    // Pagination by entry count, future cursor, and clear()
     const buffer = new LogBuffer();
     const total = LOG_LIMITS.batchEntries + 15;
     for (let i = 1; i <= total; i++) {

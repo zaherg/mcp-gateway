@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createConnection } from 'node:net';
+import * as os from 'node:os';
 import { join } from 'node:path';
 
-import { MODERN_VERSION } from '@mcp-gateway/core/adapter';
+import { Client } from '@modelcontextprotocol/client';
+
+import { type GatewayMount, MODERN_VERSION } from '@mcp-gateway/core/adapter';
 import { parseConfig, resolveKeys } from '@mcp-gateway/core/config';
 import { McpGatewayController } from '@mcp-gateway/core/controller';
 import { GatewayIngress, tokenMatches } from '@mcp-gateway/core/ingress';
@@ -1476,5 +1479,1240 @@ describe('McpGatewayController lifecycle and invariants', () => {
       'Closed',
       'The controller is closed.',
     );
+  });
+});
+
+describe('GatewayIngress extended edge cases', () => {
+  test('snapshots report stopped/error states, reconcile purges removed backendErrors, and keepAwake handles missing or throwing callbacks', async () => {
+    const port = await reservePort();
+    const errors: VisibleError[] = [];
+    const logs = new LogBuffer();
+
+    // keepAwake: true with preventIdleSleep === undefined warns without failing open()
+    const ingress = await GatewayIngress.open(
+      buildConfig(port, {
+        keepAwake: true,
+        mcpServers: {
+          crasher: {
+            command: process.execPath,
+            args: ['-e', 'process.exit(1)'],
+            legacyProtocol: false,
+          },
+          healthy: {
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
+            legacyProtocol: false,
+          },
+        },
+      }),
+      (error) => errors.push(error),
+      logs,
+      undefined,
+      undefined,
+    );
+    activeIngresses.push(ingress);
+
+    expect(
+      logs
+        .read({ after: 0 })
+        .entries.some(
+          (e) =>
+            e.level === 'warn' &&
+            e.text.includes('Could not update idle sleep prevention:') &&
+            e.text.includes('Idle sleep control is unavailable.'),
+        ),
+    ).toBe(true);
+
+    // Trigger a backend error on crasher so backendErrors records it.
+    await expectAsyncGatewayError(() => ingress.testServer('crasher'), 'BackendFailure');
+
+    await waitFor(
+      () => ingress.snapshots().some((s) => s.name === 'crasher' && s.error !== null),
+      'crasher backend error recorded',
+    );
+
+    // Reconcile removing crasher purges its backendErrors entry.
+    await ingress.reconcile(
+      buildConfig(port, {
+        keepAwake: false,
+        mcpServers: {
+          healthy: {
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
+            legacyProtocol: false,
+          },
+        },
+      }),
+    );
+    expect(
+      (ingress as unknown as { backendErrors: Map<string, VisibleError> }).backendErrors.has(
+        'crasher',
+      ),
+    ).toBe(false);
+
+    // Re-add crasher, trigger error again, then close ingress: snapshots() reports 'error' for crasher and 'stopped' for healthy.
+    await ingress.reconcile(
+      buildConfig(port, {
+        keepAwake: false,
+        mcpServers: {
+          crasher: {
+            command: process.execPath,
+            args: ['-e', 'process.exit(1)'],
+            legacyProtocol: false,
+          },
+          healthy: {
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
+            legacyProtocol: false,
+          },
+        },
+      }),
+    );
+    await expectAsyncGatewayError(() => ingress.testServer('crasher'), 'BackendFailure');
+    await waitFor(
+      () => ingress.snapshots().some((s) => s.name === 'crasher' && s.error !== null),
+      'crasher backend error recorded before close',
+    );
+    await ingress.close();
+
+    expect(ingress.snapshots().map((s) => [s.name, s.status])).toEqual([
+      ['crasher', 'error'],
+      ['healthy', 'stopped'],
+    ]);
+
+    // Throwing preventIdleSleep and throwing release both warn cleanly without throwing.
+    const port2 = await reservePort();
+    const logs2 = new LogBuffer();
+    const ingress2 = await GatewayIngress.open(
+      buildConfig(port2, { keepAwake: true }),
+      () => {},
+      logs2,
+      undefined,
+      () => {
+        throw new Error('caffeinate spawn failed');
+      },
+    );
+    activeIngresses.push(ingress2);
+    expect(
+      logs2
+        .read({ after: 0 })
+        .entries.some((e) => e.level === 'warn' && e.text.includes('caffeinate spawn failed')),
+    ).toBe(true);
+    await ingress2.close();
+
+    const port3 = await reservePort();
+    const logs3 = new LogBuffer();
+    const ingress3 = await GatewayIngress.open(
+      buildConfig(port3, { keepAwake: true }),
+      () => {},
+      logs3,
+      undefined,
+      () => () => {
+        throw new Error('sleep release failed');
+      },
+    );
+    activeIngresses.push(ingress3);
+    await ingress3.close();
+    expect(
+      logs3
+        .read({ after: 0 })
+        .entries.some((e) => e.level === 'warn' && e.text.includes('sleep release failed')),
+    ).toBe(true);
+  });
+
+  test('detects lost interface via admitRequest (503) and 1s monitor timer', async () => {
+    const loopbackOnly: ReturnType<typeof os.networkInterfaces> = {
+      lo0: [
+        {
+          address: '127.0.0.1',
+          netmask: '255.0.0.0',
+          family: 'IPv4',
+          mac: '00:00:00:00:00:00',
+          internal: true,
+          cidr: '127.0.0.1/8',
+        },
+      ],
+    };
+
+    let present = true;
+    const netSpy = spyOn(os, 'networkInterfaces').mockImplementation(() =>
+      present ? loopbackOnly : {},
+    );
+    const realSetInterval = globalThis.setInterval;
+    const intervalSpy = spyOn(globalThis, 'setInterval').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => realSetInterval(fn, ms === 1_000 ? 25 : ms, ...args)) as typeof setInterval);
+
+    try {
+      // Case 1: admitRequest catches lost interface and responds 503 + invokes onInterfaceLost.
+      const port1 = await reservePort();
+      const errors1: VisibleError[] = [];
+      const lost1: GatewayIngress[] = [];
+      const ingress1 = await GatewayIngress.open(
+        buildConfig(port1),
+        (err) => errors1.push(err),
+        new LogBuffer(),
+        (lost) => lost1.push(lost),
+      );
+      activeIngresses.push(ingress1);
+
+      // Pause the monitor interval so admitRequest handles the interface loss first.
+      clearInterval((ingress1 as unknown as { monitor?: ReturnType<typeof setInterval> }).monitor);
+      present = false;
+
+      const res503 = await fetch(`http://127.0.0.1:${port1}/mcp/alpha`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${GLOBAL_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: '{}',
+      });
+      expect(res503.status).toBe(503);
+      expect(lost1).toEqual([ingress1]);
+      expect(errors1.some((e) => e.code === 'NetworkPolicy')).toBe(true);
+      await waitFor(() => !ingress1.running, 'ingress1 closed after admitRequest interface loss');
+
+      // Case 2: 1s monitor detects interface loss automatically.
+      present = true;
+      const port2 = await reservePort();
+      const errors2: VisibleError[] = [];
+      const lost2: GatewayIngress[] = [];
+      const ingress2 = await GatewayIngress.open(
+        buildConfig(port2),
+        (err) => errors2.push(err),
+        new LogBuffer(),
+        (lost) => lost2.push(lost),
+      );
+      activeIngresses.push(ingress2);
+
+      // Let at least one monitor tick succeed while interface is present, then drop it.
+      await Bun.sleep(40);
+      expect(ingress2.running).toBe(true);
+      present = false;
+
+      await waitFor(
+        () => lost2.length === 1 && !ingress2.running,
+        'monitor detected interface loss',
+      );
+      expect(errors2.some((e) => e.code === 'NetworkPolicy')).toBe(true);
+    } finally {
+      intervalSpy.mockRestore();
+      netSpy.mockRestore();
+    }
+  });
+
+  test('handles failing closeMount during reconcile (closingMounts early return) and close (ShutdownFailure + retry)', async () => {
+    const port = await reservePort();
+    const errors: VisibleError[] = [];
+    const logs = new LogBuffer();
+    const config = buildConfig(port, {
+      mcpServers: {
+        alpha: {
+          command: process.execPath,
+          args: ['-e', 'process.exit(0)'],
+        },
+      },
+    });
+    const ingress = await GatewayIngress.open(config, (error) => errors.push(error), logs);
+    activeIngresses.push(ingress);
+
+    const endpoints = (ingress as unknown as { endpoints: Map<string, { mount: GatewayMount }> })
+      .endpoints;
+    const alphaMount = endpoints.get('alpha')?.mount;
+    if (!alphaMount) throw new Error('Expected alpha mount');
+
+    const origClose = alphaMount.close.bind(alphaMount);
+    let releaseMountClose = () => {};
+    const mountGate = new Promise<void>((resolve) => {
+      releaseMountClose = resolve;
+    });
+    alphaMount.close = async () => {
+      await mountGate;
+      return origClose();
+    };
+
+    const realSetTimeout = globalThis.setTimeout;
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => realSetTimeout(fn, ms === 8_000 ? 25 : ms, ...args)) as typeof setTimeout);
+
+    try {
+      // Reconcile changing alpha makes it stale; closeMount times out -> recorded in backendErrors & kept in closingMounts.
+      const changedConfig = buildConfig(port, {
+        mcpServers: {
+          alpha: {
+            command: process.execPath,
+            args: ['-e', 'process.exit(2)'],
+          },
+        },
+      });
+      await ingress.reconcile(changedConfig);
+      expect(errors.length).toBeGreaterThanOrEqual(1);
+      expect(ingress.snapshots().find((s) => s.name === 'alpha')?.status).toBe('error');
+
+      // Reconciling again with the same changedConfig hits the closingMounts early-return branch (no duplicate mount).
+      await ingress.reconcile(changedConfig);
+      expect(ingress.snapshots().find((s) => s.name === 'alpha')?.status).toBe('error');
+
+      // Calling close() while mount.close is still stuck throws ShutdownFailure and clears closePromise for retry.
+      await expectAsyncGatewayError(
+        () => ingress.close(),
+        'ShutdownFailure',
+        'One or more backends did not close cleanly.',
+      );
+
+      // Retry close() once mount.close resolves.
+      releaseMountClose();
+      await ingress.close();
+      expect(ingress.running).toBe(false);
+    } finally {
+      releaseMountClose();
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  test('enforces 240 req/min rate limit (429) and resets after 60s window via Date.now spy', async () => {
+    const realDateNow = Date.now;
+    let offsetMs = 0;
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => realDateNow() + offsetMs);
+
+    try {
+      const port = await reservePort();
+      const ingress = await GatewayIngress.open(buildConfig(port), () => {});
+      activeIngresses.push(ingress);
+
+      // Send 240 requests in batches of 16; Content-Type: text/plain is rejected in readRequestBody (415)
+      // AFTER admitRequest increments rateCount, avoiding any child spawn.
+      for (let sent = 0; sent < 240; sent += 16) {
+        const batch = await Promise.all(
+          Array.from({ length: 16 }, () =>
+            fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${GLOBAL_TOKEN}`,
+                'content-type': 'text/plain',
+              },
+              body: 'x',
+            }),
+          ),
+        );
+        for (const res of batch) expect(res.status).toBe(415);
+      }
+
+      // 241st request within the same 60s window receives 429.
+      const limited = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${GLOBAL_TOKEN}`,
+          'content-type': 'text/plain',
+        },
+        body: 'x',
+      });
+      expect(limited.status).toBe(429);
+
+      // Advancing clock past 60_000ms resets the rate limit window.
+      offsetMs = 60_001;
+      const afterWindow = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${GLOBAL_TOKEN}`,
+          'content-type': 'text/plain',
+        },
+        body: 'x',
+      });
+      expect(afterWindow.status).toBe(415);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  test('accepts Content-Encoding: identity, rejects malformed JSON (400) and >4 MiB chunked body (413), handles mount errors (502/destroy), request timeouts, unmount during body read, and post-bind server error', async () => {
+    const port = await reservePort();
+    const errors: VisibleError[] = [];
+    const logs = new LogBuffer();
+    const ingress = await GatewayIngress.open(
+      buildConfig(port, {
+        mcpServers: {
+          alpha: {
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
+            legacyProtocol: false,
+          },
+          beta: {
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
+            legacyProtocol: true,
+          },
+        },
+      }),
+      (err) => errors.push(err),
+      logs,
+    );
+    activeIngresses.push(ingress);
+
+    // Content-Encoding: identity is accepted and malformed JSON yields 400.
+    const identityMalformed = await sendRawHttp(
+      port,
+      [
+        'POST /mcp/alpha HTTP/1.1',
+        `Host: 127.0.0.1:${port}`,
+        `Authorization: Bearer ${GLOBAL_TOKEN}`,
+        'Content-Encoding: identity',
+        'Content-Type: application/json',
+        'Content-Length: 1',
+        'Connection: close',
+        '',
+        '{',
+      ].join('\r\n'),
+    );
+    expect(identityMalformed.statusCode).toBe(400);
+
+    // Chunked body >4 MiB rejected with 413.
+    const chunkPayload = 'a'.repeat(4 * 1024 * 1024 + 32);
+    const chunkHex = chunkPayload.length.toString(16);
+    const chunkedOverflow = await sendRawHttp(
+      port,
+      [
+        'POST /mcp/alpha HTTP/1.1',
+        `Host: 127.0.0.1:${port}`,
+        `Authorization: Bearer ${GLOBAL_TOKEN}`,
+        'Content-Type: application/json',
+        'Transfer-Encoding: chunked',
+        'Connection: close',
+        '',
+        `${chunkHex}\r\n${chunkPayload}\r\n0\r\n\r\n`,
+      ].join('\r\n'),
+    );
+    expect(chunkedOverflow.statusCode).toBe(413);
+
+    // Non-RequestBodyError from mount.handle -> 502 before headersSent, and res.destroy() after headersSent.
+    const endpoints = (
+      ingress as unknown as {
+        endpoints: Map<string, { mount: GatewayMount; current: boolean }>;
+      }
+    ).endpoints;
+    const alphaEndpoint = endpoints.get('alpha');
+    if (!alphaEndpoint) throw new Error('Expected alpha endpoint');
+    const origHandle = alphaEndpoint.mount.handle.bind(alphaEndpoint.mount);
+
+    let mode: 'throw-pre' | 'throw-post' | 'hang-post' | 'normal' = 'throw-pre';
+    let called = 0;
+    alphaEndpoint.mount.handle = async (req, res) => {
+      called++;
+      if (mode === 'throw-pre') throw new Error('unexpected pre-header crash');
+      if (mode === 'throw-post') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.flushHeaders();
+        throw new Error('unexpected post-header crash');
+      }
+      if (mode === 'hang-post') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.flushHeaders();
+        await new Promise(() => {});
+      }
+      return origHandle(req, res);
+    };
+
+    const res502 = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${GLOBAL_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    expect(res502.status).toBe(502);
+    expect(
+      logs.read({ after: 0 }).entries.some((e) => e.text.includes('unexpected pre-header crash')),
+    ).toBe(true);
+
+    mode = 'throw-post';
+    await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${GLOBAL_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+    })
+      .then((r) => r.text())
+      .catch(() => undefined);
+    await waitFor(
+      () =>
+        logs
+          .read({ after: 0 })
+          .entries.some((e) => e.text.includes('unexpected post-header crash')),
+      'post-header crash logged',
+    );
+
+    // readRequestBody early return when endpoint becomes unmounted mid-body read.
+    mode = 'normal';
+    const callsBefore = called;
+    const unmountBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+    await new Promise<void>((resolve, reject) => {
+      const socket = createConnection({ host: '127.0.0.1', port });
+      socket.once('error', reject);
+      socket.once('connect', () => {
+        socket.write(
+          [
+            'POST /mcp/alpha HTTP/1.1',
+            `Host: 127.0.0.1:${port}`,
+            `Authorization: Bearer ${GLOBAL_TOKEN}`,
+            'Content-Type: application/json',
+            `Content-Length: ${Buffer.byteLength(unmountBody)}`,
+            'Connection: close',
+            '',
+            unmountBody.slice(0, 10),
+          ].join('\r\n'),
+        );
+        setTimeout(() => {
+          alphaEndpoint.current = false;
+          socket.write(unmountBody.slice(10));
+          setTimeout(() => {
+            socket.destroy();
+            resolve();
+          }, 30);
+        }, 20);
+      });
+    });
+    await Bun.sleep(25);
+    expect(called).toBe(callsBefore);
+    alphaEndpoint.current = true;
+
+    // Request deadline timeout (scaled 30_000ms -> 40ms): 504 pre-headers, destroy post-headers, and GET stream exempt.
+    const realSetTimeout = globalThis.setTimeout;
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => realSetTimeout(fn, ms === 30_000 ? 40 : ms, ...args)) as typeof setTimeout);
+    try {
+      // Pre-headers timeout -> 504
+      const res504 = await sendRawHttp(
+        port,
+        [
+          'POST /mcp/alpha HTTP/1.1',
+          `Host: 127.0.0.1:${port}`,
+          `Authorization: Bearer ${GLOBAL_TOKEN}`,
+          'Content-Type: application/json',
+          'Content-Length: 10',
+          'Connection: close',
+          '',
+          '{',
+        ].join('\r\n'),
+      );
+      expect(res504.statusCode).toBe(504);
+
+      // Post-headers non-stream timeout -> res.destroy()
+      mode = 'hang-post';
+      let postTimeoutClosed = false;
+      await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${GLOBAL_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }),
+      })
+        .then((r) => r.text())
+        .then(() => {
+          postTimeoutClosed = true;
+        })
+        .catch(() => {
+          postTimeoutClosed = true;
+        });
+      expect(postTimeoutClosed).toBe(true);
+
+      // GET stream with headersSent is NOT killed by the 30s request deadline timeout.
+      const betaEndpoint = endpoints.get('beta');
+      if (!betaEndpoint) throw new Error('Expected beta endpoint');
+      let streamClosedEarly = false;
+      let endedNormally = false;
+      betaEndpoint.mount.handle = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(': keepalive\n\n');
+        res.once('close', () => {
+          if (!endedNormally) streamClosedEarly = true;
+        });
+        await Bun.sleep(90);
+        if (!res.destroyed) {
+          res.write('data: alive\n\n');
+          endedNormally = true;
+          res.end();
+        }
+      };
+      const streamRes = await fetch(`http://127.0.0.1:${port}/mcp/beta`, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${GLOBAL_TOKEN}`,
+          accept: 'text/event-stream',
+        },
+      });
+      expect(streamRes.status).toBe(200);
+      expect(await streamRes.text()).toContain('data: alive');
+      expect(streamClosedEarly).toBe(false);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    // Post-bind server.on('error') reports ListenerFailure, logs error, and closes ingress.
+    const rawServer = (ingress as unknown as { server: Server }).server;
+    rawServer.emit('error', new Error('post-bind listener failure'));
+    await waitFor(() => !ingress.running, 'ingress closed after post-bind server error');
+    expect(errors.some((e) => e.code === 'ListenerFailure')).toBe(true);
+    expect(
+      logs.read({ after: 0 }).entries.some((e) => e.text.includes('post-bind listener failure')),
+    ).toBe(true);
+  });
+});
+
+describe('checkEndpoint extended edge cases', () => {
+  test('handles malformed application/json, errorDetail cause & non-Error, 404 with -32601, legacy -32601, REFUSALS statuses, custom PATH/cwd, and 302 redirect', async () => {
+    // Malformed JSON with Content-Type: application/json hits JSON.parse catch cleanly.
+    const malformedJsonPort = await startMockServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' }).end('not-json{');
+    });
+    await expectAsyncGatewayError(
+      () =>
+        checkEndpoint({
+          url: new URL(`http://127.0.0.1:${malformedJsonPort}/mcp/badjson`),
+          token: GLOBAL_TOKEN,
+          server: { command: process.execPath, legacyProtocol: false },
+          stopped: new AbortController().signal,
+        }),
+      'BackendFailure',
+      'The server did not complete the MCP handshake. See Logs.',
+    );
+
+    // errorDetail with error.cause and with non-Error rejection.
+    const connectCauseSpy = spyOn(Client.prototype, 'connect').mockRejectedValueOnce(
+      new Error('outer failure', { cause: new Error('inner root cause') }),
+    );
+    const causeLogs = new LogBuffer();
+    try {
+      await expectAsyncGatewayError(
+        () =>
+          checkEndpoint({
+            url: new URL(`http://127.0.0.1:${malformedJsonPort}/mcp/cause`),
+            token: GLOBAL_TOKEN,
+            server: { command: process.execPath },
+            stopped: new AbortController().signal,
+            onDiagnostic: (level, values) =>
+              causeLogs.append({ server: 'cause', level, source: 'controller' }, values),
+          }),
+        'BackendFailure',
+      );
+      expect(causeLogs.read({ after: 0 }).entries[0]?.text).toContain(
+        'outer failure (inner root cause)',
+      );
+    } finally {
+      connectCauseSpy.mockRestore();
+    }
+
+    const connectStringSpy = spyOn(Client.prototype, 'connect').mockRejectedValueOnce(
+      'plain string failure' as unknown as Error,
+    );
+    const nonErrorLogs = new LogBuffer();
+    try {
+      await expectAsyncGatewayError(
+        () =>
+          checkEndpoint({
+            url: new URL(`http://127.0.0.1:${malformedJsonPort}/mcp/str`),
+            token: GLOBAL_TOKEN,
+            server: { command: process.execPath },
+            stopped: new AbortController().signal,
+            onDiagnostic: (level, values) =>
+              nonErrorLogs.append({ server: 'str', level, source: 'controller' }, values),
+          }),
+        'BackendFailure',
+      );
+      expect(nonErrorLogs.read({ after: 0 }).entries[0]?.text).toContain('plain string failure');
+    } finally {
+      connectStringSpy.mockRestore();
+    }
+
+    // HTTP 404 with JSON-RPC -32601 must NOT be misclassified as ListenerFailure.
+    const notFoundRpcPort = await startMockServer(async (req, res) => {
+      const msg = await readBodyJson(req);
+      const id = isRecord(msg) ? (msg.id ?? null) : null;
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: 'Method not found' },
+        }),
+      );
+    });
+    await expectAsyncGatewayError(
+      () =>
+        checkEndpoint({
+          url: new URL(`http://127.0.0.1:${notFoundRpcPort}/mcp/notfound-rpc`),
+          token: GLOBAL_TOKEN,
+          server: { command: process.execPath, legacyProtocol: false },
+          stopped: new AbortController().signal,
+        }),
+      'BackendFailure',
+      'The server does not support MCP 2026-07-28. Turn on Allow session-based clients, save, and test again.',
+    );
+
+    // -32601 when legacyProtocol: true falls through to generic handshake failure.
+    await expectAsyncGatewayError(
+      () =>
+        checkEndpoint({
+          url: new URL(`http://127.0.0.1:${notFoundRpcPort}/mcp/legacy-32601`),
+          token: GLOBAL_TOKEN,
+          server: { command: process.execPath, legacyProtocol: true },
+          stopped: new AbortController().signal,
+        }),
+      'BackendFailure',
+      'The server did not complete the MCP handshake. See Logs.',
+    );
+
+    // REFUSALS statuses (405, 413, 415, 429, 503) map to ListenerFailure, while 429 with JSON-RPC code maps to BackendFailure.
+    for (const status of [405, 413, 415, 429, 503] as const) {
+      const refusalPort = await startMockServer((_req, res) => {
+        res.writeHead(status).end();
+      });
+      await expectAsyncGatewayError(
+        () =>
+          checkEndpoint({
+            url: new URL(`http://127.0.0.1:${refusalPort}/mcp/refusal-${status}`),
+            token: GLOBAL_TOKEN,
+            server: { command: process.execPath },
+            stopped: new AbortController().signal,
+          }),
+        'ListenerFailure',
+        `The gateway refused the test (HTTP ${status}).`,
+      );
+    }
+
+    const rpc429Port = await startMockServer(async (req, res) => {
+      const msg = await readBodyJson(req);
+      const id = isRecord(msg) ? (msg.id ?? null) : null;
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          error: { code: 1001, message: 'Server busy' },
+        }),
+      );
+    });
+    await expectAsyncGatewayError(
+      () =>
+        checkEndpoint({
+          url: new URL(`http://127.0.0.1:${rpc429Port}/mcp/rpc-429`),
+          token: GLOBAL_TOKEN,
+          server: { command: process.execPath },
+          stopped: new AbortController().signal,
+        }),
+      'BackendFailure',
+      'The server did not complete the MCP handshake. See Logs.',
+    );
+
+    // Custom server.env.PATH and server.cwd resolved by Bun.which on -32603.
+    const binDir = await makeTempDir();
+    const customTool = join(binDir, 'bear-mcp-custom-bin');
+    await fs.writeFile(customTool, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+    const rpc32603Port = await startMockServer(async (req, res) => {
+      const msg = await readBodyJson(req);
+      const id = isRecord(msg) ? (msg.id ?? null) : null;
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32603, message: 'Process exited' },
+        }),
+      );
+    });
+
+    await expectAsyncGatewayError(
+      () =>
+        checkEndpoint({
+          url: new URL(`http://127.0.0.1:${rpc32603Port}/mcp/path-found`),
+          token: GLOBAL_TOKEN,
+          server: { command: 'bear-mcp-custom-bin', env: { PATH: binDir } },
+          stopped: new AbortController().signal,
+        }),
+      'BackendFailure',
+      "The server stopped before it answered. If Command starts another program, add that program's folder to PATH in Environment, save, and test again. See Logs.",
+    );
+
+    await expectAsyncGatewayError(
+      () =>
+        checkEndpoint({
+          url: new URL(`http://127.0.0.1:${rpc32603Port}/mcp/cwd-found`),
+          token: GLOBAL_TOKEN,
+          server: { command: './bear-mcp-custom-bin', cwd: binDir },
+          stopped: new AbortController().signal,
+        }),
+      'BackendFailure',
+      "The server stopped before it answered. If Command starts another program, add that program's folder to PATH in Environment, save, and test again. See Logs.",
+    );
+
+    // 302 redirect is rejected (redirect: 'error').
+    const redirectPort = await startMockServer((_req, res) => {
+      res.writeHead(302, { location: `http://127.0.0.1:${malformedJsonPort}/mcp/other` }).end();
+    });
+    await expectAsyncGatewayError(
+      () =>
+        checkEndpoint({
+          url: new URL(`http://127.0.0.1:${redirectPort}/mcp/redirect`),
+          token: GLOBAL_TOKEN,
+          server: { command: process.execPath },
+          stopped: new AbortController().signal,
+        }),
+      'BackendFailure',
+      'The server did not complete the MCP handshake. See Logs.',
+    );
+  });
+});
+
+describe('McpGatewayController extended edge cases', () => {
+  test('supports recordLocalError, autoStart listener failure, idempotent start, on-disk configError guards, and non-GatewayError wrapping', async () => {
+    // open() with autoStart: true when port is already bound -> running: false, operationalError: ListenerFailure
+    const busyPort = await startMockServer((_req, res) => {
+      res.writeHead(200).end();
+    });
+    const busyConfigPath = await createTempConfigPath();
+    await fs.writeFile(
+      busyConfigPath,
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port: busyPort, token: GLOBAL_TOKEN, autoStart: true },
+        mcpServers: {},
+      }),
+      { mode: 0o600 },
+    );
+    const busyController = await McpGatewayController.open(
+      busyConfigPath,
+      undefined,
+      undefined,
+      busyPort,
+    );
+    activeControllers.push(busyController);
+    expect(busyController.snapshot().running).toBe(false);
+    expect(busyController.snapshot().operationalError?.code).toBe('ListenerFailure');
+
+    // recordLocalError appends error entry to controller logs
+    busyController.recordLocalError(new Error('local ui glitch'));
+    expect(
+      busyController
+        .readLogs({ after: 0 })
+        .entries.some(
+          (e) =>
+            e.level === 'error' &&
+            e.text.includes('Local application operation failed:') &&
+            e.text.includes('local ui glitch'),
+        ),
+    ).toBe(true);
+
+    // Non-GatewayError from GatewayIngress.open is normalized to ListenerFailure.
+    const freePort = await reservePort();
+    const okPath = await createTempConfigPath();
+    const okController = await McpGatewayController.open(okPath, undefined, undefined, freePort);
+    activeControllers.push(okController);
+
+    const openFailSpy = spyOn(GatewayIngress, 'open').mockRejectedValueOnce(
+      new Error('raw open crash'),
+    );
+    try {
+      await expectAsyncGatewayError(
+        () => okController.start(),
+        'ListenerFailure',
+        'The listener could not start.',
+      );
+    } finally {
+      openFailSpy.mockRestore();
+    }
+
+    // Normal start + idempotent second start while running.
+    const s1 = await okController.start();
+    expect(s1.running).toBe(true);
+    const s2 = await okController.start();
+    expect(s2.running).toBe(true);
+
+    // Non-GatewayError inside serial() is wrapped as BackendFailure.
+    const badKeyPath = await createTempConfigPath();
+    const badKeyPort = await reservePort();
+    const { store: throwingGetStore } = createMemoryKeyStore();
+    const origGet = throwingGetStore.get;
+    let explodeGet = false;
+    const wrappedStore: KeyStore = {
+      get: async (refs) => {
+        if (explodeGet) throw new Error('keychain daemon exploded');
+        return origGet(refs);
+      },
+      set: throwingGetStore.set,
+    };
+    const keyCtrl = await McpGatewayController.open(
+      badKeyPath,
+      undefined,
+      wrappedStore,
+      badKeyPort,
+    );
+    activeControllers.push(keyCtrl);
+    explodeGet = true;
+    await expectAsyncGatewayError(
+      () =>
+        keyCtrl.saveConfig(
+          JSON.stringify({
+            gateway: {
+              host: '127.0.0.1',
+              port: badKeyPort,
+              tokenRef: '00000000-0000-4000-8000-000000000001',
+            },
+            mcpServers: {},
+          }),
+          keyCtrl.snapshot().revision,
+        ),
+      'BackendFailure',
+      'The gateway operation failed.',
+    );
+
+    // start() and testServer() while on-disk configError is set reject with InvalidConfig.
+    const badDiskPath = await createTempConfigPath();
+    await fs.writeFile(badDiskPath, '{invalid', { mode: 0o600 });
+    const badDiskPort = await reservePort();
+    const badDiskCtrl = await McpGatewayController.open(
+      badDiskPath,
+      undefined,
+      undefined,
+      badDiskPort,
+    );
+    activeControllers.push(badDiskCtrl);
+    expect(badDiskCtrl.snapshot().configError?.code).toBe('InvalidConfig');
+    await expectAsyncGatewayError(
+      () => badDiskCtrl.start(),
+      'InvalidConfig',
+      'Correct the on-disk configuration before starting.',
+    );
+    await expectAsyncGatewayError(
+      () => badDiskCtrl.testServer('alpha', badDiskCtrl.snapshot().revision),
+      'InvalidConfig',
+      'Repair the configuration before testing a server.',
+    );
+  });
+
+  test('handles initial watch failure on symlink directory and runtime watcher failure (WATCH_UNAVAILABLE)', async () => {
+    // Initial startWatch failure: symlinked config parent directory
+    const baseDir = await makeTempDir();
+    const realSub = join(baseDir, 'real');
+    const linkSub = join(baseDir, 'link');
+    await fs.mkdir(realSub, { mode: 0o700 });
+    await fs.symlink(realSub, linkSub);
+
+    const symlinkPort = await reservePort();
+    const symlinkCtrl = await McpGatewayController.open(
+      join(linkSub, 'mcp.json'),
+      undefined,
+      undefined,
+      symlinkPort,
+    );
+    activeControllers.push(symlinkCtrl);
+    expect(symlinkCtrl.snapshot().configError?.code).toBe('ConfigIO');
+    expect(symlinkCtrl.snapshot().configError?.message).toBe(
+      'The configuration directory could not be watched.',
+    );
+
+    // Runtime watcher failure: replace config directory so lstat inode changes -> WATCH_UNAVAILABLE stops ingress & blocks start/testServer.
+    const watchBase = await makeTempDir();
+    const watchDir = join(watchBase, 'cfg');
+    await fs.mkdir(watchDir, { mode: 0o700 });
+    const watchConfigPath = join(watchDir, 'mcp.json');
+    const watchPort = await reservePort();
+    await fs.writeFile(
+      watchConfigPath,
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port: watchPort, token: GLOBAL_TOKEN, autoStart: true },
+        mcpServers: {},
+      }),
+      { mode: 0o600 },
+    );
+
+    const watchCtrl = await McpGatewayController.open(
+      watchConfigPath,
+      undefined,
+      undefined,
+      watchPort,
+    );
+    activeControllers.push(watchCtrl);
+    expect(watchCtrl.snapshot().running).toBe(true);
+
+    // Emit 'error' on the FSWatcher to trigger failWatch deterministically (and test replaced-dir path too).
+    const watcher = (
+      watchCtrl as unknown as { watcher?: { emit: (event: string, err: Error) => boolean } }
+    ).watcher;
+    watcher?.emit('error', new Error('watch failed'));
+
+    await waitFor(
+      () =>
+        !watchCtrl.snapshot().running &&
+        watchCtrl.snapshot().configError?.code === 'ConfigIO' &&
+        Boolean(
+          watchCtrl
+            .snapshot()
+            .configError?.message.includes('Configuration watching is unavailable'),
+        ),
+      'runtime watcher failure stopping ingress and recording WATCH_UNAVAILABLE',
+    );
+
+    await expectAsyncGatewayError(
+      () => watchCtrl.start(),
+      'ConfigIO',
+      'Configuration watching is unavailable; reopen the controller before starting.',
+    );
+    await expectAsyncGatewayError(
+      () => watchCtrl.testServer('alpha', watchCtrl.snapshot().revision),
+      'ConfigIO',
+      'Configuration watching is unavailable; reopen the controller before starting.',
+    );
+
+    // Also exercise verify() failing when the watched directory is replaced with a new inode.
+    const replaceBase = await makeTempDir();
+    const replaceDir = join(replaceBase, 'cfg');
+    await fs.mkdir(replaceDir, { mode: 0o700 });
+    const replaceConfigPath = join(replaceDir, 'mcp.json');
+    const replacePort = await reservePort();
+    await fs.writeFile(
+      replaceConfigPath,
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port: replacePort, token: GLOBAL_TOKEN },
+        mcpServers: {},
+      }),
+      { mode: 0o600 },
+    );
+    const replaceCtrl = await McpGatewayController.open(
+      replaceConfigPath,
+      undefined,
+      undefined,
+      replacePort,
+    );
+    activeControllers.push(replaceCtrl);
+
+    // Rename away and recreate directory with a different inode, then trigger fs.watch on both paths.
+    await fs.rename(replaceDir, join(replaceBase, 'cfg-old'));
+    await fs.mkdir(replaceDir, { mode: 0o700 });
+    await fs.writeFile(join(replaceBase, 'cfg-old', 'touch'), '1');
+    await fs.writeFile(join(replaceDir, 'mcp.json'), '{}', { mode: 0o600 });
+
+    await waitFor(
+      () =>
+        replaceCtrl.snapshot().configError?.code === 'ConfigIO' &&
+        Boolean(
+          replaceCtrl
+            .snapshot()
+            .configError?.message.includes('Configuration watching is unavailable'),
+        ),
+      'verify() detecting replaced config directory inode',
+    );
+  });
+
+  test('supports migrateKeys ineligible server, live saveConfig reconcile vs restart, stop/close retry on ingress failure, and concurrent close deduplication', async () => {
+    const port = await reservePort();
+    const configPath = await createTempConfigPath();
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port, token: GLOBAL_TOKEN },
+        mcpServers: {
+          alpha: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const { store } = createMemoryKeyStore();
+    const controller = await McpGatewayController.open(configPath, undefined, store, port);
+    activeControllers.push(controller);
+
+    const started = await controller.start();
+    expect(started.running).toBe(true);
+
+    // migrateKeys with an ineligible server name rejects with InvalidConfig.
+    await expectAsyncGatewayError(
+      () => controller.migrateKeys({ gateway: false, servers: ['alpha'] }, started.revision),
+      'InvalidConfig',
+      'These keys can no longer be moved; review them again.',
+    );
+
+    const getIngress = () => (controller as unknown as { ingress?: GatewayIngress }).ingress;
+    const initialIngress = getIngress();
+    expect(initialIngress).toBeDefined();
+
+    // Live saveConfig changing only mcpServers reconciles in-place (same GatewayIngress instance).
+    const reconcileSnap = await controller.saveConfig(
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port, token: GLOBAL_TOKEN },
+        mcpServers: {
+          alpha: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+          beta: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+      }),
+      started.revision,
+    );
+    expect(reconcileSnap.running).toBe(true);
+    expect(getIngress()).toBe(initialIngress);
+
+    // Live saveConfig changing gateway.token restarts GatewayIngress (new instance & new token enforced).
+    const tokenSnap = await controller.saveConfig(
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port, token: BETA_TOKEN },
+        mcpServers: {
+          alpha: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+      }),
+      reconcileSnap.revision,
+    );
+    expect(tokenSnap.running).toBe(true);
+    const afterTokenIngress = getIngress();
+    expect(afterTokenIngress).not.toBe(initialIngress);
+
+    const oldTokenRes = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${GLOBAL_TOKEN}` },
+    });
+    expect(oldTokenRes.status).toBe(401);
+
+    // Live saveConfig changing gateway.allowedPeers restarts GatewayIngress (new instance).
+    (
+      controller as unknown as {
+        config: { gateway: { allowedPeers?: string[] } };
+      }
+    ).config.gateway.allowedPeers = ['10.0.0.0/8'];
+    const peersSnap = await controller.saveConfig(
+      JSON.stringify({
+        gateway: {
+          host: '127.0.0.1',
+          port,
+          token: BETA_TOKEN,
+        },
+        mcpServers: {
+          alpha: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+      }),
+      tokenSnap.revision,
+    );
+    expect(peersSnap.running).toBe(true);
+    const afterPeersIngress = getIngress();
+    expect(afterPeersIngress).not.toBe(afterTokenIngress);
+
+    // stop() retry when ingress.close() rejects once.
+    if (!afterPeersIngress) throw new Error('Expected live ingress');
+    const liveIngress = afterPeersIngress;
+    const origIngressClose = liveIngress.close.bind(liveIngress);
+    let failCloseOnce = true;
+    liveIngress.close = async () => {
+      if (failCloseOnce) {
+        failCloseOnce = false;
+        throw new Error('shutdown stuck');
+      }
+      return origIngressClose();
+    };
+    await expectAsyncGatewayError(() => controller.stop(), 'BackendFailure');
+    const stoppedSnap = await controller.stop();
+    expect(stoppedSnap.running).toBe(false);
+
+    // Restart, then test close() retry when ingress.close() rejects once + concurrent close() deduplication.
+    await controller.start();
+    const restartedIngress = getIngress();
+    if (!restartedIngress) throw new Error('Expected restarted ingress');
+    const origRestartedClose = restartedIngress.close.bind(restartedIngress);
+    let failCloseForClose = true;
+    restartedIngress.close = async () => {
+      if (failCloseForClose) {
+        failCloseForClose = false;
+        throw new Error('close stuck');
+      }
+      return origRestartedClose();
+    };
+    await expectAsyncGatewayError(() => controller.close(), 'BackendFailure');
+
+    // Retry close() and verify concurrent close() calls return the exact same promise.
+    const close1 = controller.close();
+    const close2 = controller.close();
+    expect(close1).toBe(close2);
+    await close1;
+  });
+
+  test('awaitInterface polls and auto-restarts when mocked interface returns, and aborts recovery on stop()', async () => {
+    const loopbackOnly: ReturnType<typeof os.networkInterfaces> = {
+      lo0: [
+        {
+          address: '127.0.0.1',
+          netmask: '255.0.0.0',
+          family: 'IPv4',
+          mac: '00:00:00:00:00:00',
+          internal: true,
+          cidr: '127.0.0.1/8',
+        },
+      ],
+    };
+
+    let present = true;
+    const netSpy = spyOn(os, 'networkInterfaces').mockImplementation(() =>
+      present ? loopbackOnly : {},
+    );
+    const realSetInterval = globalThis.setInterval;
+    const intervalSpy = spyOn(globalThis, 'setInterval').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => realSetInterval(fn, ms === 1_000 ? 25 : ms, ...args)) as typeof setInterval);
+
+    try {
+      const port = await reservePort();
+      const configPath = await createTempConfigPath();
+      const controller = await McpGatewayController.open(configPath, undefined, undefined, port);
+      activeControllers.push(controller);
+
+      await controller.start();
+      expect(controller.snapshot().running).toBe(true);
+
+      // Drop interface: monitor detects loss -> controller enters awaitInterface polling.
+      present = false;
+      await waitFor(
+        () => !controller.snapshot().running,
+        'controller stopped after interface loss',
+      );
+      expect(controller.snapshot().operationalError?.code).toBe('NetworkPolicy');
+
+      // Wait a couple ticks while interface is still missing (exercises catch branch in awaitInterface).
+      await Bun.sleep(60);
+      expect(controller.snapshot().running).toBe(false);
+
+      // Restore interface: awaitInterface restarts the gateway automatically.
+      present = true;
+      await waitFor(
+        () =>
+          controller.snapshot().running &&
+          controller
+            .readLogs({ after: 0 })
+            .entries.some((e) =>
+              e.text.includes('The selected interface returned; the gateway listener restarted.'),
+            ),
+        'controller auto-restarted after interface returned',
+      );
+
+      // Drop interface again, then call stop() to verify recovery polling is cancelled and does not restart when interface returns.
+      present = false;
+      await waitFor(
+        () => !controller.snapshot().running,
+        'controller stopped on second interface loss',
+      );
+      await controller.stop();
+      present = true;
+      await Bun.sleep(80);
+      expect(controller.snapshot().running).toBe(false);
+    } finally {
+      intervalSpy.mockRestore();
+      netSpy.mockRestore();
+    }
   });
 });

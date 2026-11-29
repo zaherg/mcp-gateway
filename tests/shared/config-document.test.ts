@@ -108,7 +108,7 @@ describe('sensitiveEnvOverrides', () => {
 });
 
 describe('hasUnmigratedSecretLiterals', () => {
-  test('detects literal gateway.token and ignores tokenRef, env references, and out-of-range lengths', () => {
+  test('detects literal gateway.token and ignores tokenRef, env references, out-of-range lengths, and non-ASCII/whitespace tokens', () => {
     const cases: Array<[Record<string, unknown>, boolean]> = [
       [{ token: VALID_TOKEN_32 }, true],
       [{ token: VALID_TOKEN_512 }, true],
@@ -117,6 +117,10 @@ describe('hasUnmigratedSecretLiterals', () => {
       [{ token: envRef('GATEWAY_TOKEN') }, false],
       [{ token: 'a'.repeat(31) }, false],
       [{ token: 'a'.repeat(513) }, false],
+      [{ token: `${'a'.repeat(16)} ${'b'.repeat(16)}` }, false],
+      [{ token: `${'a'.repeat(32)}\n` }, false],
+      [{ token: 'é'.repeat(32) }, false],
+      [{ token: `${'a'.repeat(31)}£` }, false],
     ];
 
     for (const [gateway, flagged] of cases) {
@@ -128,15 +132,21 @@ describe('hasUnmigratedSecretLiterals', () => {
     }
   });
 
-  test('detects server token and secret-named env values, and ignores short or env-expanded values', () => {
+  test('detects server token and secret-named env values, and ignores short, non-string, non-record, or env-expanded values', () => {
     const config = {
       mcpServers: {
+        notAnObject: 'invalid-entry',
+        nullServer: null,
+        arrayServer: ['not-a-record'],
         alpha: {
           token: VALID_TOKEN_32,
           env: {
             OPENAI_API_KEY: '12345678',
             password: 'my-secret-password',
             SHORT_SECRET: '1234567',
+            NUMERIC_API_KEY: 123456789012,
+            NULL_SECRET: null,
+            BOOL_TOKEN: true,
             EXPANDED_TOKEN: envRef('MY_TOKEN'),
             BENIGN: 'normal-value-long-enough',
           },
@@ -144,6 +154,7 @@ describe('hasUnmigratedSecretLiterals', () => {
         clean: {
           tokenRef: 'keychain:clean',
           token: VALID_TOKEN_32,
+          args: [123, null, true, { key: 'val' }],
         },
       },
     };
@@ -155,7 +166,7 @@ describe('hasUnmigratedSecretLiterals', () => {
     });
   });
 
-  test('detects well-known secret prefixes even under innocuous env keys', () => {
+  test('detects well-known secret prefixes including all Slack xox variants and colon/equals delimited prefixes', () => {
     const prefixes = [
       'Bearer abcdefgh',
       'Basic abcdefgh',
@@ -163,7 +174,17 @@ describe('hasUnmigratedSecretLiterals', () => {
       'ghp_1234567890123456',
       'github_pat_1234567890123456',
       'xoxb-123456789012',
+      'xoxp-123456789012',
+      'xoxa-123456789012',
+      'xoxr-123456789012',
+      'xoxs-123456789012',
       'AIza1234567890123456',
+      'header:Bearer abcdefgh',
+      'auth=Basic abcdefgh',
+      'provider:sk-1234567890abcdef',
+      'key=ghp_1234567890123456',
+      'slack:xoxp-123456789012',
+      'google=AIza1234567890123456',
     ];
 
     for (const secret of prefixes) {
@@ -175,22 +196,54 @@ describe('hasUnmigratedSecretLiterals', () => {
         servers: ['s'],
         warnings: ['s.env.INNOCUOUS'],
       });
+
+      const argResult = hasUnmigratedSecretLiterals(
+        JSON.stringify({ mcpServers: { s: { args: [secret] } } }),
+      );
+      expect(argResult).toEqual({
+        gateway: false,
+        servers: ['s'],
+        warnings: ['s.args'],
+      });
     }
   });
 
-  test('detects secret CLI flags, embedded URLs, and prefixes in args while ignoring flags, trailing flags, and env refs', () => {
-    const cases: Array<[string[], boolean]> = [
+  test('detects secret CLI flags (including authorization), all URL secret query params, and prefixes in args while handling non-string items and env refs', () => {
+    const cases: Array<[unknown[], boolean]> = [
       [['--api-key=secretval'], true],
       [['--token', 'nextArgValue'], true],
       [['-password=my-secret-password'], true],
       [['-apikey', 'my-secret-key'], true],
+      [['--authorization=secretval'], true],
+      [['--authorization', 'secretval'], true],
+      [['-authorization=secretval'], true],
+      [['authorization=secretval'], true],
       [['https://example.com/mcp?token=abc'], true],
+      [['https://example.com/mcp?foo=1&api_key=abc'], true],
+      [['https://example.com/mcp?foo=1&apikey=abc'], true],
+      [['https://example.com/mcp?foo=1&key=abc'], true],
+      [['https://example.com/mcp?foo=1&secret=abc'], true],
+      [['https://example.com/mcp?foo=1&access_token=abc'], true],
+      [['https://example.com/mcp?foo=1&password=abc'], true],
       [['sk-1234567890abcdef'], true],
+      [[123, null, '--token', 'literalAfterNonString'], true],
+      [['--token', 12345], false],
+      [[123, false, null], false],
       [['--token'], false],
       [['-token'], false],
+      [['--authorization'], false],
+      [['--authorization', '--verbose'], false],
       [['--token', '--verbose'], false],
       [
-        ['--token', '--other', `--api-key=${envRef('ENV_VAR')}`, '--secret', envRef('ENV_SECRET')],
+        [
+          '--token',
+          '--other',
+          `--api-key=${envRef('ENV_VAR')}`,
+          '--authorization',
+          envRef('AUTH_HEADER'),
+          '--secret',
+          envRef('ENV_SECRET'),
+        ],
         false,
       ],
     ];
@@ -330,7 +383,7 @@ describe('parseConfigTree', () => {
     expect(parseConfigDocument(parsed.root)).toEqual({ a: 1, b: [1, 2] });
   });
 
-  test('rejects empty and whitespace-only input', () => {
+  test('rejects empty, whitespace-only, and comment-only JSONC documents', () => {
     for (const empty of ['', '   ', '\n\t  \r\n']) {
       const result = parseConfigTree(empty);
       expect(result.ok).toBe(false);
@@ -338,9 +391,17 @@ describe('parseConfigTree', () => {
         expect(result.issue.message).toBe('Configuration syntax is invalid.');
       }
     }
+
+    for (const commentOnly of ['// comment', '/* block comment */\n']) {
+      const result = parseConfigTree(commentOnly, 'jsonc');
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.issue.message).toBe('Configuration syntax is invalid.');
+      }
+    }
   });
 
-  test('detects duplicate keys at top-level and deeply nested objects with exact source range', () => {
+  test('detects duplicate keys at top-level, deeply nested objects, and inside arrays of objects with exact source range', () => {
     const topLevel = '{"a": 1, "b": 2, "a": 3}';
     expect(parseConfigTree(topLevel)).toEqual({
       ok: false,
@@ -358,6 +419,16 @@ describe('parseConfigTree', () => {
         message: 'Duplicate property names are not allowed.',
         offset: nested.lastIndexOf('"KEY"'),
         length: '"KEY"'.length,
+      },
+    });
+
+    const inArray = '{"items": [{"ok": 1}, {"dup": 1, "dup": 2}]}';
+    expect(parseConfigTree(inArray)).toEqual({
+      ok: false,
+      issue: {
+        message: 'Duplicate property names are not allowed.',
+        offset: inArray.lastIndexOf('"dup"'),
+        length: '"dup"'.length,
       },
     });
   });
@@ -476,7 +547,7 @@ describe('editConfigDocument', () => {
     expect(edited).toContain('"command": "/usr/local/bin/docs-v2",');
   });
 
-  test('removes deleted object keys and strips indentation-only lines in both LF and CRLF documents', () => {
+  test('removes deleted object keys (middle, first, and only property) and strips indentation-only lines in both LF and CRLF documents', () => {
     const lfSource = [
       '{',
       '  "gateway": {',
@@ -508,6 +579,27 @@ describe('editConfigDocument', () => {
         '\r\n',
       ),
     );
+
+    // Deleting the first property of an object strips the orphaned indentation-only line.
+    const dropFirst = editConfigDocument(lfSource, { gateway: { legacy: true, port: 3000 } });
+    expect(parseConfigDocument(dropFirst, 'json')).toEqual({
+      gateway: { legacy: true, port: 3000 },
+    });
+    expect(dropFirst).not.toContain('host');
+    expect(dropFirst).not.toMatch(/\n[ \t]*\n/);
+
+    // Deleting the only property of an object produces a valid empty object without blank lines.
+    const onlyPropLf = ['{', '  "gateway": {', '    "only": true', '  }', '}'].join('\n');
+    const dropOnlyLf = editConfigDocument(onlyPropLf, { gateway: {} }, 'json');
+    expect(parseConfigDocument(dropOnlyLf, 'json')).toEqual({ gateway: {} });
+    expect(dropOnlyLf).not.toContain('only');
+    expect(dropOnlyLf).not.toMatch(/\n[ \t]*\n/);
+
+    const onlyPropCrlf = onlyPropLf.replaceAll('\n', '\r\n');
+    const dropOnlyCrlf = editConfigDocument(onlyPropCrlf, { gateway: {} }, 'json');
+    expect(parseConfigDocument(dropOnlyCrlf, 'json')).toEqual({ gateway: {} });
+    expect(dropOnlyCrlf).not.toContain('only');
+    expect(dropOnlyCrlf).not.toMatch(/\r\n[ \t]*\r\n/);
   });
 
   test('grows and shrinks arrays in place', () => {
@@ -559,7 +651,13 @@ describe('editConfigDocument', () => {
     expect(edited).toContain('// alpha comment');
   });
 
-  test('renames keys in place while preserving position and comments, handles no-op renames, and rejects missing or colliding targets', () => {
+  test('throws fixed error when given invalid input syntax or duplicate keys', () => {
+    for (const bad of ['{', '{"a": 1,}', '{"a": 1, "a": 2}']) {
+      expect(() => editConfigDocument(bad, { a: 2 }, 'json')).toThrow(SYNTAX_OR_DUPLICATE_ERROR);
+    }
+  });
+
+  test('renames keys in place while preserving position and comments, JSON-escapes special chars, handles no-op renames, and rejects missing or colliding targets', () => {
     const source = [
       '{',
       '  "mcpServers": {',
@@ -594,6 +692,23 @@ describe('editConfigDocument', () => {
     expect(renamed.indexOf('"first"')).toBeLessThan(renamed.indexOf('"newName"'));
     expect(renamed.indexOf('"newName"')).toBeLessThan(renamed.indexOf('"third"'));
     expect(renamed).not.toContain('"oldName"');
+
+    // Rename target containing quotes, backslashes, and control characters is properly JSON-escaped.
+    const specialTarget = 'quoted"name\\with\nline';
+    const specialNext = {
+      mcpServers: {
+        first: { command: '/usr/local/bin/first' },
+        [specialTarget]: { command: '/usr/local/bin/second' },
+        third: { command: '/usr/local/bin/third' },
+      },
+    };
+    const specialRenamed = editConfigDocument(source, specialNext, 'jsonc', {
+      path: ['mcpServers'],
+      from: 'oldName',
+      to: specialTarget,
+    });
+    expect(parseConfigDocument(specialRenamed, 'jsonc')).toEqual(specialNext);
+    expect(specialRenamed).toContain(JSON.stringify(specialTarget));
 
     const noOpNext = {
       mcpServers: {

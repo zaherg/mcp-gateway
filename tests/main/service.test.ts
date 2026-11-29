@@ -1,9 +1,10 @@
+import './_mocks';
+
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
+import * as fsPromises from 'node:fs/promises';
 import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import { dirname, join } from 'node:path';
-
-import type { Updater, UpdateStatusEntry } from 'electrobun/main';
 
 import { failure, RequestError } from '@mcp-gateway/core/errors';
 import * as processModule from '@mcp-gateway/core/process';
@@ -27,63 +28,12 @@ import type {
   UpdateStatus,
 } from '@mcp-gateway/shared/types';
 import { deferred, flushMicrotasks, registerTempDirLifecycle } from '../helpers/core';
+import { emitSdkStatus, makeUpdateInfo, resetSdkState, sdkState } from './_mocks';
 
-type LocalUpdateInfo = Awaited<ReturnType<typeof Updater.getLocalInfo>>;
-type UpdateInfo = ReturnType<typeof Updater.updateInfo>;
-
-const makeUpdateInfo = (overrides: Partial<UpdateInfo> = {}) => ({
-  version: '',
-  hash: '',
-  updateAvailable: false,
-  updateReady: false,
-  error: '',
-  ...overrides,
-});
 const availInfo = (version = '0.10.0', hash = 'def5678') =>
   makeUpdateInfo({ version, hash, updateAvailable: true });
 const readyInfo = (version = '0.10.0', hash = 'def5678') =>
   makeUpdateInfo({ version, hash, updateAvailable: true, updateReady: true });
-
-const defaultSdkState = () => ({
-  localInfo: {
-    version: '0.9.0',
-    hash: 'abc1234',
-    baseUrl: 'https://updates.example.com',
-    channel: 'stable',
-    name: 'Bear MCP Gateway',
-    identifier: 'com.zaherg.mcp-gateway',
-  } as LocalUpdateInfo,
-  updateInfo: makeUpdateInfo(),
-  statusHistory: [] as UpdateStatusEntry[],
-  statusListener: null as ((entry: UpdateStatusEntry) => void) | null,
-  onStatusChangeCalls: [] as Array<((entry: UpdateStatusEntry) => void) | null>,
-  appDataFolder: '',
-  checkForUpdateImpl: async (): Promise<UpdateInfo> => sdkState.updateInfo,
-  downloadUpdateImpl: async () => {},
-  applyUpdateImpl: async () => {},
-});
-
-let sdkState = defaultSdkState();
-const emitSdkStatus = (
-  status: UpdateStatusEntry['status'],
-  extra: Partial<UpdateStatusEntry> = {},
-) => sdkState.statusListener?.({ status, message: status, timestamp: Date.now(), ...extra });
-
-mock.module('electrobun/main', () => ({
-  Updater: {
-    getLocalInfo: async () => sdkState.localInfo,
-    updateInfo: () => sdkState.updateInfo,
-    getStatusHistory: () => [...sdkState.statusHistory],
-    onStatusChange: (cb: ((entry: UpdateStatusEntry) => void) | null) => {
-      sdkState.onStatusChangeCalls.push(cb);
-      sdkState.statusListener = cb;
-    },
-    checkForUpdate: async () => sdkState.checkForUpdateImpl(),
-    downloadUpdate: async () => sdkState.downloadUpdateImpl(),
-    applyUpdate: async () => sdkState.applyUpdateImpl(),
-    appDataFolder: async () => sdkState.appDataFolder,
-  },
-}));
 
 const { AppUpdater, resolveUpdateSupport, verifyDownloadedUpdate, verifyStagedAppBundleSignature } =
   await import('@mcp-gateway/main/app-updater');
@@ -150,6 +100,7 @@ const trackUpdater = (u: InstanceType<typeof AppUpdater>) => {
 
 type HarnessOpts = Partial<{
   configPath: string;
+  configFormat: 'json' | 'jsonc';
   configText: string;
   revision: string;
   activeConfig: GatewayConfig | undefined;
@@ -176,7 +127,7 @@ const createServiceHarness = (options: HarnessOpts = {}) => {
     activeConfig,
     snapshot: {
       configPath: options.configPath ?? '/tmp/nonexistent-mcp-gateway/mcp.json',
-      configFormat: 'json',
+      configFormat: options.configFormat ?? 'json',
       configText: options.configText ?? makeConfigText(activeConfig ?? BASE_CONFIG),
       revision: options.revision ?? VALID_REVISION,
       running: true,
@@ -296,7 +247,7 @@ const mockFetchWith = (
 ) => trackSpy(spyOn(globalThis, 'fetch').mockImplementation(impl as typeof fetch));
 
 beforeEach(() => {
-  sdkState = defaultSdkState();
+  resetSdkState();
 });
 
 afterEach(async () => {
@@ -305,17 +256,24 @@ afterEach(async () => {
 });
 
 describe('AppService — RPC parameter validation & error sanitization', () => {
-  test('rejects invalid payloads, rejects parameters on parameterless handlers, preserves GatewayError, and sanitizes unexpected errors', async () => {
+  test('rejects invalid payloads, rejects parameters on parameterless handlers, accepts null on parameterless handlers, preserves GatewayError, and sanitizes unexpected errors', async () => {
     const { service, controller } = createServiceHarness();
     const h = service.handlers;
     const huge = 'x'.repeat(MAX_CONFIG_BYTES + 1);
+    // Multi-byte UTF-8: fewer characters than MAX_CONFIG_BYTES, but > MAX_CONFIG_BYTES bytes.
+    const multiByteHuge = '€'.repeat(Math.floor(MAX_CONFIG_BYTES / 3) + 1);
+    expect(multiByteHuge.length).toBeLessThan(MAX_CONFIG_BYTES);
+    expect(Buffer.byteLength(multiByteHuge, 'utf8')).toBeGreaterThan(MAX_CONFIG_BYTES);
     const rev = VALID_REVISION;
+    const tooManyServers = Array.from({ length: 65 }, (_, i) => `srv_${i}`);
 
     for (const invoke of [
       () => h.readLogs('bad'),
       () => h.readLogs({ after: -1 }),
       () => h.readLogs({ after: 1.5 }),
       () => h.readLogs({ after: Number.NaN }),
+      () => h.readLogs({ after: Number.MAX_SAFE_INTEGER + 1 }),
+      () => h.readLogs({ after: Number.POSITIVE_INFINITY }),
       () => h.readLogs({ after: 0, extra: 1 }),
       () => h.testServer({ name: 'alpha' }),
       () => h.testServer({ name: 'alpha', expectedRevision: 'bad' }),
@@ -323,12 +281,15 @@ describe('AppService — RPC parameter validation & error sanitization', () => {
       () => h.saveConfig({ expectedRevision: rev }),
       () => h.saveConfig({ text: '{}', expectedRevision: 'short' }),
       () => h.saveConfig({ text: huge, expectedRevision: rev }),
+      () => h.saveConfig({ text: multiByteHuge, expectedRevision: rev }),
       () => h.migrateKeys({ gateway: false, servers: [], expectedRevision: rev }),
       () => h.migrateKeys({ gateway: true, servers: [], expectedRevision: '12' }),
       () => h.migrateKeys({ gateway: false, servers: ['a', 'a'], expectedRevision: rev }),
       () => h.migrateKeys({ gateway: false, servers: ['a b'], expectedRevision: rev }),
+      () => h.migrateKeys({ gateway: false, servers: tooManyServers, expectedRevision: rev }),
       () => h.validateConfig({ text: 42 }),
       () => h.validateConfig({ text: huge }),
+      () => h.validateConfig({ text: multiByteHuge }),
       () => h.confirmDeleteServer({ name: '' }),
       () => h.copyEndpoint({ name: null }),
       () => h.copyClientConfig({ name: 'alpha', redact: 'yes' }),
@@ -368,6 +329,18 @@ describe('AppService — RPC parameter validation & error sanitization', () => {
       });
     }
     expect(controller.recordLocalError).not.toHaveBeenCalled();
+
+    // Parameterless handlers accept explicit null (JSON-RPC empty params convention).
+    expect((await h.snapshot(null)).ok).toBe(true);
+    expect((await h.clearLogs(null)).ok).toBe(true);
+    expect((await h.start(null)).ok).toBe(true);
+    expect((await h.stop(null)).ok).toBe(true);
+    expect((await h.confirmDiscard(null)).ok).toBe(true);
+    expect((await h.dismissWhatsNew(null)).ok).toBe(true);
+    expect((await h.dismissKeyReminder(null)).ok).toBe(true);
+    expect((await h.updatesCheck(null)).ok).toBe(true);
+    expect((await h.updatesInstall(null)).ok).toBe(true);
+    expect((await h.updatesRestart(null)).ok).toBe(true);
 
     const gwError = failure('ConfigLocked', 'Configuration is locked by another process.');
     controller.start.mockImplementationOnce(async () => {
@@ -451,7 +424,21 @@ describe('AppService — assertIdle guards, gateway control, logs, and lifecycle
     expect(login.status.mock.calls.length).toBe(beforeCalls);
   });
 
-  test('delegates all gateway, log, server, desktop, and update RPCs and does not block stop/validateConfig behind saveConfig', async () => {
+  test('delegates all gateway, log, server, desktop, and update RPCs, enforces serial execution ordering, computes keyReminder accurately, and does not block stop/validateConfig behind saveConfig', async () => {
+    // Server-only keyReminder: true when not retired.
+    const serverOnlyReminder = createServiceHarness({
+      keyMigration: { gateway: false, servers: ['alpha'] },
+      keyReminderRetired: false,
+    });
+    expect(serverOnlyReminder.service.currentSnapshot().keyReminder).toBe(true);
+
+    // keyReminderRetired: true forces keyReminder: false even when gateway + servers have unmigrated keys.
+    const retiredReminder = createServiceHarness({
+      keyMigration: { gateway: true, servers: ['alpha'] },
+      keyReminderRetired: true,
+    });
+    expect(retiredReminder.service.currentSnapshot().keyReminder).toBe(false);
+
     const { service, state, controller, desktop, updates } = createServiceHarness({
       keyMigration: { gateway: true, servers: [] },
       keyReminderRetired: false,
@@ -500,12 +487,24 @@ describe('AppService — assertIdle guards, gateway control, logs, and lifecycle
     const sys = await h.setLanguage({ preference: 'system' });
     expect(sys.ok && sys.value.language).toMatchObject({ preference: 'system', locale: 'en_US' });
 
+    // Serial execution ordering: queued operations run strictly in FIFO order,
+    // while unqueued lifecycle operations (stop, validateConfig) do not wait.
+    const order: string[] = [];
     const gate = deferred();
     controller.saveConfig.mockImplementationOnce(async () => {
+      order.push('save:start');
       await gate.promise;
+      order.push('save:end');
       return controller.snapshot();
     });
+    controller.start.mockImplementationOnce(async () => {
+      order.push('start:run');
+      return controller.snapshot();
+    });
+
     const pendingSave = h.saveConfig({ text: makeConfigText(), expectedRevision: VALID_REVISION });
+    const queuedStart = h.start();
+
     expect((await h.stop()).ok).toBe(true);
     expect(await h.validateConfig({ text: makeConfigText() })).toEqual({
       ok: true,
@@ -513,8 +512,14 @@ describe('AppService — assertIdle guards, gateway control, logs, and lifecycle
     });
     const invalid = await h.validateConfig({ text: '{ not valid json' });
     expect(invalid.ok && invalid.value.issue).not.toBeNull();
+
+    await flushMicrotasks();
+    expect(order).toEqual(['save:start']);
+
     gate.resolve();
     expect((await pendingSave).ok).toBe(true);
+    expect((await queuedStart).ok).toBe(true);
+    expect(order).toEqual(['save:start', 'save:end', 'start:run']);
 
     expect((await h.updatesCheck()).ok).toBe(true);
     expect((await h.updatesInstall()).ok).toBe(true);
@@ -532,7 +537,7 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
   const saveCfg = (service: AppService, config = BASE_CONFIG) =>
     service.handlers.saveConfig({ text: makeConfigText(config), expectedRevision: VALID_REVISION });
 
-  test('syncs launchAtLogin on change, surfaces login warning without rolling back config, retries on needsLoginRetry, and skips on failed/quitting/unchanged saves', async () => {
+  test('syncs launchAtLogin on enable and disable, surfaces login warning without rolling back config, retries on needsLoginRetry, and skips on failed/quitting/unchanged/unsupported saves', async () => {
     const { service, state, controller, login } = createServiceHarness({
       loginStatus: { enabled: false, supported: true, error: null },
     });
@@ -557,6 +562,20 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
       'Login item registration requires approval.',
     );
     expect(result.ok && result.value.gateway.configText).toContain('"launchAtLogin": true');
+
+    // Disabling launchAtLogin (true -> false) calls login.setEnabled(false).
+    const disableHarness = createServiceHarness({
+      activeConfig: nextConfig,
+      loginStatus: { enabled: true, supported: true, error: null },
+    });
+    disableHarness.controller.saveConfig.mockImplementationOnce(async (configText) => {
+      disableHarness.state.activeConfig = structuredClone(BASE_CONFIG);
+      disableHarness.state.snapshot = { ...disableHarness.state.snapshot, configText };
+      return disableHarness.state.snapshot;
+    });
+    const disabledRes = await saveCfg(disableHarness.service, BASE_CONFIG);
+    expect(disableHarness.login.setEnabled.mock.calls).toEqual([[false]]);
+    expect(disabledRes.ok && disabledRes.value.login.enabled).toBe(false);
 
     const retryHarness = createServiceHarness({
       activeConfig: nextConfig,
@@ -598,6 +617,11 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
     });
     await saveCfg(unsup.service, nextConfig);
     expect(unsup.login.setEnabled.mock.calls).toEqual([[true]]);
+
+    // Unsupported build where launchAtLogin was ALREADY true does not call setEnabled again.
+    unsup.login.setEnabled.mockClear();
+    await saveCfg(unsup.service, nextConfig);
+    expect(unsup.login.setEnabled).not.toHaveBeenCalled();
   });
 
   test('migrateKeys, dismissKeyReminder, copyEndpoint, copyClientConfig, openSocialLink, revealConfig, and openConfigInEditor enforce security and redaction', async () => {
@@ -616,6 +640,21 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
     expect(res.ok && res.value).toMatchObject({
       keyReminder: false,
       gateway: { keyMigration: { gateway: false, servers: [] } },
+    });
+
+    // Server-only migration (gateway: false, servers: ['alpha']).
+    const serverOnlyMigrate = createServiceHarness({
+      keyMigration: { gateway: true, servers: ['alpha'] },
+    });
+    const srvMigRes = await serverOnlyMigrate.service.handlers.migrateKeys({
+      gateway: false,
+      servers: ['alpha'],
+      expectedRevision: VALID_REVISION,
+    });
+    expect(srvMigRes.ok).toBe(true);
+    expect(serverOnlyMigrate.controller.migrateKeys.mock.calls[0]?.[0]).toEqual({
+      gateway: false,
+      servers: ['alpha'],
     });
 
     const errHarness = createServiceHarness({ keyMigration: { gateway: true, servers: [] } });
@@ -663,6 +702,26 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
     const call2 = copyText.mock.calls[2]?.[0] ?? '';
     expect(JSON.parse(call2)).toEqual(expectedClient('beta', GATEWAY_TOKEN));
 
+    // Valid SAFE_NAME not present in config.mcpServers (even if present in snapshot.servers).
+    state.snapshot = {
+      ...state.snapshot,
+      servers: [
+        ...state.snapshot.servers,
+        {
+          name: 'ghost',
+          endpoint: 'http://127.0.0.1:3333/mcp/ghost',
+          enabled: true,
+          status: 'mounted',
+          error: null,
+        },
+      ],
+    };
+    const ghostRes = await h.copyClientConfig({ name: 'ghost' });
+    expect(!ghostRes.ok && ghostRes.error).toMatchObject({
+      code: 'InvalidRequest',
+      message: 'Select a configured server.',
+    });
+
     state.snapshot = {
       ...state.snapshot,
       configError: { code: 'InvalidConfig', message: 'broken', occurrenceId: 'issue-1' },
@@ -688,6 +747,12 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
     desktop.openExternal.mockReturnValueOnce(false);
     expect((await h.openSocialLink({ target: 'github' })).ok).toBe(false);
 
+    // openConfigInEditor when config file does not exist (ENOENT) fails with OperationFailed.
+    const missingEditorRes = await h.openConfigInEditor();
+    expect(!missingEditorRes.ok && missingEditorRes.error.code).toBe('OperationFailed');
+    expect(controller.recordLocalError).toHaveBeenCalled();
+    controller.recordLocalError.mockClear();
+
     expect((await h.revealConfig()).ok).toBe(true);
     expect(desktop.openPath.mock.calls).toEqual([[dirname(configPath)]]);
     expect(desktop.showItemInFolder).not.toHaveBeenCalled();
@@ -700,6 +765,13 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
     expect((await h.revealConfig()).ok).toBe(true);
     expect(desktop.showItemInFolder.mock.calls).toEqual([[configPath]]);
 
+    // revealConfig non-ENOENT error (ENOTDIR: parent component is a regular file) propagates and is sanitized.
+    state.snapshot = { ...state.snapshot, configPath: join(configPath, 'child.json') };
+    const enotdirRes = await h.revealConfig();
+    expect(!enotdirRes.ok && enotdirRes.error.code).toBe('OperationFailed');
+    expect(controller.recordLocalError).toHaveBeenCalledTimes(1);
+
+    state.snapshot = { ...state.snapshot, configPath };
     desktop.openPath.mockClear();
     expect((await h.openConfigInEditor()).ok).toBe(true);
     expect(desktop.openPath.mock.calls).toEqual([[configPath]]);
@@ -736,7 +808,7 @@ describe('AppService — importExternalServers security filtering & deduplicatio
   const writeServers = (path: string, mcpServers: Record<string, unknown>) =>
     writeFile(path, JSON.stringify({ mcpServers }), 'utf8');
 
-  test('imports valid Claude Desktop and Cursor servers while filtering unsafe entries and duplicates', async () => {
+  test('imports valid Claude Desktop and Cursor servers while filtering unsafe/malformed entries and duplicates', async () => {
     const { claudePath, cursorPath } = await setupFakeHome();
     const stdio = (extra: Record<string, unknown> = {}) => ({ command: '/usr/bin/env', ...extra });
     const http = (url: string, headers?: Record<string, string>) =>
@@ -756,13 +828,30 @@ describe('AppService — importExternalServers security filtering & deduplicatio
 
     await writeServers(claudePath, {
       good_stdio: goodStdio,
+      empty_env_and_bad_disabled: {
+        command: '/usr/bin/true',
+        env: {},
+        disabled: 'true',
+      },
       alpha: { command: '/usr/bin/should-be-skipped' },
       shared_name: { command: '/usr/bin/from-claude' },
+      bad_non_record_null: null,
+      bad_non_record_str: 'echo hi',
+      bad_non_record_arr: ['echo'],
+      bad_blank_cmd: { command: '   ' },
+      bad_non_str_cmd: { command: 42 },
+      bad_args_non_array: stdio({ args: '--single' }),
+      bad_args_non_string: stdio({ args: ['--ok', 123] }),
+      bad_env_non_record: stdio({ env: ['A=1'] }),
+      bad_env_non_string: stdio({ env: { KEY: 123 } }),
+      bad_env_key_pattern: stdio({ env: { '123BAD': 'x' } }),
+      bad_env_key_dash: stdio({ env: { 'BAD-KEY': 'x' } }),
       bad_dyld: stdio({ env: { DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib' } }),
       bad_ld: stdio({ env: { LD_PRELOAD: '/tmp/evil.so' } }),
       bad_node_opts: stdio({ env: { NODE_OPTIONS: '--require /tmp/e.js' } }),
       bad_bun_opts: stdio({ env: { BUN_OPTIONS: '--preload /tmp/e.js' } }),
       bad_cwd: stdio({ cwd: 'relative/path' }),
+      bad_cwd_non_str: stdio({ cwd: 99 }),
       ambiguous: stdio({ url: 'https://example.com/mcp' }),
       '../escape': stdio(),
     });
@@ -785,22 +874,100 @@ describe('AppService — importExternalServers security filtering & deduplicatio
 
     const { service, controller } = createServiceHarness();
     const res = await service.handlers.importExternalServers({ expectedRevision: VALID_REVISION });
-    expect(res.ok && res.value.importedCount).toBe(2);
+    expect(res.ok && res.value.importedCount).toBe(3);
     expect(controller.saveConfig).toHaveBeenCalledTimes(1);
 
     const saved = JSON.parse(controller.saveConfig.mock.calls[0]?.[0] ?? '{}') as GatewayConfig;
-    const expectedKeys = ['alpha', 'beta', 'good_stdio', 'shared_name'];
+    const expectedKeys = [
+      'alpha',
+      'beta',
+      'empty_env_and_bad_disabled',
+      'good_stdio',
+      'shared_name',
+    ];
     expect(Object.keys(saved.mcpServers).sort()).toEqual(expectedKeys);
     expect(saved.mcpServers.good_stdio).toEqual(goodStdio);
+    expect(saved.mcpServers.empty_env_and_bad_disabled).toEqual({ command: '/usr/bin/true' });
     expect(saved.mcpServers.good_http).toBeUndefined();
     expect(saved.mcpServers.shared_name).toEqual({ command: '/usr/bin/from-claude' });
   });
 
-  test('skips symlinked/oversized/non-UTF-8/malformed files, enforces 64-server cap, skips empty saves, and skips remote HTTP entries', async () => {
+  test(`preserves \${ENV_VAR} references and JSONC comments on disk when importing external servers (regression test)`, async () => {
+    const { claudePath } = await setupFakeHome();
+    await writeServers(claudePath, {
+      imported_srv: { command: '/usr/bin/true' },
+    });
+
+    const envKeys = ['TEST_IMPORT_GW_TOKEN', 'TEST_IMPORT_SRV_ENV', 'TEST_IMPORT_SRV_ARG'] as const;
+    const previousEnv = new Map<string, string | undefined>();
+    for (const k of envKeys) previousEnv.set(k, process.env[k]);
+    process.env.TEST_IMPORT_GW_TOKEN = GATEWAY_TOKEN;
+    process.env.TEST_IMPORT_SRV_ENV = 'expanded-env-secret';
+    process.env.TEST_IMPORT_SRV_ARG = 'expanded-arg-secret';
+
+    try {
+      const jsoncText = [
+        '{',
+        '  // Preserve this top-level JSONC comment',
+        '  "gateway": {',
+        '    "host": "127.0.0.1",',
+        '    "port": 3333,',
+        `    "token": "\${TEST_IMPORT_GW_TOKEN}"`,
+        '  },',
+        '  "mcpServers": {',
+        '    // Existing server comment',
+        '    "alpha": {',
+        '      "command": "/usr/bin/env",',
+        `      "args": ["--secret=\${TEST_IMPORT_SRV_ARG}"],`,
+        '      "env": {',
+        `        "API_KEY": "\${TEST_IMPORT_SRV_ENV}"`,
+        '      }',
+        '    }',
+        '  }',
+        '}',
+      ].join('\n');
+
+      const { service, controller } = createServiceHarness({
+        configFormat: 'jsonc',
+        configText: jsoncText,
+      });
+      const res = await service.handlers.importExternalServers({
+        expectedRevision: VALID_REVISION,
+      });
+      expect(res.ok && res.value.importedCount).toBe(1);
+      expect(controller.saveConfig).toHaveBeenCalledTimes(1);
+
+      const savedText = controller.saveConfig.mock.calls[0]?.[0] ?? '';
+      expect(savedText).toContain(`"token": "\${TEST_IMPORT_GW_TOKEN}"`);
+      expect(savedText).toContain(`"API_KEY": "\${TEST_IMPORT_SRV_ENV}"`);
+      expect(savedText).toContain(`"--secret=\${TEST_IMPORT_SRV_ARG}"`);
+      expect(savedText).toContain('// Preserve this top-level JSONC comment');
+      expect(savedText).toContain('// Existing server comment');
+      expect(savedText).toContain('"imported_srv"');
+      expect(savedText).not.toContain(GATEWAY_TOKEN);
+      expect(savedText).not.toContain('expanded-env-secret');
+      expect(savedText).not.toContain('expanded-arg-secret');
+    } finally {
+      for (const k of envKeys) {
+        const prev = previousEnv.get(k);
+        if (prev === undefined) delete process.env[k];
+        else process.env[k] = prev;
+      }
+    }
+  });
+
+  test('skips symlinked/directory/TOCTOU-oversized/oversized/non-UTF-8/malformed/non-record files, rejects invalid current configText, enforces 64-server cap, and skips empty saves', async () => {
     const { fakeHome, claudePath, cursorPath } = await setupFakeHome();
     const realTarget = join(fakeHome, 'real-claude.json');
     await writeServers(realTarget, { from_symlink: { command: '/usr/bin/true' } });
     await symlink(realTarget, claudePath);
+
+    // Invalid current configText fails before importing.
+    const invalidCurrent = createServiceHarness({ configText: '{ broken json' });
+    const invalidCurrentRes = await invalidCurrent.service.handlers.importExternalServers({
+      expectedRevision: VALID_REVISION,
+    });
+    expect(!invalidCurrentRes.ok && invalidCurrentRes.error.code).toBe('InvalidConfig');
 
     const noImport = createServiceHarness();
     const noImportRes = await noImport.service.handlers.importExternalServers({
@@ -828,6 +995,41 @@ describe('AppService — importExternalServers security filtering & deduplicatio
     });
     expect(!staleRes.ok && staleRes.error.code).toBe('StaleRevision');
 
+    // Directory at client config path is skipped cleanly (!stat.isFile()).
+    const { claudePath: claudeDirPath, cursorPath: cursorDirSibling } = await setupFakeHome();
+    await mkdir(claudeDirPath);
+    await writeServers(cursorDirSibling, { from_cursor_only: { command: '/usr/bin/true' } });
+    const dirHarness = createServiceHarness();
+    const dirImportRes = await dirHarness.service.handlers.importExternalServers({
+      expectedRevision: VALID_REVISION,
+    });
+    expect(dirImportRes.ok && dirImportRes.value.importedCount).toBe(1);
+
+    // Post-read TOCTOU size guard (stat.size <= MAX_CONFIG_BYTES, but readFile returns > MAX_CONFIG_BYTES).
+    const { claudePath: toctouPath } = await setupFakeHome();
+    await writeFile(toctouPath, '{}', 'utf8');
+    const originalOpen = fsPromises.open;
+    const closeSpy = mock(async () => {});
+    const openSpy = trackSpy(
+      spyOn(fsPromises, 'open').mockImplementation(async (path, ...rest) => {
+        if (String(path) === toctouPath) {
+          return {
+            stat: async () => ({ isFile: () => true, size: 12 }),
+            readFile: async () => Buffer.alloc(MAX_CONFIG_BYTES + 1, 0x20),
+            close: closeSpy,
+          } as unknown as Awaited<ReturnType<typeof fsPromises.open>>;
+        }
+        return originalOpen(path, ...rest);
+      }),
+    );
+    const toctouHarness = createServiceHarness();
+    const toctouRes = await toctouHarness.service.handlers.importExternalServers({
+      expectedRevision: VALID_REVISION,
+    });
+    expect(toctouRes.ok && toctouRes.value.importedCount).toBe(0);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    openSpy.mockRestore();
+
     const { claudePath: claude2, cursorPath: cursor2 } = await setupFakeHome();
     await writeServers(cursor2, {
       valid_cursor: { command: '/usr/bin/true' },
@@ -842,6 +1044,10 @@ describe('AppService — importExternalServers security filtering & deduplicatio
       Buffer.alloc(MAX_CONFIG_BYTES + 1, 0x20),
       Buffer.from([0x7b, 0xff, 0x7d]),
       Buffer.from('{', 'utf8'),
+      Buffer.from('[]', 'utf8'),
+      Buffer.from('null', 'utf8'),
+      Buffer.from('{"mcpServers": []}', 'utf8'),
+      Buffer.from('{"mcpServers": "bad"}', 'utf8'),
     ]) {
       await writeFile(claude2, brokenPayload);
       const { service, controller } = createServiceHarness({
@@ -868,13 +1074,18 @@ describe('app-updater — support resolution & verification helpers', () => {
     expect(await resolveUpdateSupport()).toEqual({ supported: false, installedVersion: null });
     sdkState.localInfo = { ...sdkState.localInfo, version: '0.9.0', baseUrl: '' };
     expect(await resolveUpdateSupport()).toEqual({ supported: false, installedVersion: '0.9.0' });
-    sdkState.localInfo = { ...sdkState.localInfo, baseUrl: 'https://updates.example.com' };
+    sdkState.localInfo = { ...sdkState.localInfo, baseUrl: 'https://updates.example.com///' };
 
     const dir = await makeTempDir('mcp-gateway-codesign-');
     const stagedApp = join(dir, 'Staged.app');
     const installedApp = join(dir, 'Installed.app');
+    const installedNonApp = join(dir, 'NotAnApp');
+    const installedMissing = join(dir, 'Missing.app');
+    const installedSymlink = join(dir, 'SymlinkInstalled.app');
     await mkdir(stagedApp);
     await mkdir(installedApp);
+    await mkdir(installedNonApp);
+    await symlink(installedApp, installedSymlink);
 
     const runSpy = trackSpy(spyOn(processModule, 'runCommand'));
     runSpy.mockImplementation(async (_cmd, args) => ({
@@ -885,6 +1096,22 @@ describe('app-updater — support resolution & verification helpers', () => {
     await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).resolves.toBeUndefined();
     expect(runSpy).toHaveBeenCalledTimes(3);
 
+    // Non-.app installedAppPath, missing ENOENT installedAppPath, and symlinked installedAppPath skip team comparison cleanly.
+    for (const skippedPath of [installedNonApp, installedMissing, installedSymlink]) {
+      runSpy.mockClear();
+      await expect(verifyStagedAppBundleSignature(stagedApp, skippedPath)).resolves.toBeUndefined();
+      expect(runSpy).toHaveBeenCalledTimes(2);
+    }
+
+    // Failing installed codesign -dv is non-fatal (installedTeam becomes null) and does not throw.
+    runSpy.mockImplementation(async (_cmd, args) => ({
+      stdout: '',
+      stderr: args.includes('--verify') ? '' : 'TeamIdentifier=TEAM123456\n',
+      exitCode: args.includes(installedApp) ? 1 : 0,
+    }));
+    await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).resolves.toBeUndefined();
+
+    // Team mismatch throws TEAM_MISMATCH and is rethrown out of the try/catch.
     runSpy.mockImplementation(async (_cmd, args) => ({
       stdout: '',
       stderr: args.includes('--verify')
@@ -931,12 +1158,17 @@ describe('app-updater — support resolution & verification helpers', () => {
     runSpy.mockResolvedValue({ stdout: '', stderr: 'TeamIdentifier=not set\n', exitCode: 0 });
     runSpy.mockClear();
 
+    // Trailing slashes in baseUrl are normalized.
     const expectedUpdate = { version: '0.10.0', hash: 'def5678' };
     await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
     expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(
       'https://updates.example.com/stable-macos-arm64-update-v2.json',
     );
     expect(runSpy).toHaveBeenCalled();
+
+    // Fetch network error falls through without aborting verification.
+    fetchSpy.mockRejectedValueOnce(new Error('network down'));
+    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
 
     // Electrobun v2 streaming updates stage the extracted .app inside `<App>.app.prepared-<hash>`.
     const stagingContainer = join(dir, 'Installed.app.prepared-def5678');
@@ -952,6 +1184,15 @@ describe('app-updater — support resolution & verification helpers', () => {
       '--verbose=2',
       nestedStagedApp,
     ]);
+
+    // Staging container with 2 .app bundles is rejected.
+    const multiAppContainer = join(dir, 'Installed.app.prepared-two');
+    await mkdir(join(multiAppContainer, 'One.app'), { recursive: true });
+    await mkdir(join(multiAppContainer, 'Two.app'), { recursive: true });
+    await writeFile(preparedPath, JSON.stringify({ staging_path: multiAppContainer }), 'utf8');
+    await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow(
+      'Staged update failed codesign integrity verification.',
+    );
 
     const emptyStagingContainer = join(dir, 'Installed.app.prepared-empty');
     await mkdir(emptyStagingContainer);
@@ -977,6 +1218,18 @@ describe('app-updater — support resolution & verification helpers', () => {
 
     await writeFile(preparedPath, '{corrupted-json', 'utf8');
     await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow();
+
+    // Missing .electrobun-prepared-update.json (ENOENT) resolves cleanly.
+    const emptyDataDir = await makeTempDir('mcp-gateway-updater-empty-');
+    sdkState.appDataFolder = emptyDataDir;
+    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
+
+    // appDataFolder() rejecting resolves cleanly.
+    sdkState.appDataFolderImpl = async () => {
+      throw new Error('no appDataFolder');
+    };
+    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
+    sdkState.appDataFolderImpl = null;
 
     const realPrepared = join(dir, 'real-prepared.json');
     await writeFile(realPrepared, '{corrupted-json', 'utf8');
@@ -1005,11 +1258,25 @@ describe('app-updater — support resolution & verification helpers', () => {
       { ...validManifest, channel: 'dev' },
       { ...validManifest, version: '0.9.9' },
       { ...validManifest, hash: 'wronghash' },
+      { ...validManifest, artifact: null },
       { ...validManifest, artifact: { tarSha256: 'not-hex', tarSize: 1024 } },
       { ...validManifest, artifact: { tarSha256: VALID_SHA256, tarSize: 0 } },
+      { ...validManifest, artifact: { tarSha256: VALID_SHA256, tarSize: -1 } },
+      { ...validManifest, artifact: { tarSha256: VALID_SHA256, tarSize: 1.5 } },
+      { ...validManifest, artifact: { tarSha256: VALID_SHA256, tarSize: 512 * 1024 * 1024 + 1 } },
     ]) {
       fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(badManifest), { status: 200 }));
       await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow(
+        'Downloaded update failed integrity manifest verification.',
+      );
+    }
+
+    // SAFE_HASH failure when expected.hash is omitted.
+    for (const badHash of ['BAD_UPPER', '', 'a'.repeat(14)]) {
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...validManifest, hash: badHash }), { status: 200 }),
+      );
+      await expect(verifyDownloadedUpdate({ version: '0.10.0' })).rejects.toThrow(
         'Downloaded update failed integrity manifest verification.',
       );
     }
@@ -1026,6 +1293,7 @@ describe('AppUpdater', () => {
       supported: boolean;
       installedVersion: string | null;
       preferenceRaw: string;
+      preferenceMode: number;
       automaticUpdates: boolean;
       cleanup: () => Promise<void>;
       quit: QuitCoordinator;
@@ -1040,7 +1308,7 @@ describe('AppUpdater', () => {
         : undefined);
     if (raw !== undefined) {
       await writeFile(prefPath, raw, { mode: 0o600 });
-      await chmod(prefPath, 0o600);
+      await chmod(prefPath, opts.preferenceMode ?? 0o600);
     }
     const { coordinator, failures } = makeQuitCoordinator(opts.cleanup);
     const quit = opts.quit ?? coordinator;
@@ -1055,14 +1323,40 @@ describe('AppUpdater', () => {
     };
   };
 
-  test('manages updates.json preferences, unsupported builds, and stop() shutdown lifecycle', async () => {
+  test('manages updates.json preferences (including non-boolean, missing key, and 0o644), start() idempotency, subscribe unsubscribe, unsupported builds, and stop() shutdown lifecycle', async () => {
     const { dir, updater: first } = await createTestUpdater();
     expect(await first.start()).toMatchObject({ automaticUpdates: true, phase: 'idle' });
+    // Calling start() a second time is idempotent and does not re-register onStatusChange.
+    const listenerCountBefore = sdkState.onStatusChangeCalls.length;
+    expect(await first.start()).toMatchObject({ automaticUpdates: true, phase: 'idle' });
+    expect(sdkState.onStatusChangeCalls.length).toBe(listenerCountBefore);
     first.stop();
+    // Calling start() after stop() is a no-op.
+    const listenerCountAfterStop = sdkState.onStatusChangeCalls.length;
+    expect(await first.start()).toMatchObject({ automaticUpdates: true, phase: 'idle' });
+    expect(sdkState.onStatusChangeCalls.length).toBe(listenerCountAfterStop);
 
     const { updater: second } = await createTestUpdater({ dir, automaticUpdates: false });
     expect(await second.start()).toMatchObject({ automaticUpdates: false, phase: 'idle' });
     second.stop();
+
+    // Invalid preference variants: extra key, non-boolean automaticUpdates, missing automaticUpdates, 0o644 permissions.
+    for (const prefCase of [
+      { preferenceRaw: JSON.stringify({ schema_version: 1, automaticUpdates: 'true' }) },
+      { preferenceRaw: JSON.stringify({ schema_version: 1 }) },
+      {
+        preferenceRaw: JSON.stringify({ schema_version: 1, automaticUpdates: true }),
+        preferenceMode: 0o644,
+      },
+    ]) {
+      const invalid = await createTestUpdater(prefCase);
+      expect(await invalid.updater.start()).toMatchObject({
+        automaticUpdates: false,
+        phase: 'error',
+        error: PREFERENCE_ERROR,
+      });
+      invalid.updater.stop();
+    }
 
     const setTimeoutSpy = trackSpy(spyOn(globalThis, 'setTimeout'));
     const badRaw = JSON.stringify({ schema_version: 1, automaticUpdates: true, extra: true });
@@ -1123,11 +1417,16 @@ describe('AppUpdater', () => {
       await expect(action()).rejects.toThrow('Updates are unavailable in this build.');
     }
 
-    const { updater } = await createTestUpdater();
+    // subscribe() unsubscribe stops further notifications.
+    const { updater } = await createTestUpdater({ automaticUpdates: false });
     const seen: UpdateStatus[] = [];
-    updater.subscribe((status) => seen.push(status));
+    const unsubscribe = updater.subscribe((status) => seen.push(status));
     await updater.start();
-    expect(seen.length).toBeGreaterThan(0);
+    const countAfterStart = seen.length;
+    expect(countAfterStart).toBeGreaterThan(0);
+    unsubscribe();
+    emitSdkStatus('checking');
+    expect(seen.length).toBe(countAfterStart);
 
     updater.stop();
     expect(sdkState.onStatusChangeCalls.at(-1)).toBeNull();
@@ -1136,7 +1435,7 @@ describe('AppUpdater', () => {
     await expect(updater.setAutomatic(false)).rejects.toThrow(shutdownMsg);
   });
 
-  test('check() and handleSdkStatus transition phases, enforce eligibility, sanitize secret URLs, and auto-download when automaticUpdates is true', async () => {
+  test('check(), applySdkStatus(), extractDownloadProgress(), and eligible() cover all phase transitions, guards, clamping, and fallback paths', async () => {
     const { updater } = await createTestUpdater({ automaticUpdates: false });
     await updater.start();
 
@@ -1149,6 +1448,15 @@ describe('AppUpdater', () => {
     expect(upToDate.checkedAt).not.toBeNull();
     expect(phases).toEqual(['checking', 'idle']);
 
+    // info.error non-empty from checkForUpdate transitions to error.
+    sdkState.checkForUpdateImpl = async () =>
+      makeUpdateInfo({ version: '0.9.0', error: 'Feed returned 500' });
+    expect(await updater.check()).toMatchObject({
+      phase: 'error',
+      availableVersion: null,
+      error: 'Feed returned 500',
+    });
+
     const ineligibleError = {
       phase: 'error',
       availableVersion: null,
@@ -1156,6 +1464,16 @@ describe('AppUpdater', () => {
     };
     sdkState.checkForUpdateImpl = async () => availInfo('0.8.9', 'old1234');
     expect(await updater.check()).toMatchObject(ineligibleError);
+
+    // Bun.semver.order throwing is caught by eligible() and treated as ineligible.
+    const semverSpy = trackSpy(
+      spyOn(Bun.semver, 'order').mockImplementationOnce(() => {
+        throw new Error('semver boom');
+      }),
+    );
+    sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
+    expect(await updater.check()).toMatchObject(ineligibleError);
+    semverSpy.mockRestore();
 
     phases.length = 0;
     sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
@@ -1175,6 +1493,68 @@ describe('AppUpdater', () => {
     for (const marker of ['://[REDACTED]@', 'token=[REDACTED]', 'Bearer [REDACTED]']) {
       expect(errored.error).toContain(marker);
     }
+
+    // applySdkStatus: checking, idle, applying, download-complete (eligible & ineligible), progress clamping & fallback.
+    emitSdkStatus('checking');
+    expect(updater.status().phase).toBe('checking');
+    await expect(updater.download()).rejects.toThrow('An update check is already in progress.');
+
+    emitSdkStatus('idle');
+    expect(updater.status().phase).toBe('idle');
+
+    emitSdkStatus('applying');
+    expect(updater.status().phase).toBe('restarting');
+    await expect(updater.check()).rejects.toThrow('An update restart is already in progress.');
+    await expect(updater.download()).rejects.toThrow('An update restart is already in progress.');
+
+    // Progress clamping (<0, >100, NaN, Infinity), totalBytes <= 0 ignored, fallback to Updater.updateInfo(), preserving previous fields.
+    sdkState.updateInfo = {
+      ...availInfo('0.10.0'),
+      ...({ bytesDownloaded: 250, totalBytes: 1000, progress: -15 } as Record<string, unknown>),
+    };
+    emitSdkStatus('downloading', {
+      details: { progress: Number.NaN, totalBytes: 0 },
+    });
+    expect(updater.status()).toMatchObject({
+      phase: 'downloading',
+      downloadedBytes: 250,
+      totalBytes: 1000,
+      progressPercent: 0,
+    });
+
+    // Overflow progress > 100 clamps to 100.
+    sdkState.updateInfo = availInfo('0.10.0');
+    emitSdkStatus('download-progress', { details: { progress: 150 } });
+    expect(updater.status()).toMatchObject({
+      phase: 'downloading',
+      progressPercent: 100,
+      downloadedBytes: 250,
+      totalBytes: 1000,
+    });
+
+    // Infinity progress ignored; preserves previous progress & byte fields when details omit them.
+    emitSdkStatus('download-progress', {
+      details: { progress: Number.POSITIVE_INFINITY, totalBytes: -5 },
+    });
+    expect(updater.status()).toMatchObject({
+      phase: 'downloading',
+      downloadedBytes: 250,
+      totalBytes: 1000,
+      progressPercent: 25,
+    });
+
+    // Security-critical: live download-complete (publish=true) must NOT prematurely mark phase='ready'.
+    sdkState.updateInfo = readyInfo('0.10.0');
+    emitSdkStatus('download-complete');
+    expect(updater.status().phase).toBe('downloading');
+
+    // Live download-complete with ineligible version transitions to error.
+    sdkState.updateInfo = readyInfo('0.8.0');
+    emitSdkStatus('download-complete');
+    expect(updater.status()).toMatchObject({
+      phase: 'error',
+      error: 'The offered update version is not eligible.',
+    });
 
     sdkState.updateInfo = availInfo('0.9.1');
     emitSdkStatus('update-available');
@@ -1198,6 +1578,25 @@ describe('AppUpdater', () => {
     expect(updater.status().error).toContain('://[REDACTED]@');
     updater.stop();
 
+    // stop() mid-check (resolve and reject) must not publish or overwrite state.
+    const checkGate = deferred<ReturnType<typeof makeUpdateInfo>>();
+    sdkState.checkForUpdateImpl = () => checkGate.promise;
+    const { updater: stopMidCheck } = await createTestUpdater({ automaticUpdates: false });
+    await stopMidCheck.start();
+    const pendingCheck = stopMidCheck.check();
+    stopMidCheck.stop();
+    checkGate.resolve(availInfo('0.10.0'));
+    expect((await pendingCheck).phase).toBe('checking');
+
+    const checkRejectGate = deferred<ReturnType<typeof makeUpdateInfo>>();
+    sdkState.checkForUpdateImpl = () => checkRejectGate.promise;
+    const { updater: stopMidCheckErr } = await createTestUpdater({ automaticUpdates: false });
+    await stopMidCheckErr.start();
+    const pendingCheckErr = stopMidCheckErr.check();
+    stopMidCheckErr.stop();
+    checkRejectGate.reject(new Error('network abort'));
+    expect((await pendingCheckErr).phase).toBe('checking');
+
     mockFetchWith(async () => new Response('not found', { status: 404 }));
     let downloadCalls = 0;
     sdkState.checkForUpdateImpl = async () => availInfo('0.9.1');
@@ -1211,9 +1610,21 @@ describe('AppUpdater', () => {
     await flushMicrotasks();
     expect(downloadCalls).toBe(1);
     expect(autoUpdater.status()).toMatchObject({ phase: 'ready', availableVersion: '0.9.1' });
+
+    // check() early-returns without calling Updater.checkForUpdate() when phase === 'ready'.
+    let extraCheckCalls = 0;
+    sdkState.checkForUpdateImpl = async () => {
+      extraCheckCalls++;
+      return availInfo('0.9.2');
+    };
+    expect((await autoUpdater.check()).phase).toBe('ready');
+    expect(extraCheckCalls).toBe(0);
+    // download() early-returns without calling downloadUpdate when phase === 'ready'.
+    expect((await autoUpdater.download()).phase).toBe('ready');
+    expect(downloadCalls).toBe(1);
   });
 
-  test('download(), restart(), installUpdate(), and seedFromSdk() track progress, verify updates, and coordinate quit lifecycle', async () => {
+  test('download(), performDownload(), installUpdate(), restart(), and seedFromSdk() cover verification failures, cleanup failures, stop mid-download, and statusHistory seeding', async () => {
     mockFetchWith(async () => new Response('not found', { status: 404 }));
     const { updater } = await createTestUpdater({ automaticUpdates: false });
     await updater.start();
@@ -1228,6 +1639,11 @@ describe('AppUpdater', () => {
     const snapshots: UpdateStatus[] = [];
     updater.subscribe((s) => snapshots.push(s));
 
+    let checkWhileDownloadingCalls = 0;
+    sdkState.checkForUpdateImpl = async () => {
+      checkWhileDownloadingCalls++;
+      return availInfo('0.10.0');
+    };
     sdkState.downloadUpdateImpl = async () => {
       emitSdkStatus('download-progress', { details: { bytesDownloaded: 500, totalBytes: 1000 } });
       await gate.promise;
@@ -1237,6 +1653,9 @@ describe('AppUpdater', () => {
     expect((await updater.download()).phase).toBe('downloading');
     expect(updater.status()).toMatchObject({ progressPercent: 50, downloadedBytes: 500 });
     expect((await updater.download()).phase).toBe('downloading');
+    // check() early-returns without calling Updater.checkForUpdate() when phase === 'downloading'.
+    expect((await updater.check()).phase).toBe('downloading');
+    expect(checkWhileDownloadingCalls).toBe(0);
 
     gate.resolve();
     await flushMicrotasks();
@@ -1247,6 +1666,152 @@ describe('AppUpdater', () => {
     expect(snapshots.some((s) => s.phase === 'ready' && s.progressPercent === 100)).toBe(true);
     updater.stop();
 
+    // performDownload edge cases: incomplete with info.error, incomplete fallback, throw while running, throw after stop, stop after downloadUpdate, stop during verifyDownloadedUpdate.
+    const runDownloadCase = async (
+      downloadImpl: () => Promise<void>,
+      afterLaunch?: (u: InstanceType<typeof AppUpdater>) => Promise<void> | void,
+    ) => {
+      sdkState.updateInfo = makeUpdateInfo();
+      sdkState.statusHistory = [];
+      sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
+      sdkState.downloadUpdateImpl = downloadImpl;
+      const { updater: u } = await createTestUpdater({ automaticUpdates: false });
+      await u.start();
+      await u.check();
+      await u.download();
+      if (afterLaunch) await afterLaunch(u);
+      await flushMicrotasks();
+      return u;
+    };
+
+    const errWithMsg = await runDownloadCase(async () => {
+      sdkState.updateInfo = makeUpdateInfo({ version: '0.10.0', error: 'checksum mismatch' });
+    });
+    expect(errWithMsg.status()).toMatchObject({ phase: 'error', error: 'checksum mismatch' });
+
+    const errFallback = await runDownloadCase(async () => {
+      sdkState.updateInfo = makeUpdateInfo({ version: '0.10.0', updateReady: false });
+    });
+    expect(errFallback.status()).toMatchObject({
+      phase: 'error',
+      error: 'The update download did not complete.',
+    });
+
+    const errThrown = await runDownloadCase(async () => {
+      throw new Error('disk full during download');
+    });
+    expect(errThrown.status()).toMatchObject({
+      phase: 'error',
+      error: 'disk full during download',
+    });
+
+    const throwAfterStopGate = deferred();
+    const stoppedThrow = await runDownloadCase(
+      () => throwAfterStopGate.promise,
+      (u) => {
+        u.stop();
+        throwAfterStopGate.reject(new Error('late failure'));
+      },
+    );
+    expect(stoppedThrow.status().phase).toBe('downloading');
+
+    const stopAfterDlGate = deferred();
+    const stoppedAfterDl = await runDownloadCase(
+      async () => {
+        await stopAfterDlGate.promise;
+        sdkState.updateInfo = readyInfo('0.10.0');
+      },
+      (u) => {
+        u.stop();
+        stopAfterDlGate.resolve();
+      },
+    );
+    expect(stoppedAfterDl.status().phase).toBe('downloading');
+
+    // stop() while verifyDownloadedUpdate is in flight.
+    const verifyGate = deferred<Response>();
+    mockFetchWith(() => verifyGate.promise);
+    const stoppedDuringVerify = await runDownloadCase(
+      async () => {
+        sdkState.updateInfo = readyInfo('0.10.0');
+      },
+      async (u) => {
+        await flushMicrotasks();
+        u.stop();
+        verifyGate.resolve(new Response('not found', { status: 404 }));
+      },
+    );
+    expect(stoppedDuringVerify.status().phase).toBe('downloading');
+
+    // installUpdate() auto-restarting after download, skipping restart on stop() mid-download, and failing if restart() rejects.
+    mockFetchWith(async () => new Response('not found', { status: 404 }));
+    const launchEntry = { status: 'launching-new-version' as const, message: 'ok', timestamp: 0 };
+    let autoInstallApplyCalls = 0;
+    sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
+    sdkState.downloadUpdateImpl = async () => {
+      sdkState.updateInfo = readyInfo('0.10.0');
+    };
+    sdkState.applyUpdateImpl = async () => {
+      autoInstallApplyCalls++;
+      sdkState.statusHistory.push(launchEntry);
+    };
+    sdkState.updateInfo = makeUpdateInfo();
+    sdkState.statusHistory = [];
+    const { updater: autoInstall } = await createTestUpdater({ automaticUpdates: false });
+    await autoInstall.start();
+    await autoInstall.check();
+    await autoInstall.installUpdate();
+    await flushMicrotasks();
+    expect(autoInstallApplyCalls).toBe(1);
+    expect(autoInstall.status().phase).toBe('restarting');
+    autoInstall.stop();
+
+    // installUpdate() skips restart when stopped mid-download.
+    const skipRestartGate = deferred();
+    let skippedApplyCalls = 0;
+    sdkState.downloadUpdateImpl = async () => {
+      await skipRestartGate.promise;
+      sdkState.updateInfo = readyInfo('0.10.0');
+    };
+    sdkState.applyUpdateImpl = async () => {
+      skippedApplyCalls++;
+    };
+    sdkState.updateInfo = makeUpdateInfo();
+    sdkState.statusHistory = [];
+    const { updater: stopMidInstall } = await createTestUpdater({ automaticUpdates: false });
+    await stopMidInstall.start();
+    await stopMidInstall.check();
+    await stopMidInstall.installUpdate();
+    stopMidInstall.stop();
+    skipRestartGate.resolve();
+    await flushMicrotasks();
+    expect(skippedApplyCalls).toBe(0);
+
+    // installUpdate() catches restart() rejection after download and transitions to error.
+    sdkState.downloadUpdateImpl = async () => {
+      sdkState.updateInfo = readyInfo('0.10.0');
+    };
+    sdkState.updateInfo = makeUpdateInfo();
+    sdkState.statusHistory = [];
+    const { updater: installRestartFail } = await createTestUpdater({
+      automaticUpdates: false,
+      cleanup: async () => {
+        throw new Error('cleanup exploded');
+      },
+    });
+    await installRestartFail.start();
+    await installRestartFail.check();
+    await installRestartFail.installUpdate();
+    await flushMicrotasks();
+    expect(installRestartFail.status()).toMatchObject({
+      phase: 'error',
+      error:
+        'Update cleanup failed. The app has not exited. Use Quit, then reopen the app to retry the update.',
+    });
+    installRestartFail.stop();
+
+    // restart() edge cases: verifyDownloadedUpdate throws -> fail + RequestError; beginUpdateRestart rejects -> RequestError;
+    // applyUpdate resolves without 'launching-new-version' (with failed entry message AND fallback).
     sdkState.updateInfo = makeUpdateInfo();
     let cleanupCount = 0;
     const cleanup = async () => {
@@ -1256,13 +1821,67 @@ describe('AppUpdater', () => {
     await ok.updater.start();
     await expect(ok.updater.restart()).rejects.toThrow('No verified update is ready to install.');
 
-    const launchEntry = { status: 'launching-new-version' as const, message: 'ok', timestamp: 0 };
     sdkState.updateInfo = readyInfo('0.10.0');
+    mockFetchWith(async () => new Response('server error', { status: 500 }));
+    await expect(ok.updater.restart()).rejects.toThrow(
+      'Update integrity manifest check failed (HTTP 500).',
+    );
+    expect(ok.updater.status()).toMatchObject({
+      phase: 'error',
+      error: 'Update integrity manifest check failed (HTTP 500).',
+    });
+
+    mockFetchWith(async () => new Response('not found', { status: 404 }));
+    const { updater: cleanupFailUpdater } = await createTestUpdater({
+      dir: ok.dir,
+      cleanup: async () => {
+        throw new Error('close failed');
+      },
+    });
+    await cleanupFailUpdater.start();
+    await expect(cleanupFailUpdater.restart()).rejects.toThrow(
+      'Update cleanup failed. The app has not exited. Use Quit, then reopen the app to retry the update.',
+    );
+    cleanupFailUpdater.stop();
+
+    // applyUpdate resolves without 'launching-new-version' — failed history entry message.
+    const noLaunchWithErr = await createTestUpdater({ dir: ok.dir });
+    await noLaunchWithErr.updater.start();
+    sdkState.statusHistory = [];
+    sdkState.applyUpdateImpl = async () => {
+      sdkState.statusHistory.push({
+        status: 'error',
+        message: 'extractor exited with code 2',
+        timestamp: Date.now(),
+      });
+    };
+    const noLaunchErrStatus = await noLaunchWithErr.updater.restart();
+    expect(noLaunchErrStatus.phase).toBe('failed');
+    expect(noLaunchErrStatus.error).toContain('extractor exited with code 2');
+    expect(noLaunchWithErr.updater.status()).toMatchObject({
+      phase: 'error',
+      error: 'extractor exited with code 2',
+    });
+    noLaunchWithErr.updater.stop();
+
+    // applyUpdate resolves without 'launching-new-version' and without any failed entry — fallback message.
+    const noLaunchFallback = await createTestUpdater({ dir: ok.dir });
+    await noLaunchFallback.updater.start();
+    sdkState.statusHistory = [];
+    sdkState.applyUpdateImpl = async () => {};
+    const fallbackStatus = await noLaunchFallback.updater.restart();
+    expect(fallbackStatus.phase).toBe('failed');
+    expect(fallbackStatus.error).toContain('The update restart reported no outcome.');
+    expect(noLaunchFallback.updater.status()).toMatchObject({
+      phase: 'error',
+      error: 'The update restart reported no outcome.',
+    });
+    noLaunchFallback.updater.stop();
+
     sdkState.applyUpdateImpl = async () => {
       expect(ok.coordinator.updateRestartActive()).toBe(true);
       sdkState.statusHistory.push(launchEntry);
     };
-
     const restartStatus = await ok.updater.restart();
     expect(cleanupCount).toBe(1);
     expect(restartStatus.phase).toBe('pending');
@@ -1294,6 +1913,34 @@ describe('AppUpdater', () => {
     );
     blocked.stop();
 
+    // seedFromSdk: statusHistory terminal entry ('download-complete' & 'error'), info.error, and preserving non-idle phase with pref.error.
+    sdkState.statusHistory = [
+      { status: 'download-complete', message: 'done', timestamp: Date.now() },
+    ];
+    sdkState.updateInfo = makeUpdateInfo({ version: '0.10.0', hash: 'def5678' });
+    const { updater: seededFromHistory } = await createTestUpdater({
+      preferenceRaw: JSON.stringify({ schema_version: 1, automaticUpdates: 'bad' }),
+    });
+    expect(await seededFromHistory.start()).toMatchObject({
+      phase: 'ready',
+      availableVersion: '0.10.0',
+      automaticUpdates: false,
+      error: PREFERENCE_ERROR,
+    });
+    seededFromHistory.stop();
+
+    sdkState.statusHistory = [
+      { status: 'error', message: 'previous sdk failure', timestamp: Date.now() },
+    ];
+    sdkState.updateInfo = makeUpdateInfo({ error: 'updateInfo error override' });
+    const { updater: seededError } = await createTestUpdater({ automaticUpdates: false });
+    expect(await seededError.start()).toMatchObject({
+      phase: 'error',
+      error: 'updateInfo error override',
+    });
+    seededError.stop();
+
+    sdkState.statusHistory = [];
     sdkState.updateInfo = readyInfo('0.10.0');
     let applyCalls = 0;
     sdkState.applyUpdateImpl = async () => {
@@ -1304,5 +1951,121 @@ describe('AppUpdater', () => {
     expect(await seededUpdater.start()).toMatchObject(ready010);
     expect((await seededUpdater.installUpdate()).phase).toBe('restarting');
     expect(applyCalls).toBe(1);
+  });
+
+  test('scheduleChecks() and scheduledCheck() honor startup delay, 24h interval, 1h error retry, and early-return guards', async () => {
+    let now = 1_000_000;
+    trackSpy(spyOn(Date, 'now').mockImplementation(() => now));
+
+    const timeoutCallbacks: Array<() => void> = [];
+    const intervalCallbacks: Array<() => void> = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    trackSpy(
+      spyOn(globalThis, 'setTimeout').mockImplementation(((cb: () => void, ms?: number) => {
+        if ((ms ?? 0) < 1_000) return originalSetTimeout(cb, ms);
+        timeoutCallbacks.push(cb);
+        return timeoutCallbacks.length as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof globalThis.setTimeout),
+    );
+    trackSpy(
+      spyOn(globalThis, 'setInterval').mockImplementation(((cb: () => void) => {
+        intervalCallbacks.push(cb);
+        return intervalCallbacks.length as unknown as ReturnType<typeof setInterval>;
+      }) as typeof globalThis.setInterval),
+    );
+    trackSpy(
+      spyOn(globalThis, 'clearTimeout').mockImplementation((id) => {
+        if (typeof id !== 'number') originalClearTimeout(id as Parameters<typeof clearTimeout>[0]);
+      }),
+    );
+    trackSpy(spyOn(globalThis, 'clearInterval').mockImplementation(() => {}));
+
+    let checkCalls = 0;
+    let shouldFailCheck = false;
+    sdkState.checkForUpdateImpl = async () => {
+      checkCalls++;
+      if (shouldFailCheck) throw new Error('temporary network error');
+      return makeUpdateInfo({ version: '0.9.0' });
+    };
+
+    const { updater } = await createTestUpdater({ automaticUpdates: true });
+    await updater.start();
+    expect(timeoutCallbacks).toHaveLength(1);
+    expect(intervalCallbacks).toHaveLength(1);
+
+    // 1. Startup timer triggers scheduledCheck() -> check().
+    timeoutCallbacks[0]?.();
+    await flushMicrotasks();
+    expect(checkCalls).toBe(1);
+    expect(updater.status().phase).toBe('idle');
+
+    // 2. Interval tick before 24h while idle does NOT trigger check().
+    now += 60 * 60 * 1_000;
+    intervalCallbacks[0]?.();
+    await flushMicrotasks();
+    expect(checkCalls).toBe(1);
+
+    // 3. Interval tick at 24h triggers check() -> now fail it so phase becomes 'error'.
+    shouldFailCheck = true;
+    now += 23 * 60 * 60 * 1_000;
+    intervalCallbacks[0]?.();
+    await flushMicrotasks();
+    expect(checkCalls).toBe(2);
+    expect(updater.status().phase).toBe('error');
+
+    // 4. Error retry fires after 1h (POLL_INTERVAL_MS), recovering to idle.
+    shouldFailCheck = false;
+    now += 60 * 60 * 1_000;
+    intervalCallbacks[0]?.();
+    await flushMicrotasks();
+    expect(checkCalls).toBe(3);
+    expect(updater.status().phase).toBe('idle');
+
+    // 5. Early-return guards in scheduledCheck(): phase === 'restarting', phase === 'ready', !automaticUpdates, stopped.
+    emitSdkStatus('applying');
+    expect(updater.status().phase).toBe('restarting');
+    now += 24 * 60 * 60 * 1_000;
+    intervalCallbacks[0]?.();
+    await flushMicrotasks();
+    expect(checkCalls).toBe(3);
+
+    // Trigger ready phase via performDownload, verify scheduledCheck skips.
+    mockFetchWith(async () => new Response('not found', { status: 404 }));
+    emitSdkStatus('idle');
+    sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
+    sdkState.downloadUpdateImpl = async () => {
+      sdkState.updateInfo = readyInfo('0.10.0');
+    };
+    await updater.check();
+    await flushMicrotasks();
+    expect(updater.status().phase).toBe('ready');
+
+    let readyCheckCalls = 0;
+    sdkState.checkForUpdateImpl = async () => {
+      readyCheckCalls++;
+      return availInfo('0.10.0');
+    };
+    now += 24 * 60 * 60 * 1_000;
+    intervalCallbacks[0]?.();
+    await flushMicrotasks();
+    expect(readyCheckCalls).toBe(0);
+
+    // !automaticUpdates guard
+    emitSdkStatus('idle');
+    await updater.setAutomatic(false);
+    now += 24 * 60 * 60 * 1_000;
+    intervalCallbacks[0]?.();
+    await flushMicrotasks();
+    expect(readyCheckCalls).toBe(0);
+
+    // stopped guard
+    await updater.setAutomatic(true);
+    const latestInterval = intervalCallbacks.at(-1);
+    updater.stop();
+    now += 24 * 60 * 60 * 1_000;
+    latestInterval?.();
+    await flushMicrotasks();
+    expect(readyCheckCalls).toBe(0);
   });
 });

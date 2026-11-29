@@ -1,17 +1,24 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+
 import { closeMount } from '@mcp-gateway/core/adapter';
-import { BACKEND_CAPACITY_ERROR } from '@mcp-gateway/core/limits';
+import { BACKEND_CAPACITY_ERROR, BackendCalls, ResourceAdmission } from '@mcp-gateway/core/limits';
+import { BackendProcesses } from '@mcp-gateway/core/process';
+import { createSessions, drained, writeText } from '@mcp-gateway/core/sessions';
 import { createMountHarness, parseSseMessages, registerAsyncCleanups } from '../helpers/http-mount';
 
 const PROTOCOL_VERSION = '2025-11-25';
 
 const STDIO_FIXTURE_SCRIPT = `
 const receivedIds = Object.create(null);
+const receivedMessages = [];
 const write = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
 let buf = '';
 process.stdin.setEncoding('utf8');
@@ -23,6 +30,7 @@ process.stdin.on('data', (chunk) => {
     buf = buf.slice(newline + 1);
     if (!line) continue;
     const msg = JSON.parse(line);
+    receivedMessages.push(msg);
     if (msg.method === 'initialize') {
       write({
         jsonrpc: '2.0',
@@ -65,6 +73,32 @@ process.stdin.on('data', (chunk) => {
           method: 'notifications/progress',
           params: { progressToken, progress: 1, total: 2 },
         });
+      } else if (name === 'progress_and_finish') {
+        const progressToken = msg.params && msg.params._meta && msg.params._meta.progressToken;
+        const delayMs = Number((msg.params && msg.params.arguments && msg.params.arguments.delayMs) || 30);
+        setTimeout(() => {
+          write({
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: { progressToken, progress: 1, total: 1 },
+          });
+          setTimeout(() => {
+            write({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { content: [{ type: 'text', text: 'done:' + String(progressToken) }] },
+            });
+          }, 15);
+        }, delayMs);
+      } else if (name === 'delayed_reply') {
+        const delayMs = Number((msg.params && msg.params.arguments && msg.params.arguments.delayMs) || 60);
+        setTimeout(() => {
+          write({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: 'late-reply:' + String(msg.id) }] },
+          });
+        }, delayMs);
       } else if (name === 'hang') {
         // Intentionally never reply.
       } else if (name === 'stats') {
@@ -73,6 +107,21 @@ process.stdin.on('data', (chunk) => {
           id: msg.id,
           result: { content: [{ type: 'text', text: JSON.stringify(receivedIds) }] },
         });
+      } else if (name === 'received_messages') {
+        write({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: JSON.stringify(receivedMessages) }] },
+        });
+      } else if (name === 'emit_non_json') {
+        process.stdout.write('not valid json from child\\n');
+        write({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: 'after-non-json' }] },
+        });
+      } else if (name === 'oversized') {
+        process.stdout.write('x'.repeat(4 * 1024 * 1024 + 64) + '\\n');
       } else if (name === 'emit_stderr') {
         process.stderr.write('SECRET_STDERR_LINE_1\\n');
         setTimeout(() => {
@@ -1029,5 +1078,902 @@ process.stdin.resume();
       resourceLease.release();
       return true;
     }, 'release of admission and sessionAdmission leases after abandoned initialize');
+  });
+});
+
+describe('src/core/sessions.ts — Step 3: helpers, liveness probe, routing, and edge cases', () => {
+  test('drained() waits for drain or close on backpressured responses and removes both listeners', async () => {
+    const ready = Object.assign(new EventEmitter(), {
+      writableNeedDrain: false,
+    }) as unknown as ServerResponse;
+    expect(drained([ready])).toBeUndefined();
+
+    const drainTarget = Object.assign(new EventEmitter(), {
+      writableNeedDrain: true,
+    }) as unknown as ServerResponse;
+    const closeTarget = Object.assign(new EventEmitter(), {
+      writableNeedDrain: true,
+    }) as unknown as ServerResponse;
+
+    const promise = drained([ready, drainTarget, closeTarget]);
+    expect(promise).toBeInstanceOf(Promise);
+
+    expect(drainTarget.listenerCount('drain')).toBe(1);
+    expect(drainTarget.listenerCount('close')).toBe(1);
+    expect(closeTarget.listenerCount('drain')).toBe(1);
+    expect(closeTarget.listenerCount('close')).toBe(1);
+
+    let settled = false;
+    void promise?.then(() => {
+      settled = true;
+    });
+
+    drainTarget.emit('drain');
+    await Promise.resolve();
+    expect(drainTarget.listenerCount('drain')).toBe(0);
+    expect(drainTarget.listenerCount('close')).toBe(0);
+    expect(settled).toBe(false);
+
+    closeTarget.emit('close');
+    await promise;
+    expect(settled).toBe(true);
+    expect(closeTarget.listenerCount('drain')).toBe(0);
+    expect(closeTarget.listenerCount('close')).toBe(0);
+  });
+
+  test('writeText() writes UTF-8 text and is a no-op when headersSent or destroyed', () => {
+    const makeFakeRes = (flags: { headersSent?: boolean; destroyed?: boolean } = {}) => {
+      const headers = new Map<string, string>();
+      let endedPayload: Buffer | undefined;
+      const res = {
+        statusCode: 0,
+        headersSent: Boolean(flags.headersSent),
+        destroyed: Boolean(flags.destroyed),
+        setHeader(name: string, value: string) {
+          headers.set(name, value);
+        },
+        end(payload: Buffer) {
+          endedPayload = payload;
+        },
+      };
+      return {
+        res: res as unknown as ServerResponse,
+        headers,
+        get endedPayload() {
+          return endedPayload;
+        },
+      };
+    };
+
+    const sent = makeFakeRes({ headersSent: true });
+    writeText(sent.res, 400, 'ignored');
+    expect(sent.res.statusCode).toBe(0);
+    expect(sent.endedPayload).toBeUndefined();
+
+    const destroyed = makeFakeRes({ destroyed: true });
+    writeText(destroyed.res, 404, 'ignored');
+    expect(destroyed.res.statusCode).toBe(0);
+    expect(destroyed.endedPayload).toBeUndefined();
+
+    const ok = makeFakeRes();
+    writeText(ok.res, 418, 'café');
+    expect(ok.res.statusCode).toBe(418);
+    expect(ok.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
+    expect(ok.headers.get('Content-Length')).toBe(String(Buffer.byteLength('café', 'utf8')));
+    expect(ok.endedPayload?.toString('utf8')).toBe('café');
+  });
+
+  test('SessionLivenessProbe handles activity resets, answered pings (not forwarded to child), idle reschedule, and stale closure after 2 misses', async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const realDateNow = Date.now;
+    let timeOffsetMs = 0;
+
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const scaled = ms === 5_000 ? 25 : ms === 30_000 ? 30 : ms === 60_000 ? 35 : ms;
+      return realSetTimeout(fn, scaled, ...args);
+    }) as typeof setTimeout);
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => realDateNow() + timeOffsetMs);
+
+    const sseAbort = new AbortController();
+    let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const harness = await createMountHarness({
+        server: {
+          command: process.execPath,
+          args: ['-e', STDIO_FIXTURE_SCRIPT],
+          legacyProtocol: true,
+        },
+        admissionLimit: 1,
+        sessionLimit: 1,
+      });
+
+      const initResponse = await postJson(harness.url, initializeBody(1));
+      expect(initResponse.status).toBe(200);
+      const sessionId = initResponse.headers.get('mcp-session-id') as string;
+      const initMessages = (await parseResponseMessages(initResponse)) as Array<{
+        result: { instructions: string };
+      }>;
+      const childPid = Number(initMessages[0]?.result.instructions);
+
+      const sessionHeaders = {
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': PROTOCOL_VERSION,
+      };
+
+      const sseResponse = await fetch(harness.url, {
+        method: 'GET',
+        signal: sseAbort.signal,
+        headers: {
+          accept: 'text/event-stream',
+          ...sessionHeaders,
+        },
+      });
+      expect(sseResponse.status).toBe(200);
+      sseReader = sseResponse.body?.getReader();
+      expect(sseReader).toBeDefined();
+
+      // Trigger probe.activity() via an active POST request while the GET SSE stream is open.
+      const activePing = await postJson(
+        harness.url,
+        { jsonrpc: '2.0', id: 2, method: 'ping' },
+        sessionHeaders,
+      );
+      expect(activePing.status).toBe(200);
+      await parseResponseMessages(activePing);
+
+      // Receive the server-initiated liveness ping over the GET SSE stream.
+      const pingMsg = (await readUntilSseMessage(
+        sseReader as ReadableStreamDefaultReader<Uint8Array>,
+      )) as { jsonrpc: string; id: string; method: string };
+      expect(pingMsg.method).toBe('ping');
+      expect(pingMsg.id).toMatch(/^mcp-gateway-ping:/);
+
+      // Answer the ping via POST; SessionLivenessProbe.accept() must absorb it without forwarding to the child.
+      const pongResponse = await postJson(
+        harness.url,
+        { jsonrpc: '2.0', id: pingMsg.id, result: {} },
+        sessionHeaders,
+      );
+      expect(pongResponse.status).toBe(202);
+
+      // Verify child never received the ping reply message.
+      const receivedRes = await postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'received_messages', arguments: {} },
+        },
+        sessionHeaders,
+      );
+      expect(receivedRes.status).toBe(200);
+      const receivedPayload = (await parseResponseMessages(receivedRes)) as Array<{
+        result: { content: Array<{ text: string }> };
+      }>;
+      const childSeen = JSON.parse(receivedPayload[0]?.result.content[0]?.text ?? '[]') as Array<{
+        id?: unknown;
+      }>;
+      expect(childSeen.some((m) => m.id === pingMsg.id)).toBe(false);
+
+      // With timeOffsetMs === 0 (< SESSION_IDLE_MS), two missed pings hit the idle reschedule branch
+      // instead of closing the session.
+      await Bun.sleep(130);
+      expect(isProcessGone(childPid)).toBe(false);
+
+      // Advance virtual clock beyond SESSION_IDLE_MS so two unanswered pings close the stale session.
+      timeOffsetMs = 70_000;
+      await waitFor(
+        () =>
+          harness.logs
+            .read({ after: 0 })
+            .entries.some((e) =>
+              e.text.includes('Closing session after two unanswered liveness pings'),
+            ),
+        'stale session closure log after two unanswered pings',
+      );
+      await waitFor(() => isProcessGone(childPid), 'stale session child termination');
+    } finally {
+      timeoutSpy.mockRestore();
+      nowSpy.mockRestore();
+      sseAbort.abort();
+      await sseReader?.cancel().catch(() => {});
+      sseReader?.releaseLock();
+    }
+  });
+
+  test('SessionLivenessProbe preserves session for compatibility on 2 misses when client never answered, logs send failure, and handles idle timeout', async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const scaled = ms === 5_000 ? 20 : ms === 30_000 ? 25 : ms === 60_000 ? 35 : ms;
+      return realSetTimeout(fn, scaled, ...args);
+    }) as typeof setTimeout);
+
+    const origSend = StreamableHTTPServerTransport.prototype.send;
+    let failNextPingSend = true;
+    const sendSpy = spyOn(StreamableHTTPServerTransport.prototype, 'send').mockImplementation(
+      function (this: StreamableHTTPServerTransport, message, options) {
+        if (
+          failNextPingSend &&
+          'method' in message &&
+          message.method === 'ping' &&
+          'id' in message &&
+          typeof message.id === 'string' &&
+          message.id.startsWith('mcp-gateway-ping:')
+        ) {
+          failNextPingSend = false;
+          return Promise.reject(new Error('synthetic ping send failure'));
+        }
+        return origSend.call(this, message, options);
+      },
+    );
+
+    const sseAbort = new AbortController();
+    let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const harness = await createMountHarness({
+        server: {
+          command: process.execPath,
+          args: ['-e', STDIO_FIXTURE_SCRIPT],
+          legacyProtocol: true,
+        },
+        admissionLimit: 1,
+        sessionLimit: 1,
+      });
+
+      const initResponse = await postJson(harness.url, initializeBody(1));
+      expect(initResponse.status).toBe(200);
+      const sessionId = initResponse.headers.get('mcp-session-id') as string;
+      const initMessages = (await parseResponseMessages(initResponse)) as Array<{
+        result: { instructions: string };
+      }>;
+      const childPid = Number(initMessages[0]?.result.instructions);
+
+      const sessionHeaders = {
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': PROTOCOL_VERSION,
+      };
+
+      const sseResponse = await fetch(harness.url, {
+        method: 'GET',
+        signal: sseAbort.signal,
+        headers: {
+          accept: 'text/event-stream',
+          ...sessionHeaders,
+        },
+      });
+      expect(sseResponse.status).toBe(200);
+      sseReader = sseResponse.body?.getReader();
+
+      // 1st ping fails to send (logged + triggers miss #1 -> retries), 2nd ping times out -> miss #2 with !answered -> preserved!
+      await waitFor(
+        () =>
+          harness.logs
+            .read({ after: 0 })
+            .entries.some((e) =>
+              e.text.includes(
+                'Client has not answered liveness pings; preserving session for compatibility',
+              ),
+            ),
+        'compatibility preservation log',
+      );
+      expect(
+        harness.logs
+          .read({ after: 0 })
+          .entries.some((e) => e.text.includes('Failed to send session liveness ping:')),
+      ).toBe(true);
+
+      // Session is still alive and serves requests.
+      const pingResponse = await postJson(
+        harness.url,
+        { jsonrpc: '2.0', id: 2, method: 'ping' },
+        sessionHeaders,
+      );
+      expect(pingResponse.status).toBe(200);
+      await parseResponseMessages(pingResponse);
+
+      // Close the GET SSE stream so accessCount drops to 0 and the SESSION_IDLE_MS idle timer closes the session.
+      sseAbort.abort();
+      await sseReader?.cancel().catch(() => {});
+      sseReader?.releaseLock();
+      sseReader = undefined;
+
+      await waitFor(() => isProcessGone(childPid), 'idle-timeout child termination');
+    } finally {
+      sendSpy.mockRestore();
+      timeoutSpy.mockRestore();
+      sseAbort.abort();
+      await sseReader?.cancel().catch(() => {});
+      sseReader?.releaseLock();
+    }
+  });
+
+  test('Session stale close failure logs error and still terminates child', async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const realDateNow = Date.now;
+    let timeOffsetMs = 0;
+
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const scaled = ms === 5_000 ? 20 : ms === 30_000 ? 25 : ms === 60_000 ? 30 : ms;
+      return realSetTimeout(fn, scaled, ...args);
+    }) as typeof setTimeout);
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => realDateNow() + timeOffsetMs);
+
+    const origClose = StreamableHTTPServerTransport.prototype.close;
+    let failCloseOnce = false;
+    const closeSpy = spyOn(StreamableHTTPServerTransport.prototype, 'close').mockImplementation(
+      function (this: StreamableHTTPServerTransport) {
+        if (failCloseOnce) {
+          failCloseOnce = false;
+          return Promise.reject(new Error('synthetic stale close failure'));
+        }
+        return origClose.call(this);
+      },
+    );
+
+    const sseAbort = new AbortController();
+    let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const harness = await createMountHarness({
+        server: {
+          command: process.execPath,
+          args: ['-e', STDIO_FIXTURE_SCRIPT],
+          legacyProtocol: true,
+        },
+        admissionLimit: 1,
+        sessionLimit: 1,
+      });
+
+      const initResponse = await postJson(harness.url, initializeBody(1));
+      const sessionId = initResponse.headers.get('mcp-session-id') as string;
+      const initMessages = (await parseResponseMessages(initResponse)) as Array<{
+        result: { instructions: string };
+      }>;
+      const childPid = Number(initMessages[0]?.result.instructions);
+
+      const sessionHeaders = {
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': PROTOCOL_VERSION,
+      };
+      const sseResponse = await fetch(harness.url, {
+        method: 'GET',
+        signal: sseAbort.signal,
+        headers: { accept: 'text/event-stream', ...sessionHeaders },
+      });
+      sseReader = sseResponse.body?.getReader();
+
+      const pingMsg = (await readUntilSseMessage(
+        sseReader as ReadableStreamDefaultReader<Uint8Array>,
+      )) as { id: string };
+      await postJson(harness.url, { jsonrpc: '2.0', id: pingMsg.id, result: {} }, sessionHeaders);
+
+      failCloseOnce = true;
+      timeOffsetMs = 70_000;
+
+      await waitFor(
+        () =>
+          harness.logs
+            .read({ after: 0 })
+            .entries.some((e) => e.text.includes('Failed to close stale session:')),
+        'stale close failure log',
+      );
+      await waitFor(() => isProcessGone(childPid), 'child stopped after stale close failure');
+    } finally {
+      closeSpy.mockRestore();
+      timeoutSpy.mockRestore();
+      nowSpy.mockRestore();
+      sseAbort.abort();
+      await sseReader?.cancel().catch(() => {});
+      sseReader?.releaseLock();
+    }
+  });
+
+  test('open() failure cleans up transport and releases leases when transport.start() fails or request ends mid-open', async () => {
+    const admission = new ResourceAdmission(1);
+    const children = new BackendProcesses({
+      info() {},
+      error() {},
+      debug() {},
+      warn() {},
+    });
+    const calls = new BackendCalls(4);
+    const logs: Array<{ level: string; args: unknown[] }> = [];
+
+    const sessions = createSessions({
+      cmd: { command: process.execPath, args: ['-e', STDIO_FIXTURE_SCRIPT] },
+      children,
+      calls,
+      reserve: () => {
+        const lease = admission.acquire();
+        if (!lease) throw new Error('no capacity');
+        return [lease];
+      },
+      log: (level, args) => logs.push({ level, args }),
+    });
+
+    const origStart = StreamableHTTPServerTransport.prototype.start;
+
+    // Case 1: transport.start() throws before started = true -> catch releases lease.
+    const startFailSpy = spyOn(
+      StreamableHTTPServerTransport.prototype,
+      'start',
+    ).mockRejectedValueOnce(new Error('start exploded'));
+    try {
+      const req = {
+        headers: {},
+        body: initializeBody(1),
+      } as unknown as IncomingMessage & { body?: unknown };
+      const res = new EventEmitter() as unknown as ServerResponse;
+      await expect(sessions.post(req, res)).rejects.toThrow('start exploded');
+      const lease = admission.acquire();
+      expect(lease).toBeDefined();
+      lease?.release();
+    } finally {
+      startFailSpy.mockRestore();
+    }
+
+    // Case 2: res emits 'close' during transport.start() -> started = true, throws Closed, closes transport & releases lease.
+    const startCloseSpy = spyOn(
+      StreamableHTTPServerTransport.prototype,
+      'start',
+    ).mockImplementationOnce(async function (this: StreamableHTTPServerTransport) {
+      await origStart.call(this);
+      resForClose.emit('close');
+    });
+    const resForClose = new EventEmitter() as unknown as ServerResponse;
+    try {
+      const req = {
+        headers: {},
+        body: initializeBody(2),
+      } as unknown as IncomingMessage & { body?: unknown };
+      await expect(sessions.post(req, resForClose)).rejects.toThrow('The request ended.');
+      const lease = admission.acquire();
+      expect(lease).toBeDefined();
+      lease?.release();
+    } finally {
+      startCloseSpy.mockRestore();
+    }
+
+    // Case 3: children.closing is true -> rejects immediately without acquiring lease.
+    await children.close();
+    const reqClosed = {
+      headers: {},
+      body: initializeBody(3),
+    } as unknown as IncomingMessage & { body?: unknown };
+    await expect(
+      sessions.post(reqClosed, new EventEmitter() as unknown as ServerResponse),
+    ).rejects.toThrow('The backend is closing.');
+  });
+
+  test('logs transport.onerror and legacy child non-JSON stdout lines without tearing down the session', async () => {
+    const harness = await createMountHarness({
+      server: {
+        command: process.execPath,
+        args: ['-e', STDIO_FIXTURE_SCRIPT],
+        legacyProtocol: true,
+      },
+    });
+
+    const initResponse = await postJson(harness.url, initializeBody(1));
+    expect(initResponse.status).toBe(200);
+    const sessionId = initResponse.headers.get('mcp-session-id') as string;
+    await parseResponseMessages(initResponse);
+
+    const sessionHeaders = {
+      'mcp-session-id': sessionId,
+      'mcp-protocol-version': PROTOCOL_VERSION,
+    };
+
+    // Child emits a non-JSON stdout line before replying.
+    const nonJsonResponse = await postJson(
+      harness.url,
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'emit_non_json', arguments: {} },
+      },
+      sessionHeaders,
+    );
+    expect(nonJsonResponse.status).toBe(200);
+    const messages = (await parseResponseMessages(nonJsonResponse)) as Array<{
+      result: { content: Array<{ text: string }> };
+    }>;
+    expect(messages[0]?.result.content[0]?.text).toBe('after-non-json');
+    expect(
+      harness.logs
+        .read({ after: 0 })
+        .entries.some((e) => e.text.includes('Child non-JSON: not valid json from child')),
+    ).toBe(true);
+
+    // Trigger transport.onerror by sending an invalid GET without Accept: text/event-stream or bad POST body.
+    const badAcceptGet = await fetch(harness.url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(5_000),
+      headers: {
+        accept: 'application/json',
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': PROTOCOL_VERSION,
+      },
+    });
+    expect(badAcceptGet.status).toBe(406);
+
+    // Trigger StreamableHTTPServerTransport.onerror directly via invalid body through mount.handle.
+    const origHandleRequest = StreamableHTTPServerTransport.prototype.handleRequest;
+    const errTriggerSpy = spyOn(
+      StreamableHTTPServerTransport.prototype,
+      'handleRequest',
+    ).mockImplementationOnce(async function (this: StreamableHTTPServerTransport, req, res, body) {
+      this.onerror?.(new Error('synthetic transport error'));
+      return origHandleRequest.call(this, req, res, body);
+    });
+    try {
+      const pingAfter = await postJson(
+        harness.url,
+        { jsonrpc: '2.0', id: 3, method: 'ping' },
+        sessionHeaders,
+      );
+      expect(pingAfter.status).toBe(200);
+      await parseResponseMessages(pingAfter);
+    } finally {
+      errTriggerSpy.mockRestore();
+    }
+
+    expect(
+      harness.logs
+        .read({ after: 0 })
+        .entries.some((e) => e.text.includes(`StreamableHttp error (session ${sessionId}):`)),
+    ).toBe(true);
+  });
+
+  test('legacy child >4 MiB stdout line fails pending calls with -32603, tears down session, and releases leases', async () => {
+    const harness = await createMountHarness({
+      server: {
+        command: process.execPath,
+        args: ['-e', STDIO_FIXTURE_SCRIPT],
+        legacyProtocol: true,
+      },
+      admissionLimit: 1,
+      sessionLimit: 1,
+      callLimit: 1,
+    });
+
+    const initResponse = await postJson(harness.url, initializeBody(1));
+    expect(initResponse.status).toBe(200);
+    const sessionId = initResponse.headers.get('mcp-session-id') as string;
+    const initMessages = (await parseResponseMessages(initResponse)) as Array<{
+      result: { instructions: string };
+    }>;
+    const childPid = Number(initMessages[0]?.result.instructions);
+
+    const oversizedResponse = await postJson(
+      harness.url,
+      {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'oversized', arguments: {} },
+      },
+      {
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': PROTOCOL_VERSION,
+      },
+    );
+    expect(oversizedResponse.status).toBe(200);
+    expect(await parseResponseMessages(oversizedResponse)).toEqual([
+      {
+        jsonrpc: '2.0',
+        id: 10,
+        error: {
+          code: -32603,
+          message: 'MCP server process failed',
+        },
+      },
+    ]);
+
+    await waitFor(() => isProcessGone(childPid), 'oversized child process termination');
+    await waitFor(() => {
+      const resourceLease = harness.admission.acquire();
+      if (!resourceLease) return false;
+      const sessionLease = harness.sessionAdmission.acquire();
+      if (!sessionLease) {
+        resourceLease.release();
+        return false;
+      }
+      sessionLease.release();
+      resourceLease.release();
+      return true;
+    }, 'lease release after oversized stdout line');
+
+    expect(
+      harness.logs
+        .read({ after: 0 })
+        .entries.some((e) => e.text.includes('Child process failure:')),
+    ).toBe(true);
+  });
+
+  test('routes notifications/progress by progressToken across concurrent calls, ignores invalid cancelled requestId, and clears cancelled set when late replies arrive', async () => {
+    const harness = await createMountHarness({
+      server: {
+        command: process.execPath,
+        args: ['-e', STDIO_FIXTURE_SCRIPT],
+        legacyProtocol: true,
+      },
+      callLimit: 6,
+    });
+
+    const initResponse = await postJson(harness.url, initializeBody(1));
+    expect(initResponse.status).toBe(200);
+    const sessionId = initResponse.headers.get('mcp-session-id') as string;
+    await parseResponseMessages(initResponse);
+
+    const sessionHeaders = {
+      'mcp-session-id': sessionId,
+      'mcp-protocol-version': PROTOCOL_VERSION,
+    };
+
+    // Start two concurrent requests with distinct progressTokens; request B emits progress first.
+    const [resA, resB] = await Promise.all([
+      postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id: 'req-A',
+          method: 'tools/call',
+          params: {
+            name: 'progress_and_finish',
+            arguments: { delayMs: 60 },
+            _meta: { progressToken: 'tok-A' },
+          },
+        },
+        sessionHeaders,
+      ),
+      postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id: 'req-B',
+          method: 'tools/call',
+          params: {
+            name: 'progress_and_finish',
+            arguments: { delayMs: 15 },
+            _meta: { progressToken: 'tok-B' },
+          },
+        },
+        sessionHeaders,
+      ),
+    ]);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+
+    const [msgsA, msgsB] = await Promise.all([
+      parseResponseMessages(resA),
+      parseResponseMessages(resB),
+    ]);
+    expect(msgsA).toContainEqual({
+      jsonrpc: '2.0',
+      method: 'notifications/progress',
+      params: { progressToken: 'tok-A', progress: 1, total: 1 },
+    });
+    expect(
+      msgsA.some(
+        (m) => (m as { params?: { progressToken?: string } }).params?.progressToken === 'tok-B',
+      ),
+    ).toBe(false);
+    expect(msgsB).toContainEqual({
+      jsonrpc: '2.0',
+      method: 'notifications/progress',
+      params: { progressToken: 'tok-B', progress: 1, total: 1 },
+    });
+    expect(
+      msgsB.some(
+        (m) => (m as { params?: { progressToken?: string } }).params?.progressToken === 'tok-A',
+      ),
+    ).toBe(false);
+
+    // Send notifications/cancelled with invalid/missing requestId -> ignored safely.
+    const invalidCancel1 = await postJson(
+      harness.url,
+      { jsonrpc: '2.0', method: 'notifications/cancelled', params: {} },
+      sessionHeaders,
+    );
+    expect(invalidCancel1.status).toBe(202);
+    const invalidCancel2 = await postJson(
+      harness.url,
+      { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: { bad: true } } },
+      sessionHeaders,
+    );
+    expect(invalidCancel2.status).toBe(202);
+
+    // Cancel 3 delayed_reply calls; once their late replies arrive from the child, they are removed
+    // from the cancelled set so 2 more cancelled calls do NOT hit MAX_CANCELLED_CALLS (4).
+    const delayedResponses: Response[] = [];
+    for (const id of [201, 202, 203]) {
+      const r = await postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name: 'delayed_reply', arguments: { delayMs: 80 } },
+        },
+        sessionHeaders,
+      );
+      expect(r.status).toBe(200);
+      delayedResponses.push(r);
+      const cancelRes = await postJson(
+        harness.url,
+        { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id } },
+        sessionHeaders,
+      );
+      expect(cancelRes.status).toBe(202);
+    }
+    await Promise.all(delayedResponses.map((r) => r.body?.cancel().catch(() => {})));
+
+    // Wait until all 3 late replies settle in BackendCalls.
+    await waitFor(() => {
+      const checkOwner = harness.calls.owner();
+      const admitted: number[] = [];
+      for (const i of [1, 2, 3, 4, 5, 6]) {
+        if (!harness.calls.admit(checkOwner, i)) break;
+        admitted.push(i);
+      }
+      harness.calls.settleOwner(checkOwner);
+      return admitted.length === 6;
+    }, 'all 3 late cancelled replies to settle');
+
+    // Now cancel 2 hanging calls; since the previous 3 were removed from `cancelled`, session stays alive.
+    const hangAborts: AbortController[] = [];
+    const hangResps: Response[] = [];
+    try {
+      for (const id of [301, 302]) {
+        const ac = new AbortController();
+        hangAborts.push(ac);
+        const r = await postJson(
+          harness.url,
+          {
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name: 'hang', arguments: {} },
+          },
+          sessionHeaders,
+          ac.signal,
+        );
+        expect(r.status).toBe(200);
+        hangResps.push(r);
+        await postJson(
+          harness.url,
+          { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id } },
+          sessionHeaders,
+        );
+      }
+
+      const alivePing = await postJson(
+        harness.url,
+        { jsonrpc: '2.0', id: 303, method: 'ping' },
+        sessionHeaders,
+      );
+      expect(alivePing.status).toBe(200);
+      await parseResponseMessages(alivePing);
+    } finally {
+      for (const ac of hangAborts) ac.abort();
+      for (const r of hangResps) await r.body?.cancel().catch(() => {});
+    }
+  });
+
+  test('disconnecting a JSON-RPC batch POST synthesizes notifications/cancelled for all request ids in the batch', async () => {
+    const harness = await createMountHarness({
+      server: {
+        command: process.execPath,
+        args: ['-e', STDIO_FIXTURE_SCRIPT],
+        legacyProtocol: true,
+      },
+      admissionLimit: 1,
+      sessionLimit: 1,
+      callLimit: 4,
+    });
+
+    const initResponse = await postJson(harness.url, initializeBody(1));
+    expect(initResponse.status).toBe(200);
+    const sessionId = initResponse.headers.get('mcp-session-id') as string;
+    const initMessages = (await parseResponseMessages(initResponse)) as Array<{
+      result: { instructions: string };
+    }>;
+    const childPid = Number(initMessages[0]?.result.instructions);
+
+    const sessionHeaders = {
+      'mcp-session-id': sessionId,
+      'mcp-protocol-version': PROTOCOL_VERSION,
+    };
+
+    const batchAbort = new AbortController();
+    const batchRes = await postJson(
+      harness.url,
+      [
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'hang', arguments: {} } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'hang', arguments: {} } },
+        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hang', arguments: {} } },
+        { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'hang', arguments: {} } },
+      ],
+      sessionHeaders,
+      batchAbort.signal,
+    );
+    expect(batchRes.status).toBe(200);
+
+    // Wait until all 4 batch calls are admitted, then disconnect the batch HTTP stream.
+    await waitFor(() => {
+      const probeOwner = harness.calls.owner();
+      const admitted = harness.calls.admit(probeOwner, 'check');
+      harness.calls.settleOwner(probeOwner);
+      return !admitted;
+    }, 'all 4 batch calls admitted');
+
+    batchAbort.abort();
+    await batchRes.body?.cancel().catch(() => {});
+
+    // Disconnecting synthesizes cancellations for all 4 request ids -> hits MAX_CANCELLED_CALLS (4) and tears down.
+    await waitFor(() => isProcessGone(childPid), 'batch disconnect overload child termination');
+    await waitFor(() => {
+      const resourceLease = harness.admission.acquire();
+      if (!resourceLease) return false;
+      const sessionLease = harness.sessionAdmission.acquire();
+      if (!sessionLease) {
+        resourceLease.release();
+        return false;
+      }
+      sessionLease.release();
+      resourceLease.release();
+      return true;
+    }, 'lease release after batch disconnect overload');
+  });
+
+  test('legacy stdio spawn ENOENT fails cleanly and releases all admission leases', async () => {
+    const harness = await createMountHarness({
+      server: {
+        command: '/nonexistent/bear-mcp-missing-legacy-binary',
+        args: [],
+        legacyProtocol: true,
+      },
+      admissionLimit: 1,
+      sessionLimit: 1,
+    });
+
+    const initOutcome = await postJson(harness.url, initializeBody(1)).catch(() => undefined);
+    if (initOutcome) {
+      await initOutcome.body?.cancel().catch(() => {});
+    }
+
+    await waitFor(() => {
+      const resourceLease = harness.admission.acquire();
+      if (!resourceLease) return false;
+      const sessionLease = harness.sessionAdmission.acquire();
+      if (!sessionLease) {
+        resourceLease.release();
+        return false;
+      }
+      sessionLease.release();
+      resourceLease.release();
+      return true;
+    }, 'lease release after legacy ENOENT spawn failure');
+
+    expect(
+      harness.logs
+        .read({ after: 0 })
+        .entries.some((e) => e.text.includes('Child process failure:')),
+    ).toBe(true);
   });
 });

@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import * as os from 'node:os';
 
 import {
   inIpv4Range,
@@ -49,13 +50,19 @@ describe('src/core/ipv4', () => {
     expect(ipv4Number('::FFFF:C0A8:0101')).toBe(0xc0a80101);
   });
 
-  test('ipv4Number rejects leading zeros, out-of-range octets, wrong arity, negatives, and non-mapped IPv6', () => {
+  test('ipv4Number rejects leading zeros, out-of-range octets, wrong arity, negatives, whitespace, and non-mapped IPv6', () => {
     const invalid = [
       '',
       '01.2.3.4',
       '192.168.01.1',
       '00.0.0.0',
       '::ffff:01.2.3.4',
+      '::ffff:',
+      '::ffff:1.2',
+      '::ffff:c0a8',
+      ' 127.0.0.1',
+      '127.0.0.1 ',
+      ' 192.168.1.1 ',
       '256.0.0.1',
       '1.2.3.999',
       '127.0.1',
@@ -111,6 +118,9 @@ describe('src/core/ipv4', () => {
       '10.0.0.0',
       '10.0.0.0/-1',
       'not-an-ip/24',
+      '::ffff:10.0.0.0/8',
+      ' 10.0.0.0/8',
+      '10.0.0.0/8 ',
     ];
     for (const input of invalid) {
       expect(parseIpv4Range(input)).toBeNull();
@@ -166,6 +176,10 @@ describe('src/core/ipv4', () => {
     }
 
     for (const cidr of [
+      // Supernets whose network address sits inside a local range must still be rejected.
+      '10.0.0.0/7',
+      '192.168.0.0/14',
+      '192.168.0.0/13',
       '100.0.0.0/8',
       '172.0.0.0/8',
       '192.0.0.0/8',
@@ -205,6 +219,58 @@ describe('src/core/network', () => {
     );
   });
 
+  test('interfaceChoices classifies utun tailscale vs tunnel and filters IPv6, public, link-local, and undefined entries', () => {
+    const info = (
+      family: 'IPv4' | 'IPv6',
+      address: string,
+      netmask: string,
+    ): os.NetworkInterfaceInfo =>
+      family === 'IPv4'
+        ? {
+            family,
+            address,
+            netmask,
+            mac: '00:00:00:00:00:00',
+            internal: false,
+            cidr: `${address}/24`,
+          }
+        : {
+            family,
+            address,
+            netmask,
+            mac: '00:00:00:00:00:00',
+            internal: false,
+            cidr: `${address}/64`,
+            scopeid: 0,
+          };
+
+    const spy = spyOn(os, 'networkInterfaces').mockReturnValue({
+      lo0: [info('IPv4', '127.0.0.1', '255.0.0.0'), info('IPv6', '::1', 'ffff:ffff::')],
+      en0: [
+        info('IPv4', '192.168.1.25', '255.255.255.0'),
+        info('IPv4', '203.0.113.9', '255.255.255.0'),
+        info('IPv4', '169.254.10.20', '255.255.0.0'),
+        info('IPv6', 'fe80::1', 'ffff:ffff:ffff:ffff::'),
+      ],
+      utun4: [info('IPv4', '100.88.12.3', '255.255.255.255')],
+      utun5: [info('IPv4', '10.8.0.2', '255.255.255.0')],
+      empty0: undefined,
+    });
+
+    try {
+      expect(interfaceChoices()).toEqual([
+        { name: 'lo0', address: '127.0.0.1', netmask: '255.0.0.0', kind: 'loopback' },
+        { name: 'en0', address: '192.168.1.25', netmask: '255.255.255.0', kind: 'lan' },
+        { name: 'utun4', address: '100.88.12.3', netmask: '255.255.255.255', kind: 'tailscale' },
+        { name: 'utun5', address: '10.8.0.2', netmask: '255.255.255.0', kind: 'tunnel' },
+      ]);
+      expect(selectInterface('100.88.12.3').kind).toBe('tailscale');
+      expect(selectInterface('10.8.0.2').kind).toBe('tunnel');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   test('peerAllowed enforces loopback listener policy', () => {
     const loopback: InterfaceChoice = {
       name: 'lo0',
@@ -226,7 +292,7 @@ describe('src/core/network', () => {
     expect(peerAllowed('not-an-ip', loopback)).toBe(false);
   });
 
-  test('peerAllowed enforces LAN netmask and rejects ::1, other subnets, and public IPs even under 0.0.0.0 netmask', () => {
+  test('peerAllowed enforces LAN netmask and rejects ::1, other subnets, malformed interfaces, and public IPs even under 0.0.0.0 netmask', () => {
     const lan: InterfaceChoice = {
       name: 'en0',
       address: '192.168.1.10',
@@ -244,6 +310,14 @@ describe('src/core/network', () => {
     expect(peerAllowed('192.168.2.50', lan)).toBe(false);
     expect(peerAllowed('8.8.8.8', lan)).toBe(false);
     expect(peerAllowed('169.254.169.254', lan)).toBe(false);
+
+    // Empty allowedPeers rejects all non-loopback peers even on the same subnet.
+    expect(peerAllowed('192.168.1.50', lan, [])).toBe(false);
+    expect(peerAllowed('127.0.0.1', lan, [])).toBe(true);
+
+    // Malformed selected.netmask or selected.address fails closed.
+    expect(peerAllowed('192.168.1.50', { ...lan, netmask: 'invalid' })).toBe(false);
+    expect(peerAllowed('192.168.1.50', { ...lan, address: 'invalid' })).toBe(false);
 
     const wideLan: InterfaceChoice = {
       name: 'en0',
@@ -291,6 +365,8 @@ describe('src/core/network', () => {
     expect(validateHostHeader('[::1]:8787', '[::1]', 8787)).toBe(true);
     expect(validateHostHeader('[FE80::AB]:8787', 'fe80::ab', 8787)).toBe(true);
     expect(validateHostHeader('[::1]', '::1', 80)).toBe(true);
+    expect(validateHostHeader('[::1]:80', '::1', 80)).toBe(true);
+    expect(validateHostHeader('[::1]', '::1', 8787)).toBe(false);
 
     expect(validateHostHeader(undefined, '127.0.0.1', 8787)).toBe(false);
     expect(validateHostHeader('', '127.0.0.1', 8787)).toBe(false);

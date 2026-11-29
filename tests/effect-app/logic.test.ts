@@ -6,6 +6,7 @@ import {
   applyOperationSuccess,
   buildCommitPayload,
   computeDerivedState,
+  formatImportNotice,
   initialAppModel,
   planServerApply,
   resolveUpdatesRequest,
@@ -18,13 +19,14 @@ import {
 import {
   createKeyValueRow,
   emptyEditor,
+  type ServerEditorState,
   ServerEditorStateSchema,
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
 import {
   applyGatewayMutation,
   GatewayMutation,
 } from '@mcp-gateway/mainview/effect-settings/services';
-import { translator } from '@mcp-gateway/shared/i18n';
+import { type Locale, translator } from '@mcp-gateway/shared/i18n';
 import type { AppSnapshot, ConfigFile } from '@mcp-gateway/shared/types';
 
 const t = translator('en_US');
@@ -33,6 +35,8 @@ const SECRET_SENTINEL = 'SUPER_SECRET_TOKEN_XYZ_9876543210';
 
 const makeSnapshot = (
   overrides: {
+    configPath?: string;
+    configFormat?: 'json' | 'jsonc';
     configText?: string;
     revision?: string;
     configError?: AppSnapshotRedacted['gateway']['configError'];
@@ -40,12 +44,13 @@ const makeSnapshot = (
     whatsNew?: string | null;
     updatePhase?: AppSnapshotRedacted['update']['phase'];
     updateSupported?: boolean;
+    locale?: Locale;
   } = {},
 ): AppSnapshotRedacted =>
   toRedactedSnapshot({
     gateway: {
-      configPath: '/Users/test/.mcp-gateway/mcp.json',
-      configFormat: 'json',
+      configPath: overrides.configPath ?? '/Users/test/.mcp-gateway/mcp.json',
+      configFormat: overrides.configFormat ?? 'json',
       configText:
         overrides.configText ??
         JSON.stringify({
@@ -76,9 +81,8 @@ const makeSnapshot = (
     whatsNew: overrides.whatsNew ?? null,
     keyReminder: false,
     language: {
-      preference: 'system',
-
-      locale: 'en_US',
+      preference: overrides.locale ?? 'system',
+      locale: overrides.locale ?? 'en_US',
       system: 'en_US',
       available: ['en_US', 'de_DE'],
     },
@@ -86,6 +90,13 @@ const makeSnapshot = (
   } satisfies AppSnapshot);
 
 describe('effect-app logic', () => {
+  it('formats import notices for 0, 1, and multiple imported servers', () => {
+    assert.strictEqual(formatImportNotice(0), 'No new servers found in Claude Desktop or Cursor.');
+    assert.strictEqual(formatImportNotice(1), 'Imported 1 server from Claude Desktop / Cursor.');
+    assert.strictEqual(formatImportNotice(2), 'Imported 2 servers from Claude Desktop / Cursor.');
+    assert.strictEqual(formatImportNotice(5), 'Imported 5 servers from Claude Desktop / Cursor.');
+  });
+
   it('redacts configText, doc.text, and ServerEditor secrets during Schema.encodeSync', () => {
     const snap = makeSnapshot();
     const loaded = applyIncomingSnapshot(initialAppModel(), snap);
@@ -115,12 +126,27 @@ describe('effect-app logic', () => {
     assert.isFalse(encodedEditor.includes('HEADER_SECRET_3333'));
   });
 
-  it('does not clobber doc on incoming snapshot when dirty, editing a server, or editSequence advanced', () => {
-    const snap1 = makeSnapshot({ revision: 'rev-1' });
-    const snap2 = makeSnapshot({ revision: 'rev-2', configText: '{"gateway":{},"mcpServers":{}}' });
+  it('updates doc and locale on incoming snapshot when clean with non-editor modal, and preserves doc when dirty, editing server, or editSequence advanced', () => {
+    const snap1 = makeSnapshot({ revision: 'rev-1', locale: 'en_US' });
+    const snap2 = makeSnapshot({
+      revision: 'rev-2',
+      locale: 'de_DE',
+      configText: '{"gateway":{},"mcpServers":{}}',
+    });
 
     const base = applyIncomingSnapshot(initialAppModel(), snap1);
     assert.strictEqual(base.doc?.revision, 'rev-1');
+
+    // Non-editor modal open (keyMigration / updates) + clean doc updates both doc and locale
+    for (const modal of [{ kind: 'keyMigration' as const }, { kind: 'updates' as const }]) {
+      const updated = applyIncomingSnapshot({ ...base, activeModal: modal }, snap2);
+      assert.strictEqual(updated.locale, 'de_DE');
+      assert.strictEqual(updated.doc?.revision, 'rev-2');
+      assert.strictEqual(updated.doc?.dirty, false);
+      if (updated.doc) {
+        assert.strictEqual(Redacted.value(updated.doc.text), '{"gateway":{},"mcpServers":{}}');
+      }
+    }
 
     // Dirty doc preserved
     const dirtyModel = {
@@ -129,6 +155,7 @@ describe('effect-app logic', () => {
     };
     const afterDirtySnap = applyIncomingSnapshot(dirtyModel, snap2);
     assert.strictEqual(afterDirtySnap.snapshot?.gateway.revision, 'rev-2');
+    assert.strictEqual(afterDirtySnap.locale, 'de_DE');
     assert.isNotNull(afterDirtySnap.doc);
     if (afterDirtySnap.doc) {
       assert.strictEqual(Redacted.value(afterDirtySnap.doc.text), 'dirty-draft');
@@ -149,21 +176,54 @@ describe('effect-app logic', () => {
     assert.strictEqual(afterStaleSnap.doc?.revision, 'rev-1');
   });
 
-  it('preserves concurrent user edits during applyOperationSuccess', () => {
+  it('handles all applyOperationSuccess branches (saved=false, doc=null, submittedText=null, text mismatch, concurrent edit, and reverted edit)', () => {
     const snap1 = makeSnapshot({ revision: 'rev-1' });
-    const snap2 = makeSnapshot({
-      revision: 'rev-2',
-      configText: JSON.stringify({
-        gateway: { host: '127.0.0.1', port: 9000, token: SECRET_SENTINEL },
-        mcpServers: {},
-      }),
+    const snap2Text = JSON.stringify({
+      gateway: { host: '127.0.0.1', port: 9000, token: SECRET_SENTINEL },
+      mcpServers: {},
     });
+    const snap2 = makeSnapshot({ revision: 'rev-2', configText: snap2Text, locale: 'de_DE' });
     const base = applyIncomingSnapshot(initialAppModel(), snap1);
     assert.isNotNull(base.doc);
     if (!base.doc) return;
     const submittedText = base.doc.text;
 
-    // Matching editSequence + text clears dirty and replaces doc
+    // 1. saved=false preserves existing doc untouched while updating snapshot & locale
+    const dirtyBase = {
+      ...base,
+      doc: { text: Redacted.make('unsaved'), revision: 'rev-1', dirty: true },
+    };
+    const notSaved = applyOperationSuccess(dirtyBase, snap2, {
+      saved: false,
+      startedEditSeq: 0,
+      submittedText,
+    });
+    assert.strictEqual(notSaved.doc, dirtyBase.doc);
+    assert.strictEqual(notSaved.snapshot?.gateway.revision, 'rev-2');
+    assert.strictEqual(notSaved.locale, 'de_DE');
+
+    // 2. saved=true with doc=null keeps doc=null
+    const noDoc = applyOperationSuccess(initialAppModel(), snap2, {
+      saved: true,
+      startedEditSeq: 0,
+      submittedText: null,
+    });
+    assert.isNull(noDoc.doc);
+    assert.strictEqual(noDoc.snapshot?.gateway.revision, 'rev-2');
+
+    // 3. saved=true with submittedText=null treats model.doc.text as expected and cleans doc
+    const nullSubmitted = applyOperationSuccess(base, snap2, {
+      saved: true,
+      startedEditSeq: 0,
+      submittedText: null,
+    });
+    assert.strictEqual(nullSubmitted.doc?.dirty, false);
+    assert.strictEqual(nullSubmitted.doc?.revision, 'rev-2');
+    if (nullSubmitted.doc) {
+      assert.strictEqual(Redacted.value(nullSubmitted.doc.text), snap2Text);
+    }
+
+    // 4. Matching editSequence + matching text clears dirty and replaces doc
     const clean = applyOperationSuccess(base, snap2, {
       saved: true,
       startedEditSeq: 0,
@@ -172,7 +232,20 @@ describe('effect-app logic', () => {
     assert.strictEqual(clean.doc?.dirty, false);
     assert.strictEqual(clean.doc?.revision, 'rev-2');
 
-    // Concurrent edit while save was in flight keeps user's draft text and updates revision
+    // 5. editSequence === startedEditSeq BUT text mismatch keeps model.doc.text with updated revision
+    const textMismatch = applyOperationSuccess(base, snap2, {
+      saved: true,
+      startedEditSeq: 0,
+      submittedText: Redacted.make('different-submitted-text'),
+    });
+    assert.isNotNull(textMismatch.doc);
+    if (textMismatch.doc) {
+      assert.strictEqual(Redacted.value(textMismatch.doc.text), Redacted.value(base.doc.text));
+      assert.strictEqual(textMismatch.doc.revision, 'rev-2');
+      assert.isTrue(textMismatch.doc.dirty);
+    }
+
+    // 6. Concurrent edit while save was in flight keeps user's draft text and updates revision
     const concurrent = {
       ...base,
       editSequence: 1,
@@ -189,45 +262,215 @@ describe('effect-app logic', () => {
       assert.strictEqual(preserved.doc.revision, 'rev-2');
       assert.isTrue(preserved.doc.dirty);
     }
+
+    // 7. Concurrent edit reverted back to equal nextSnapshot.gateway.configText clears dirty=false
+    const reverted = {
+      ...base,
+      editSequence: 2,
+      doc: { text: Redacted.make(snap2Text), revision: 'rev-1', dirty: true },
+    };
+    const afterRevert = applyOperationSuccess(reverted, snap2, {
+      saved: true,
+      startedEditSeq: 0,
+      submittedText,
+    });
+    assert.isNotNull(afterRevert.doc);
+    if (afterRevert.doc) {
+      assert.strictEqual(Redacted.value(afterRevert.doc.text), snap2Text);
+      assert.strictEqual(afterRevert.doc.revision, 'rev-2');
+      assert.isFalse(afterRevert.doc.dirty);
+    }
   });
 
-  it('keeps form config open on KeyUnavailable, hides dismissed operationalError, and resolves updates deferral', () => {
+  it('computes derived state across whatsNew missing, competingDialog, updatesTriggerDisabled, dirty configError, filename fallback, and operationalError suppression', () => {
+    const changelog = '## [1.0.0] - 2026-01-01\n\n- Initial release\n';
+
+    // Filename fallback when snapshot is null
+    const emptyDerived = computeDerivedState(initialAppModel(), changelog);
+    assert.strictEqual(emptyDerived.filename, 'mcp.json');
+    assert.isNull(emptyDerived.config);
+    assert.isFalse(emptyDerived.dirty);
+    assert.isFalse(emptyDerived.stale);
+
     const keyUnavailSnap = makeSnapshot({
+      configPath: '/tmp/custom.jsonc',
       configError: { occurrenceId: 'err-1', code: 'KeyUnavailable', message: 'Keychain locked' },
       operationalError: { occurrenceId: 'op-1', code: 'BackendFailure', message: 'Boom' },
       whatsNew: '1.0.0',
     });
     const model = applyIncomingSnapshot(initialAppModel(), keyUnavailSnap);
-    const changelog = '## [1.0.0] - 2026-01-01\n\n- Initial release\n';
     const derived = computeDerivedState(model, changelog);
+    assert.strictEqual(derived.filename, 'custom.jsonc');
     assert.isNotNull(derived.config);
     assert.strictEqual(derived.operationalError?.occurrenceId, 'op-1');
     assert.isTrue(derived.whatsNewPending);
     assert.isTrue(derived.competingDialog);
     assert.isTrue(derived.updatesTriggerDisabled);
 
-    // Requesting updates while whatsNew is open defers opening
-    const deferred = resolveUpdatesRequest({ ...model, updatesRequested: true }, changelog);
-    assert.isNull(deferred.activeModal);
-    assert.isTrue(deferred.updatesRequested);
+    // whatsNew version missing from changelog -> whatsNewPending is false
+    const missingChangelogModel = applyIncomingSnapshot(
+      initialAppModel(),
+      makeSnapshot({ whatsNew: '9.9.9' }),
+    );
+    const missingDerived = computeDerivedState(missingChangelogModel, changelog);
+    assert.isFalse(missingDerived.whatsNewPending);
+    assert.isFalse(missingDerived.competingDialog);
+    assert.isFalse(missingDerived.updatesTriggerDisabled);
 
-    // Closing whatsNew opens the deferred updates modal
-    const opened = resolveUpdatesRequest({ ...deferred, whatsNewClosed: true }, changelog);
-    assert.deepStrictEqual(opened.activeModal, { kind: 'updates' });
-    assert.isFalse(opened.updatesRequested);
+    // competingDialog for serverEditor and keyMigration; updatesTriggerDisabled for busy & updateRestarting
+    const cleanModel = applyIncomingSnapshot(initialAppModel(), makeSnapshot());
+    assert.isTrue(
+      computeDerivedState(
+        { ...cleanModel, activeModal: { kind: 'serverEditor', editor: emptyEditor() } },
+        changelog,
+      ).competingDialog,
+    );
+    assert.isTrue(
+      computeDerivedState({ ...cleanModel, activeModal: { kind: 'keyMigration' } }, changelog)
+        .competingDialog,
+    );
+    assert.isFalse(
+      computeDerivedState({ ...cleanModel, activeModal: { kind: 'updates' } }, changelog)
+        .competingDialog,
+    );
+    assert.isTrue(
+      computeDerivedState({ ...cleanModel, busy: true }, changelog).updatesTriggerDisabled,
+    );
+    const restartingModel = applyIncomingSnapshot(
+      initialAppModel(),
+      makeSnapshot({ updatePhase: 'restarting' }),
+    );
+    assert.isTrue(computeDerivedState(restartingModel, changelog).updatesTriggerDisabled);
+    assert.isTrue(computeDerivedState(restartingModel, changelog).configurationLocked);
 
-    // InvalidConfig hides form config when doc is clean
-    const invalidSnap = makeSnapshot({
-      configError: { occurrenceId: 'err-2', code: 'InvalidConfig', message: 'Bad JSON' },
-    });
-    const invalidDerived = computeDerivedState(
-      applyIncomingSnapshot(initialAppModel(), invalidSnap),
+    // operationalError suppressed by dismissedOpErrorId AND by model.error !== null
+    const dismissedOp = computeDerivedState({ ...model, dismissedOpErrorId: 'op-1' }, changelog);
+    assert.strictEqual(dismissedOp.rawOperationalError?.occurrenceId, 'op-1');
+    assert.isNull(dismissedOp.operationalError);
+
+    const maskedByError = computeDerivedState(
+      { ...model, error: 'Primary error banner' },
       changelog,
     );
-    assert.isNull(invalidDerived.config);
+    assert.strictEqual(maskedByError.rawOperationalError?.occurrenceId, 'op-1');
+    assert.isNull(maskedByError.operationalError);
+
+    // InvalidConfig hides form config when doc is clean, but keeps parsed config when doc is dirty
+    const invalidSnap = makeSnapshot({
+      configText: '{ broken',
+      configError: { occurrenceId: 'err-2', code: 'InvalidConfig', message: 'Bad JSON' },
+    });
+    const invalidCleanModel = applyIncomingSnapshot(initialAppModel(), invalidSnap);
+    assert.isNull(computeDerivedState(invalidCleanModel, changelog).config);
+
+    const validDraftText = JSON.stringify({
+      gateway: { host: '127.0.0.1', port: 8787, token: SECRET_SENTINEL },
+      mcpServers: { draftSrv: { command: 'node' } },
+    });
+    const invalidDirtyModel = {
+      ...invalidCleanModel,
+      doc: { text: Redacted.make(validDraftText), revision: 'rev-1', dirty: true },
+    };
+    const invalidDirtyDerived = computeDerivedState(invalidDirtyModel, changelog);
+    assert.isNotNull(invalidDirtyDerived.config);
+    assert.isTrue(invalidDirtyDerived.existingNames.has('draftSrv'));
   });
 
-  it('validates and plans server edits cleanly', () => {
+  it('resolves updates requests across restarting, unsupported, already-open, and competing-modal deferral cases', () => {
+    const changelog = '## [1.0.0] - 2026-01-01\n\n- Initial release\n';
+
+    // 1. !updatesRequested or !updateState returns identical model reference
+    const noSnap = initialAppModel();
+    assert.strictEqual(resolveUpdatesRequest(noSnap, changelog), noSnap);
+    const reqNoSnap = { ...noSnap, updatesRequested: true };
+    assert.strictEqual(resolveUpdatesRequest(reqNoSnap, changelog), reqNoSnap);
+
+    const idleModel = applyIncomingSnapshot(initialAppModel(), makeSnapshot());
+    assert.strictEqual(resolveUpdatesRequest(idleModel, changelog), idleModel);
+
+    // 2. updateRestarting: identity when no updates modal and !updatesRequested
+    const restartingBase = applyIncomingSnapshot(
+      initialAppModel(),
+      makeSnapshot({ updatePhase: 'restarting' }),
+    );
+    assert.strictEqual(resolveUpdatesRequest(restartingBase, changelog), restartingBase);
+
+    // updateRestarting preserves non-updates modal (serverEditor / keyMigration) while clearing updatesRequested
+    const restartingWithEditor = {
+      ...restartingBase,
+      activeModal: { kind: 'serverEditor' as const, editor: emptyEditor() },
+      updatesRequested: true,
+    };
+    const resEditor = resolveUpdatesRequest(restartingWithEditor, changelog);
+    assert.strictEqual(resEditor.activeModal?.kind, 'serverEditor');
+    assert.isFalse(resEditor.updatesRequested);
+
+    // updateRestarting closes updates modal
+    const restartingWithUpdates = {
+      ...restartingBase,
+      activeModal: { kind: 'updates' as const },
+      updatesRequested: true,
+    };
+    const resClosed = resolveUpdatesRequest(restartingWithUpdates, changelog);
+    assert.isNull(resClosed.activeModal);
+    assert.isFalse(resClosed.updatesRequested);
+
+    // 3. !updateState.supported closes updates modal and clears updatesRequested
+    const unsupportedModel = {
+      ...applyIncomingSnapshot(initialAppModel(), makeSnapshot({ updateSupported: false })),
+      activeModal: { kind: 'updates' as const },
+      updatesRequested: true,
+    };
+    const resUnsup = resolveUpdatesRequest(unsupportedModel, changelog);
+    assert.isNull(resUnsup.activeModal);
+    assert.isFalse(resUnsup.updatesRequested);
+
+    // 4. updatesOpen && updatesRequested clears updatesRequested and keeps updates modal open
+    const alreadyOpen = {
+      ...idleModel,
+      activeModal: { kind: 'updates' as const },
+      updatesRequested: true,
+    };
+    const resAlreadyOpen = resolveUpdatesRequest(alreadyOpen, changelog);
+    assert.deepStrictEqual(resAlreadyOpen.activeModal, { kind: 'updates' });
+    assert.isFalse(resAlreadyOpen.updatesRequested);
+
+    // 5. Deferral for busy, serverEditor, keyMigration, and whatsNew
+    const deferredCases = [
+      { ...idleModel, busy: true, updatesRequested: true },
+      {
+        ...idleModel,
+        activeModal: { kind: 'serverEditor' as const, editor: emptyEditor() },
+        updatesRequested: true,
+      },
+      {
+        ...idleModel,
+        activeModal: { kind: 'keyMigration' as const },
+        updatesRequested: true,
+      },
+      {
+        ...applyIncomingSnapshot(initialAppModel(), makeSnapshot({ whatsNew: '1.0.0' })),
+        updatesRequested: true,
+      },
+    ];
+    for (const candidate of deferredCases) {
+      const resolved = resolveUpdatesRequest(candidate, changelog);
+      assert.strictEqual(resolved, candidate);
+      assert.isTrue(resolved.updatesRequested);
+    }
+
+    // Closing whatsNew promotes the deferred updates request
+    const whatsNewDeferred = deferredCases[3];
+    assert.isDefined(whatsNewDeferred);
+    const promoted = resolveUpdatesRequest(
+      { ...whatsNewDeferred, whatsNewClosed: true },
+      changelog,
+    );
+    assert.deepStrictEqual(promoted.activeModal, { kind: 'updates' });
+    assert.isFalse(promoted.updatesRequested);
+  });
+
+  it('validates and plans server edits cleanly across all fields and failure modes', () => {
     const config: ConfigFile = {
       gateway: { host: '127.0.0.1', port: 8787, token: SECRET_SENTINEL },
       mcpServers: {
@@ -250,6 +493,115 @@ describe('effect-app logic', () => {
     assert.isFalse(emptyCustomKey.ok);
     if (!emptyCustomKey.ok) assert.strictEqual(emptyCustomKey.error, t('app.serverKeyEmpty'));
 
+    // Invalid args (non-array and non-string element)
+    const nonArrayArgs = planServerApply(
+      { ...emptyEditor(), name: 'ok', command: 'node', args: 'bad' as unknown as string[] },
+      config,
+      t,
+    );
+    assert.isFalse(nonArrayArgs.ok);
+    if (!nonArrayArgs.ok) assert.strictEqual(nonArrayArgs.error, t('app.argumentsInvalid'));
+
+    const nonStringArg = planServerApply(
+      { ...emptyEditor(), name: 'ok', command: 'node', args: ['a', 42 as unknown as string] },
+      config,
+      t,
+    );
+    assert.isFalse(nonStringArg.ok);
+    if (!nonStringArg.ok) assert.strictEqual(nonStringArg.error, t('app.argumentsInvalid'));
+
+    // Invalid env (duplicate key and orphan value)
+    const badEnv = planServerApply(
+      {
+        ...emptyEditor(),
+        name: 'ok',
+        command: 'node',
+        env: [createKeyValueRow('  ', 'orphan')],
+      },
+      config,
+      t,
+    );
+    assert.isFalse(badEnv.ok);
+    if (!badEnv.ok) assert.strictEqual(badEnv.error, t('app.environmentInvalid'));
+
+    // Non-Error thrown during args/env processing falls back to serverFieldsInvalid
+    const throwingEditor = { ...emptyEditor(), name: 'ok', command: 'node' } as ServerEditorState;
+    Object.defineProperty(throwingEditor, 'env', {
+      get() {
+        throw 'non-error-env-failure';
+      },
+    });
+    const nonErrorEnv = planServerApply(throwingEditor, config, t);
+    assert.isFalse(nonErrorEnv.ok);
+    if (!nonErrorEnv.ok) assert.strictEqual(nonErrorEnv.error, t('app.serverFieldsInvalid'));
+
+    // Add new server with trimmed name, custom token, tokenRef, cwd, legacyProtocol=true, disabled=true
+    const addNew = planServerApply(
+      {
+        ...emptyEditor(),
+        original: null,
+        name: '  notes  ',
+        command: '/usr/bin/notes',
+        args: ['--serve'],
+        env: [createKeyValueRow('MODE', 'read')],
+        cwd: '/tmp/notes',
+        disabled: true,
+        legacyProtocol: true,
+        token: Redacted.make('custom-server-token'),
+        tokenRef: 'server:notes',
+      },
+      config,
+      t,
+    );
+    assert.isTrue(addNew.ok);
+    if (addNew.ok) {
+      assert.isUndefined(addNew.rename);
+      assert.deepStrictEqual(addNew.nextConfig.mcpServers.notes, {
+        command: '/usr/bin/notes',
+        args: ['--serve'],
+        env: { MODE: 'read' },
+        cwd: '/tmp/notes',
+        disabled: true,
+        legacyProtocol: true,
+        token: 'custom-server-token',
+        tokenRef: 'server:notes',
+      });
+    }
+
+    // Same-name edit with whitespace trimming, token=null, empty cwd, legacyProtocol=false
+    const sameNameEdit = planServerApply(
+      {
+        ...emptyEditor(),
+        original: 'bear',
+        name: '  bear  ',
+        command: '/usr/bin/bear-new',
+        args: [],
+        env: [],
+        cwd: '',
+        disabled: false,
+        legacyProtocol: false,
+        token: null,
+        tokenRef: null,
+      },
+      config,
+      t,
+    );
+    assert.isTrue(sameNameEdit.ok);
+    if (sameNameEdit.ok) {
+      assert.isUndefined(sameNameEdit.rename);
+      assert.deepStrictEqual(sameNameEdit.nextConfig.mcpServers.bear, {
+        command: '/usr/bin/bear-new',
+        args: [],
+        env: {},
+        cwd: undefined,
+        disabled: false,
+        legacyProtocol: undefined,
+        token: undefined,
+        tokenRef: undefined,
+      });
+    }
+
+    // Rename edit
     const validRename = planServerApply(
       {
         ...emptyEditor(),
@@ -271,13 +623,75 @@ describe('effect-app logic', () => {
     }
   });
 
-  it('returns { ok: false, error } from buildCommitPayload instead of throwing on invalid on-disk JSON or missing rename source', () => {
+  it('handles buildCommitPayload for doc=null, snapshot=null, jsonc, valid rename, errors, and non-Error throws', () => {
     const validDraftConfig: ConfigFile = {
       gateway: { host: '127.0.0.1', port: 8787, token: SECRET_SENTINEL },
       mcpServers: {
         draftOnly: { command: '/usr/bin/draft' },
       },
     };
+
+    // doc === null -> null
+    assert.isNull(buildCommitPayload(initialAppModel(), validDraftConfig));
+
+    // snapshot === null with non-null doc -> uses model.doc.text & model.doc.revision
+    const docOnlyModel = {
+      ...initialAppModel(),
+      doc: {
+        text: Redacted.make(JSON.stringify(validDraftConfig)),
+        revision: 'doc-rev-9',
+        dirty: false,
+      },
+    };
+    const docOnlyResult = buildCommitPayload(docOnlyModel, {
+      ...validDraftConfig,
+      gateway: { ...validDraftConfig.gateway, port: 9123 },
+    });
+    assert.isTrue(docOnlyResult?.ok);
+    if (docOnlyResult?.ok) {
+      assert.strictEqual(docOnlyResult.expectedRevision, 'doc-rev-9');
+      assert.strictEqual(
+        (JSON.parse(Redacted.value(docOnlyResult.text)) as ConfigFile).gateway.port,
+        9123,
+      );
+    }
+
+    // jsonc format with valid rename preserves comments
+    const jsoncText = `{
+  // keep this comment
+  "gateway": { "host": "127.0.0.1", "port": 8787, "token": "${SECRET_SENTINEL}" },
+  "mcpServers": {
+    "bear": { "command": "/usr/bin/bear" }
+  }
+}`;
+    const jsoncSnap = makeSnapshot({ configFormat: 'jsonc', configText: jsoncText });
+    const jsoncModel = applyIncomingSnapshot(initialAppModel(), jsoncSnap);
+    const renameOk = buildCommitPayload(
+      jsoncModel,
+      {
+        gateway: { host: '127.0.0.1', port: 8787, token: SECRET_SENTINEL },
+        mcpServers: { 'bear-renamed': { command: '/usr/bin/bear' } },
+      },
+      { from: 'bear', to: 'bear-renamed' },
+    );
+    assert.isTrue(renameOk?.ok);
+    if (renameOk?.ok) {
+      const text = Redacted.value(renameOk.text);
+      assert.isTrue(text.includes('// keep this comment'));
+      assert.isTrue(text.includes('"bear-renamed"'));
+      assert.isFalse(text.includes('"bear"'));
+    }
+
+    // Non-Error throw is stringified cleanly
+    const throwingConfig = { ...validDraftConfig };
+    Object.defineProperty(throwingConfig, 'mcpServers', {
+      enumerable: true,
+      get() {
+        throw 'string-failure-payload';
+      },
+    });
+    const nonErrResult = buildCommitPayload(docOnlyModel, throwingConfig);
+    assert.deepStrictEqual(nonErrResult, { ok: false, error: 'string-failure-payload' });
 
     // Case 1: Invalid JSON syntax on disk while doc holds a valid unsaved draft
     const invalidDiskSnap = makeSnapshot({

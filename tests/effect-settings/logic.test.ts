@@ -59,9 +59,10 @@ describe('effect-settings pure logic', () => {
     });
   });
 
-  it('computes field patches and skips unchanged, invalid, or locked inputs', () => {
+  it('computes field patches and skips unchanged, invalid, null-saved, or locked inputs', () => {
     assert.strictEqual(computeHostPatch('127.0.0.1', saved, false), null);
     assert.strictEqual(computeHostPatch('192.168.1.25', saved, true), null);
+    assert.strictEqual(computeHostPatch('192.168.1.25', null, false), null);
     assert.strictEqual(computeHostPatch('192.168.1.25', saved, false), '192.168.1.25');
 
     assert.strictEqual(computePortPatch('8787', saved, false), null);
@@ -69,24 +70,47 @@ describe('effect-settings pure logic', () => {
     assert.strictEqual(computePortPatch('', saved, false), 0);
     assert.strictEqual(computePortPatch('9090', saved, false), 9090);
     assert.strictEqual(computePortPatch('9090', saved, true), null);
+    assert.strictEqual(computePortPatch('9090', null, false), null);
 
     assert.strictEqual(computePeersPatch('192.168.1.0/24', saved, false), null);
+    assert.strictEqual(computePeersPatch('10.0.0.0/24', saved, true), null);
+    assert.strictEqual(computePeersPatch('10.0.0.0/24', null, false), null);
     assert.deepStrictEqual(computePeersPatch(', ,', saved, false), { allowedPeers: [] });
     assert.deepStrictEqual(computePeersPatch('   ', saved, false), { allowedPeers: null });
 
     assert.strictEqual(computeTokenPatch('a'.repeat(64), saved, false), null);
     assert.strictEqual(computeTokenPatch('new-token', saved, false), 'new-token');
     assert.strictEqual(computeTokenPatch('new-token', saved, true), null);
+    assert.strictEqual(computeTokenPatch('new-token', null, false), null);
+
+    const savedWithNullToken: SavedGatewaySnapshot = { ...saved, token: null };
+    assert.strictEqual(computeTokenPatch('', savedWithNullToken, false), null);
+    assert.strictEqual(computeTokenPatch('fresh-token', savedWithNullToken, false), 'fresh-token');
   });
 
-  it('applies GatewayMutation variants with exact undefined omission semantics', () => {
+  it('applies all GatewayMutation variants with exact undefined omission and array copy semantics', () => {
     const base = {
       host: '127.0.0.1',
       port: 8787,
       tokenRef: 'gateway:default',
       allowedPeers: ['192.168.1.0/24'],
+      launchAtLogin: false,
+      autoStart: false,
       keepAwake: true,
     };
+
+    assert.strictEqual(
+      applyGatewayMutation(base, GatewayMutation.SetLaunchAtLogin({ value: true })).launchAtLogin,
+      true,
+    );
+    assert.strictEqual(
+      applyGatewayMutation(base, GatewayMutation.SetLaunchAtLogin({ value: false })).launchAtLogin,
+      false,
+    );
+    assert.strictEqual(
+      applyGatewayMutation(base, GatewayMutation.SetAutoStart({ value: true })).autoStart,
+      true,
+    );
     assert.strictEqual(
       applyGatewayMutation(base, GatewayMutation.SetKeepAwake({ value: false })).keepAwake,
       undefined,
@@ -94,6 +118,14 @@ describe('effect-settings pure logic', () => {
     assert.strictEqual(
       applyGatewayMutation(base, GatewayMutation.SetKeepAwake({ value: true })).keepAwake,
       true,
+    );
+    assert.strictEqual(
+      applyGatewayMutation(base, GatewayMutation.SetHost({ host: '192.168.1.25' })).host,
+      '192.168.1.25',
+    );
+    assert.strictEqual(
+      applyGatewayMutation(base, GatewayMutation.SetPort({ port: 9090 })).port,
+      9090,
     );
     assert.strictEqual(
       applyGatewayMutation(base, GatewayMutation.SetAllowedPeers({ allowedPeers: null }))
@@ -105,6 +137,24 @@ describe('effect-settings pure logic', () => {
         .allowedPeers,
       [],
     );
+
+    const inputPeers = ['10.0.0.0/24', '100.64.0.0/10'];
+    const withPeers = applyGatewayMutation(
+      base,
+      GatewayMutation.SetAllowedPeers({ allowedPeers: inputPeers }),
+    );
+    assert.deepStrictEqual(withPeers.allowedPeers, ['10.0.0.0/24', '100.64.0.0/10']);
+    assert.notStrictEqual(withPeers.allowedPeers, inputPeers);
+    inputPeers.push('172.16.0.0/12');
+    assert.deepStrictEqual(withPeers.allowedPeers, ['10.0.0.0/24', '100.64.0.0/10']);
+
+    const withToken = applyGatewayMutation(
+      base,
+      GatewayMutation.SetToken({ token: Redacted.make('e'.repeat(64)) }),
+    );
+    assert.strictEqual(withToken.token, 'e'.repeat(64));
+    assert.strictEqual(withToken.tokenRef, 'gateway:default');
+
     const replaced = applyGatewayMutation(
       base,
       GatewayMutation.ReplaceTokenWithLiteral({ token: Redacted.make('f'.repeat(64)) }),

@@ -1,10 +1,10 @@
 import { HtmlLocator, HtmlPlay } from '@effect/ui/html/testing';
 import { Locator, TestHost } from '@effect/ui/testing';
 import { assert, describe, it } from '@effect/vitest';
-import { Effect, Layer } from 'effect';
+import { Deferred, Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
 
-import { GatewayRpc } from '@mcp-gateway/mainview/effect-app/services';
+import { GatewayRpc, type RpcOutcome } from '@mcp-gateway/mainview/effect-app/services';
 import {
   OverviewCommandLayers,
   OverviewEvent,
@@ -14,6 +14,15 @@ import {
 import { translator } from '@mcp-gateway/shared/i18n';
 
 const t = translator('en_US');
+
+const bearServer: (typeof OverviewProps.Type.servers)[number] = {
+  name: 'bear',
+  target: '/Applications/Bear.app/Contents/MacOS/bearcli mcp-server',
+  disabled: false,
+  status: 'mounted',
+  hasLive: true,
+  liveError: null,
+};
 
 const baseProps: typeof OverviewProps.Type = {
   locale: 'en_US',
@@ -28,17 +37,11 @@ const baseProps: typeof OverviewProps.Type = {
   error: null,
   operationalError: null,
   keyReminder: false,
-  servers: [
-    {
-      name: 'bear',
-      target: '/Applications/Bear.app/Contents/MacOS/bearcli mcp-server',
-      disabled: false,
-      status: 'mounted',
-      hasLive: true,
-      liveError: null,
-    },
-  ],
+  servers: [bearServer],
 };
+
+const hasClass = (node: Locator.Node, token: string): boolean =>
+  (node.attrs?.class ?? '').split(/\s+/).includes(token);
 
 describe('OverviewView Play tests', () => {
   it.effect(
@@ -167,4 +170,362 @@ describe('OverviewView Play tests', () => {
       yield* keySetupPlay.expect(Locator.text(t('overview.repairTitle'))).toBeAbsent();
     }).pipe(Effect.provide(env));
   });
+
+  it.effect(
+    'maps TestServer.layer and CopyClientConfig.layer failure outcomes and renders testing/failed/cancelled badges',
+    () => {
+      type TestRes = RpcOutcome<{ readonly protocolVersion: string }>;
+      type CopyRes = RpcOutcome<null>;
+      let pendingDeferred: Deferred.Deferred<TestRes> | null = null;
+      const testQueue: TestRes[] = [];
+      const copyQueue: CopyRes[] = [
+        {
+          ok: false,
+          error: { kind: 'rpc', code: 'ClipboardError', message: 'clipboard busy' },
+        },
+        {
+          ok: false,
+          error: { kind: 'bridge', code: 'BridgeError', message: 'IPC disconnected' },
+        },
+      ];
+
+      const rpcLayer = GatewayRpc.test({
+        testServer: () =>
+          Effect.suspend(() => {
+            if (pendingDeferred) {
+              const deferred = pendingDeferred;
+              pendingDeferred = null;
+              return Deferred.await(deferred);
+            }
+            return Effect.succeed(
+              testQueue.shift() ?? { ok: true as const, value: { protocolVersion: '2025-11-25' } },
+            );
+          }),
+        copyClientConfig: () =>
+          Effect.sync(() => copyQueue.shift() ?? { ok: true as const, value: null }),
+      });
+
+      const env = Layer.mergeAll(
+        TestHost.layer(),
+        OverviewCommandLayers.pipe(Layer.provide(rpcLayer)),
+      );
+
+      return Effect.gen(function* () {
+        const twoServersProps: typeof OverviewProps.Type = {
+          ...baseProps,
+          servers: [
+            bearServer,
+            {
+              name: 'notes',
+              target: 'npx notes-mcp',
+              disabled: false,
+              status: 'mounted',
+              hasLive: true,
+              liveError: null,
+            },
+          ],
+        };
+
+        const deferred = yield* Deferred.make<TestRes>();
+        pendingDeferred = deferred;
+
+        const play = yield* HtmlPlay.make(OverviewView, twoServersProps);
+        const bearTestBtn = HtmlLocator.role('button', {
+          name: t('overview.testConnectionFor', { name: 'bear' }),
+        });
+        const notesTestBtn = HtmlLocator.role('button', {
+          name: t('overview.testConnectionFor', { name: 'notes' }),
+        });
+
+        // 1. Testing state renders loader badge and marks the other server as testBusy.
+        yield* play.click(bearTestBtn);
+        const testingStatus = play.root.get(HtmlLocator.role('status'));
+        assert.strictEqual(testingStatus.attrs?.title, t('overview.testing'));
+        assert.isTrue(hasClass(testingStatus, 'text-mac-label-secondary'));
+        const testingSrOnly = Locator.get(testingStatus, Locator.attr('class', 'sr-only'));
+        assert.strictEqual(Locator.textOf(testingSrOnly), t('overview.testing'));
+        const testingSvg = Locator.get(testingStatus, Locator.tag('svg'));
+        assert.isTrue(hasClass(testingSvg, 'motion-safe:animate-spin'));
+
+        // While bear is testing, notes test button is blocked with overview.testBusy.
+        yield* play.expect(notesTestBtn).toHaveAttribute('disabled');
+        yield* play.expect(notesTestBtn).toHaveAttribute('aria-describedby', 'test-reason-notes');
+        yield* play.expect(notesTestBtn).toHaveAttribute('title', t('overview.testBusy'));
+        assert.strictEqual(
+          Locator.textOf(play.root.get(Locator.attr('id', 'test-reason-notes'))),
+          t('overview.testBusy'),
+        );
+
+        // Resolve as bridge error -> Unavailable -> failed badge with testUnavailable (red x).
+        yield* Deferred.succeed(deferred, {
+          ok: false,
+          error: { kind: 'bridge', code: 'BridgeError', message: 'IPC dropped' },
+        });
+        yield* TestHost.settle;
+
+        const unavailableStatus = play.root.get(HtmlLocator.role('status'));
+        assert.strictEqual(unavailableStatus.attrs?.title, t('overview.testUnavailable'));
+        assert.isTrue(hasClass(unavailableStatus, 'text-mac-red-ink'));
+        assert.strictEqual(
+          Locator.textOf(Locator.get(unavailableStatus, Locator.attr('class', 'sr-only'))),
+          t('overview.testUnavailable'),
+        );
+        assert.strictEqual(Locator.all(unavailableStatus, Locator.tag('path')).length, 2);
+
+        // 2. RPC Cancelled error -> Cancelled badge (secondary x).
+        testQueue.push({
+          ok: false,
+          error: { kind: 'rpc', code: 'Cancelled', message: 'Test cancelled by stop' },
+        });
+        yield* play.click(bearTestBtn);
+        const cancelledStatus = play.root.get(HtmlLocator.role('status'));
+        assert.strictEqual(cancelledStatus.attrs?.title, 'Test cancelled by stop');
+        assert.isTrue(hasClass(cancelledStatus, 'text-mac-label-secondary'));
+        assert.strictEqual(
+          Locator.textOf(Locator.get(cancelledStatus, Locator.attr('class', 'sr-only'))),
+          'Test cancelled by stop',
+        );
+        assert.strictEqual(Locator.all(cancelledStatus, Locator.tag('path')).length, 2);
+
+        // 3. Other RPC error -> Failed badge (red x).
+        testQueue.push({
+          ok: false,
+          error: { kind: 'rpc', code: 'UpstreamError', message: 'Handshake refused' },
+        });
+        yield* play.click(bearTestBtn);
+        const failedStatus = play.root.get(HtmlLocator.role('status'));
+        assert.strictEqual(failedStatus.attrs?.title, 'Handshake refused');
+        assert.isTrue(hasClass(failedStatus, 'text-mac-red-ink'));
+        assert.strictEqual(
+          Locator.textOf(Locator.get(failedStatus, Locator.attr('class', 'sr-only'))),
+          'Handshake refused',
+        );
+
+        // 4. CopyClientConfig.layer error mapping: RPC error formats code+message; bridge error falls back to nativeFailed.
+        const copyButtons = play.root.all(
+          HtmlLocator.role('button', { name: t('overview.copyClientConfig') }),
+        );
+        assert.strictEqual(copyButtons.length, 2);
+        const firstCopyButton = copyButtons[0];
+        if (!firstCopyButton) {
+          assert.fail('expected first copy button');
+        }
+        Locator.fire(firstCopyButton, 'click');
+        yield* TestHost.settle;
+        Locator.fire(firstCopyButton, 'click');
+        yield* TestHost.settle;
+
+        assert.deepStrictEqual(play.root.emitted, [
+          OverviewEvent.ReportedError({ message: 'ClipboardError: clipboard busy' }),
+          OverviewEvent.ReportedError({ message: t('operations.nativeFailed') }),
+        ]);
+      }).pipe(Effect.provide(env));
+    },
+  );
+
+  it.effect(
+    'clears outdated test badge via live clear-outdated-test subscription when running or server status changes',
+    () => {
+      const rpcLayer = GatewayRpc.test({
+        testServer: () =>
+          Effect.succeed({ ok: true as const, value: { protocolVersion: '2025-11-25' } }),
+      });
+
+      const env = Layer.mergeAll(
+        TestHost.layer(),
+        OverviewCommandLayers.pipe(Layer.provide(rpcLayer)),
+      );
+
+      return Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(OverviewView, baseProps);
+        const testBtn = HtmlLocator.role('button', {
+          name: t('overview.testConnectionFor', { name: 'bear' }),
+        });
+
+        // Pass test -> badge rendered.
+        yield* play.click(testBtn);
+        yield* play
+          .expect(Locator.text(t('overview.testPassed', { version: '2025-11-25' })))
+          .toExist();
+
+        // Stopping gateway triggers subscription and clears outdated result.
+        play.root.setProps({ ...baseProps, running: false });
+        yield* TestHost.settle;
+        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+
+        // Restarting gateway does not resurrect cleared test result.
+        play.root.setProps({ ...baseProps, running: true });
+        yield* TestHost.settle;
+        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+
+        // Run test again, then change server status from mounted -> error.
+        yield* play.click(testBtn);
+        yield* play
+          .expect(Locator.text(t('overview.testPassed', { version: '2025-11-25' })))
+          .toExist();
+
+        play.root.setProps({
+          ...baseProps,
+          servers: [{ ...bearServer, status: 'error', liveError: 'Crashed' }],
+        });
+        yield* TestHost.settle;
+        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+
+        // Returning to mounted does not resurrect cleared test result.
+        play.root.setProps(baseProps);
+        yield* TestHost.settle;
+        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+      }).pipe(Effect.provide(env));
+    },
+  );
+
+  it.effect(
+    'renders error server row styling, liveError, blocked test button reasons, disabled controls, and header omissions',
+    () => {
+      const env = Layer.mergeAll(
+        TestHost.layer(),
+        OverviewCommandLayers.pipe(Layer.provide(GatewayRpc.test())),
+      );
+
+      return Effect.gen(function* () {
+        // Error server row styling, LED error, inline liveError, !hasLive copy disabled, notMounted test reason.
+        const errorPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          servers: [
+            {
+              name: 'broken',
+              target: 'node broken.js',
+              disabled: false,
+              status: 'error',
+              hasLive: false,
+              liveError: 'Process exited with code 1',
+            },
+          ],
+        });
+
+        const article = errorPlay.root.get(Locator.tag('article'));
+        assert.isTrue(hasClass(article, 'bg-mac-red/5'));
+
+        const led = Locator.get(article, Locator.attr('title', t('overview.status.error')));
+        assert.isTrue(hasClass(led, 'led'));
+        assert.isTrue(hasClass(led, 'error'));
+
+        yield* errorPlay.expect(Locator.text('Process exited with code 1')).toExist();
+
+        const brokenTestBtn = HtmlLocator.role('button', {
+          name: t('overview.testConnectionFor', { name: 'broken' }),
+        });
+        yield* errorPlay.expect(brokenTestBtn).toHaveAttribute('disabled');
+        yield* errorPlay
+          .expect(brokenTestBtn)
+          .toHaveAttribute('aria-describedby', 'test-reason-broken');
+        yield* errorPlay
+          .expect(brokenTestBtn)
+          .toHaveAttribute('title', t('overview.testNotMounted'));
+        assert.strictEqual(
+          Locator.textOf(errorPlay.root.get(Locator.attr('id', 'test-reason-broken'))),
+          t('overview.testNotMounted'),
+        );
+
+        // Copy button disabled when !server.hasLive.
+        yield* errorPlay
+          .expect(HtmlLocator.role('button', { name: t('overview.copyClientConfig') }))
+          .toHaveAttribute('disabled');
+
+        // Blocked states: dirty (disables copy button & switch, test reason saveFirst).
+        const dirtyPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          dirty: true,
+        });
+        const dirtyTestBtn = HtmlLocator.role('button', {
+          name: t('overview.testConnectionFor', { name: 'bear' }),
+        });
+        yield* dirtyPlay.expect(dirtyTestBtn).toHaveAttribute('disabled');
+        yield* dirtyPlay
+          .expect(dirtyTestBtn)
+          .toHaveAttribute('aria-describedby', 'test-reason-bear');
+        yield* dirtyPlay.expect(dirtyTestBtn).toHaveAttribute('title', t('toggle.saveFirst'));
+        assert.strictEqual(
+          Locator.textOf(dirtyPlay.root.get(Locator.attr('id', 'test-reason-bear'))),
+          t('toggle.saveFirst'),
+        );
+        yield* dirtyPlay
+          .expect(HtmlLocator.role('button', { name: t('overview.copyClientConfig') }))
+          .toHaveAttribute('disabled');
+
+        // Blocked state: hasConfigError (disables switch and sets test reason repairFirst).
+        const cfgErrPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          hasConfigError: true,
+        });
+        const cfgErrTestBtn = HtmlLocator.role('button', {
+          name: t('overview.testConnectionFor', { name: 'bear' }),
+        });
+        yield* cfgErrPlay.expect(cfgErrTestBtn).toHaveAttribute('disabled');
+        yield* cfgErrPlay
+          .expect(cfgErrTestBtn)
+          .toHaveAttribute('aria-describedby', 'test-reason-bear');
+        yield* cfgErrPlay.expect(cfgErrTestBtn).toHaveAttribute('title', t('toggle.repairFirst'));
+        assert.strictEqual(
+          Locator.textOf(cfgErrPlay.root.get(Locator.attr('id', 'test-reason-bear'))),
+          t('toggle.repairFirst'),
+        );
+        const cfgErrSwitch = cfgErrPlay.root.get(
+          HtmlLocator.role('switch', { name: t('overview.stop') }),
+        );
+        assert.isTrue(
+          cfgErrSwitch.attrs?.disabled !== undefined ||
+            cfgErrSwitch.attrs?.['aria-disabled'] === 'true',
+        );
+
+        // Blocked state: !running (test reason overview.testStartGateway).
+        const stoppedPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: false,
+        });
+        const stoppedTestBtn = HtmlLocator.role('button', {
+          name: t('overview.testConnectionFor', { name: 'bear' }),
+        });
+        yield* stoppedPlay.expect(stoppedTestBtn).toHaveAttribute('disabled');
+        yield* stoppedPlay
+          .expect(stoppedTestBtn)
+          .toHaveAttribute('aria-describedby', 'test-reason-bear');
+        yield* stoppedPlay
+          .expect(stoppedTestBtn)
+          .toHaveAttribute('title', t('overview.testStartGateway'));
+        assert.strictEqual(
+          Locator.textOf(stoppedPlay.root.get(Locator.attr('id', 'test-reason-bear'))),
+          t('overview.testStartGateway'),
+        );
+
+        // Locked state omits aria-describedby and sr-only reason even when otherwise blocked.
+        const lockedPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          configurationLocked: true,
+          running: false,
+        });
+        const lockedTestBtn = lockedPlay.root.get(
+          HtmlLocator.role('button', {
+            name: t('overview.testConnectionFor', { name: 'bear' }),
+          }),
+        );
+        assert.isDefined(lockedTestBtn.attrs?.disabled);
+        assert.isUndefined(lockedTestBtn.attrs?.['aria-describedby']);
+        assert.strictEqual(lockedTestBtn.attrs?.title, t('overview.testConnection'));
+        yield* lockedPlay.expect(Locator.attr('id', 'test-reason-bear')).toBeAbsent();
+
+        // Header omits server count badge when hasConfig: false and omits listenerAddress when null.
+        const headerPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          hasConfig: false,
+          listenerAddress: null,
+          servers: [],
+        });
+        const heading = headerPlay.root.get(Locator.attr('id', 'servers-heading'));
+        assert.strictEqual(Locator.textOf(heading).trim(), t('overview.servers'));
+        assert.strictEqual(Locator.all(heading, Locator.tag('span')).length, 0);
+        yield* headerPlay.expect(Locator.text('127.0.0.1:8787')).toBeAbsent();
+      }).pipe(Effect.provide(env));
+    },
+  );
 });

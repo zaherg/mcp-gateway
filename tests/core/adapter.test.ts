@@ -1,16 +1,26 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   backendSummary,
   closeMount,
+  createMount,
   type GatewayMount,
   MODERN_VERSION,
 } from '@mcp-gateway/core/adapter';
 import { GatewayError } from '@mcp-gateway/core/errors';
-import { BACKEND_CAPACITY_ERROR, BackendCalls, ResourceAdmission } from '@mcp-gateway/core/limits';
+import {
+  BACKEND_CAPACITY_ERROR,
+  BackendCalls,
+  MAX_BACKEND_MESSAGE_BYTES,
+  ResourceAdmission,
+} from '@mcp-gateway/core/limits';
+import { LogBuffer } from '@mcp-gateway/core/logs';
+import type { GatewayRequest } from '@mcp-gateway/core/sessions';
 import type { StdioServerConfig } from '@mcp-gateway/shared/types';
 import {
   createMountHarness,
@@ -49,6 +59,12 @@ process.stdin.on('data', (chunk) => {
       });
     } else if (msg.method === 'ping') {
       write({ jsonrpc: '2.0', id: msg.id, result: {} });
+    } else if (msg.method === 'prompts/get') {
+      write({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { description: 'ok', messages: [{ role: 'user', content: { type: 'text', text: msg.params?.name ?? '' } }] },
+      });
     } else if (msg.method === 'tools/list') {
       const cursor = msg.params?.cursor;
       if (process.env.TOOLS_CURSOR_MODE === 'loop') {
@@ -89,6 +105,10 @@ process.stdin.on('data', (chunk) => {
             ],
           },
         });
+      } else if (process.env.TOOLS_LIST_MODE === 'no-tools') {
+        write({ jsonrpc: '2.0', id: msg.id, result: {} });
+      } else if (process.env.TOOLS_LIST_MODE === 'rpc-error') {
+        write({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'tools unavailable' } });
       } else {
         write({
           jsonrpc: '2.0',
@@ -238,10 +258,14 @@ describe('backendSummary', () => {
     expect(backendSummary([{ code: 'EADDRNOTAVAIL' }])).toBe(GENERIC_BACKEND_SUMMARY);
   });
 
-  test('classifies child exit codes and signal exits, rejecting invalid values', () => {
+  test('classifies child exit codes (-1..255) and signal exits, rejecting invalid values', () => {
     expect(backendSummary(['Child exited: code=1, signal=null'])).toBe(
       'Backend process exited (code 1, signal null). Open Logs for details.',
     );
+    expect(backendSummary(['Child exited: code=-1, signal=null'])).toBe(
+      'Backend process exited (code -1, signal null). Open Logs for details.',
+    );
+    expect(backendSummary(['Child exited: code=-2, signal=null'])).toBe(GENERIC_BACKEND_SUMMARY);
     expect(backendSummary([new Error('Child exited: code=127, signal=null')])).toBe(
       'Backend process exited (code 127, signal null). Open Logs for details.',
     );
@@ -257,7 +281,7 @@ describe('backendSummary', () => {
     );
   });
 
-  test('returns generic fallback for unknown errors, circular objects, and getter traps', () => {
+  test('returns generic fallback for unknown errors, circular objects, getter traps, and hostile Proxy', () => {
     expect(backendSummary([])).toBe(GENERIC_BACKEND_SUMMARY);
     expect(backendSummary(['unexpected failure', new Error('sensitive secret=abc')])).toBe(
       GENERIC_BACKEND_SUMMARY,
@@ -277,6 +301,16 @@ describe('backendSummary', () => {
     });
     expect(backendSummary([trap])).toBe(GENERIC_BACKEND_SUMMARY);
     expect(getterInvoked).toBe(false);
+
+    const hostileProxy = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor() {
+          throw new Error('hostile proxy trap');
+        },
+      },
+    );
+    expect(backendSummary([hostileProxy])).toBe(GENERIC_BACKEND_SUMMARY);
   });
 });
 
@@ -343,6 +377,35 @@ describe('closeMount', () => {
     expect(observed).toEqual([rootCause, rootCause]);
     expect(closeCalls).toBe(1);
   });
+
+  test('times out hanging mount.close() with ShutdownFailure and passes deadline error to onFailure', async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const timerSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => origSetTimeout(fn, ms === 8_000 ? 15 : ms, ...args)) as typeof setTimeout);
+    try {
+      const hangingMount: GatewayMount = {
+        handle: async () => {},
+        close: () => new Promise<void>(() => {}),
+      };
+      const observed: unknown[] = [];
+      let caught: unknown;
+      try {
+        await closeMount(hangingMount, (error) => observed.push(error));
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(GatewayError);
+      expect((caught as GatewayError).code).toBe('ShutdownFailure');
+      expect(observed).toHaveLength(1);
+      expect(observed[0]).toBeInstanceOf(GatewayError);
+      expect((observed[0] as GatewayError).message).toBe('Backend cleanup exceeded its deadline.');
+    } finally {
+      timerSpy.mockRestore();
+    }
+  });
 });
 
 describe('createMount stateless 2026-07-28 stdio bridging and header validation', () => {
@@ -378,7 +441,7 @@ describe('createMount stateless 2026-07-28 stdio bridging and header validation'
     expect(harness.diagnostics).toEqual([]);
   });
 
-  test('bridges ping, tools/call (JSON and SSE), and base64-encoded non-ASCII headers', async () => {
+  test('bridges ping, tools/call (JSON and SSE), prompts/get, optional null/undefined x-mcp-header args, and base64-encoded non-ASCII headers', async () => {
     const harness = await createMountHarness({ server: stdioFixtureConfig(), trackCleanup });
 
     // 1. ping
@@ -432,6 +495,64 @@ describe('createMount stateless 2026-07-28 stdio bridging and header validation'
             }),
           },
         ],
+      },
+    });
+
+    // 2b. Optional x-mcp-header arguments that are null or omitted are skipped without requiring headers.
+    const optionalNullRes = await harness.post(
+      {
+        jsonrpc: '2.0',
+        id: '2b',
+        method: 'tools/call',
+        params: {
+          name: 'echo',
+          arguments: { text: 'only-text', tenant: null },
+          _meta: modernMeta(),
+        },
+      },
+      {
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'tools/call',
+        'mcp-name': 'echo',
+      },
+    );
+    expect(optionalNullRes.status).toBe(200);
+
+    // 2c. prompts/get mirrors mcp-name.
+    const promptOk = await harness.post(
+      {
+        jsonrpc: '2.0',
+        id: '2c',
+        method: 'prompts/get',
+        params: { name: 'summarize', _meta: modernMeta() },
+      },
+      {
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'prompts/get',
+        'mcp-name': 'summarize',
+      },
+    );
+    expect(promptOk.status).toBe(200);
+    const promptBad = await harness.post(
+      {
+        jsonrpc: '2.0',
+        id: '2d',
+        method: 'prompts/get',
+        params: { name: 'summarize', _meta: modernMeta() },
+      },
+      {
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'prompts/get',
+        'mcp-name': 'wrong-prompt',
+      },
+    );
+    expect(promptBad.status).toBe(400);
+    expect(await promptBad.json()).toEqual({
+      jsonrpc: '2.0',
+      id: '2d',
+      error: {
+        code: -32020,
+        message: 'Request header mcp-name does not match the request body',
       },
     });
 
@@ -524,7 +645,7 @@ describe('createMount stateless 2026-07-28 stdio bridging and header validation'
     expect(harness.diagnostics).toEqual([]);
   });
 
-  test('rejects mismatched mcp-method, mcp-name, mcp-protocol-version, and mcp-param-* headers with HTTP 400 and -32020', async () => {
+  test('rejects mismatched mcp-method, mcp-name, invalid UTF-8 base64, mcp-protocol-version, and mcp-param-* headers with HTTP 400 and -32020', async () => {
     const harness = await createMountHarness({ server: stdioFixtureConfig(), trackCleanup });
 
     // Mismatched mcp-method
@@ -590,6 +711,30 @@ describe('createMount stateless 2026-07-28 stdio bridging and header validation'
       },
     });
 
+    // Valid base64 decoding to invalid UTF-8 bytes (0xff 0xfe) in decodedHeader -> 400 -32020
+    const badUtf8Base64 = await harness.post(
+      {
+        jsonrpc: '2.0',
+        id: '12b',
+        method: 'tools/call',
+        params: { name: 'echo', arguments: {}, _meta: modernMeta() },
+      },
+      {
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'tools/call',
+        'mcp-name': '=?base64?//4=?=',
+      },
+    );
+    expect(badUtf8Base64.status).toBe(400);
+    expect(await badUtf8Base64.json()).toEqual({
+      jsonrpc: '2.0',
+      id: '12b',
+      error: {
+        code: -32020,
+        message: 'Request header mcp-name does not match the request body',
+      },
+    });
+
     // Mismatched mcp-protocol-version
     const badVersion = await harness.post(
       { jsonrpc: '2.0', id: 13, method: 'ping', params: { _meta: modernMeta() } },
@@ -632,6 +777,36 @@ describe('createMount stateless 2026-07-28 stdio bridging and header validation'
       error: {
         code: -32020,
         message: 'Request header mcp-param-tenant does not match the request body',
+      },
+    });
+
+    // Integer param receiving non-numeric header -> 400 -32020
+    const nonNumericInt = await harness.post(
+      {
+        jsonrpc: '2.0',
+        id: 15,
+        method: 'tools/call',
+        params: {
+          name: 'echo',
+          arguments: { tenant: 'acme', count: 5 },
+          _meta: modernMeta(),
+        },
+      },
+      {
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'tools/call',
+        'mcp-name': 'echo',
+        'mcp-param-tenant': 'acme',
+        'mcp-param-count': 'not-a-number',
+      },
+    );
+    expect(nonNumericInt.status).toBe(400);
+    expect(await nonNumericInt.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 15,
+      error: {
+        code: -32020,
+        message: 'Request header mcp-param-count does not match the request body',
       },
     });
 
@@ -885,6 +1060,34 @@ process.stdin.on("end", () => process.exit(0));
     lease?.release();
     expect(harness.diagnostics).toEqual([]);
   });
+
+  test('legacy sessions.reserve releases session lease when resource admission is exhausted', async () => {
+    const sessionAdmission = new ResourceAdmission(1);
+    const harness = await createMountHarness({
+      server: stdioFixtureConfig({ legacyProtocol: true }),
+      admission: new ResourceAdmission(0),
+      sessionAdmission,
+      trackCleanup,
+    });
+
+    const response = await harness.post({
+      jsonrpc: '2.0',
+      id: 'init-cap',
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'legacy', version: '1.0' },
+      },
+    });
+    expect(response.status).toBe(429);
+    await harness.waitForIdle();
+
+    // Verify the session lease acquired before admission failed was released cleanly.
+    const lease = sessionAdmission.acquire();
+    expect(lease).toBeDefined();
+    lease?.release();
+  });
 });
 
 describe('RetainedChildren continuation lifecycle, findToolSchema pagination, and modern protocol edge cases', () => {
@@ -1039,7 +1242,7 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
     });
   });
 
-  test('EDGE-09: findToolSchema paginates nextCursor with nested x-mcp-header validation and aborts on repeated cursor loop', async () => {
+  test('EDGE-09: findToolSchema paginates nextCursor with nested x-mcp-header validation and handles loop/malformed/error tools/list responses', async () => {
     const pagedHarness = await createMountHarness({
       server: stdioFixtureConfig({ env: { TOOLS_CURSOR_MODE: 'paged' } }),
       trackCleanup,
@@ -1141,9 +1344,36 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
         message: 'MCP server process failed',
       },
     });
+
+    // tools/list returning {} (missing tools array) or a JSON-RPC error fails with -32603.
+    for (const mode of ['no-tools', 'rpc-error']) {
+      const badListHarness = await createMountHarness({
+        server: stdioFixtureConfig({ env: { TOOLS_LIST_MODE: mode } }),
+        trackCleanup,
+      });
+      const res = await badListHarness.post(
+        {
+          jsonrpc: '2.0',
+          id: `bad-${mode}`,
+          method: 'tools/call',
+          params: { name: 'echo', arguments: {}, _meta: modernMeta() },
+        },
+        {
+          'mcp-protocol-version': MODERN_VERSION,
+          'mcp-method': 'tools/call',
+          'mcp-name': 'echo',
+        },
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        jsonrpc: '2.0',
+        id: `bad-${mode}`,
+        error: { code: -32603, message: 'MCP server process failed' },
+      });
+    }
   });
 
-  test('EDGE-10a: modern notifications return 202 on clean exit and 500 (-32603) on non-zero exit', async () => {
+  test('EDGE-10a: modern notifications return 202 on clean exit, 500 on non-zero exit, and 400 -32020 on mismatched mcp-method', async () => {
     const harness = await createMountHarness({
       server: stdioFixtureConfig(),
       trackCleanup,
@@ -1162,6 +1392,27 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
     );
     expect(okNotif.status).toBe(202);
     expect(await okNotif.text()).toBe('');
+
+    const mismatchNotif = await harness.post(
+      {
+        jsonrpc: '2.0',
+        method: 'notifications/custom_ok',
+        params: { _meta: modernMeta() },
+      },
+      {
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'notifications/wrong',
+      },
+    );
+    expect(mismatchNotif.status).toBe(400);
+    expect(await mismatchNotif.json()).toEqual({
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32020,
+        message: 'Request header mcp-method does not match the request body',
+      },
+    });
 
     const failNotif = await harness.post(
       {
@@ -1184,7 +1435,7 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
     });
   });
 
-  test('EDGE-10b: HTTP admission status codes (415, 406, 405, 400 _meta, 404 -32601, and server request rejection)', async () => {
+  test('EDGE-10b: HTTP admission status codes (415, 406, 405, 400 _meta, batch/response routing, 404 -32601, and server request rejection)', async () => {
     const harness = await createMountHarness({
       server: stdioFixtureConfig({ legacyProtocol: false }),
       trackCleanup,
@@ -1230,6 +1481,67 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
       expect(res.status).toBe(405);
     }
 
+    // POST array batch & JSON-RPC response when legacyProtocol: false -> 400 UNSUPPORTED_PROTOCOL_ERROR
+    for (const body of [
+      [{ jsonrpc: '2.0', id: 1, method: 'ping' }],
+      { jsonrpc: '2.0', id: 1, result: {} },
+    ]) {
+      const res = await harness.post(body);
+      expect(res.status).toBe(400);
+      const parsed = (await res.json()) as { error: { code: number; message: string } };
+      expect(parsed.error).toEqual({
+        code: -32600,
+        message: 'Only MCP protocol version 2026-07-28 is supported.',
+      });
+    }
+
+    // POST array batch & JSON-RPC response when legacyProtocol: true -> forwarded to sessions.post
+    const legacyHarness = await createMountHarness({
+      server: stdioFixtureConfig({ legacyProtocol: true }),
+      trackCleanup,
+    });
+    const legacyBatch = await legacyHarness.post([{ jsonrpc: '2.0', id: 1, method: 'ping' }]);
+    expect(legacyBatch.status).toBe(400);
+    expect(await legacyBatch.text()).toContain('No valid session ID provided');
+    const legacyResp = await legacyHarness.post({ jsonrpc: '2.0', id: 1, result: {} });
+    expect(legacyResp.status).toBe(400);
+    expect(await legacyResp.text()).toContain('No valid session ID provided');
+
+    // Direct mount.handle with invalid req.body -> 400 -32600
+    let invalidBodyStatus = 0;
+    let invalidBodyPayload = '';
+    const fakeResObj = {
+      headersSent: false,
+      destroyed: false,
+      writableEnded: false,
+      statusCode: 200,
+      setHeader() {},
+      end(chunk?: Buffer | string) {
+        invalidBodyStatus = fakeResObj.statusCode;
+        invalidBodyPayload = chunk ? chunk.toString('utf8') : '';
+        fakeResObj.writableEnded = true;
+      },
+    };
+    const fakeRes = fakeResObj as unknown as ServerResponse;
+    const fakeReq = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: { not: 'jsonrpc' },
+    } as unknown as GatewayRequest;
+    await harness.mount.handle(fakeReq, fakeRes);
+    expect(invalidBodyStatus).toBe(400);
+    expect(JSON.parse(invalidBodyPayload)).toEqual({
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32600,
+        message: 'Bad Request: the request body is not a valid JSON-RPC message',
+      },
+    });
+
     // POST with mcp-protocol-version: 2026-07-28 header but missing _meta -> 400 (-32602)
     const missingMeta = await harness.post(
       { jsonrpc: '2.0', id: 'meta-missing', method: 'ping', params: {} },
@@ -1244,6 +1556,35 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
         message: 'Modern request requires _meta envelope',
       },
     });
+
+    // _meta['io.modelcontextprotocol/protocolVersion'] non-string or empty string -> 400 (-32602)
+    for (const badClaimed of [123, '']) {
+      const res = await harness.post(
+        {
+          jsonrpc: '2.0',
+          id: `claimed-${String(badClaimed)}`,
+          method: 'ping',
+          params: {
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': badClaimed,
+              'io.modelcontextprotocol/clientInfo': { name: 'a', version: '1' },
+              'io.modelcontextprotocol/clientCapabilities': {},
+            },
+          },
+        },
+        { 'mcp-protocol-version': MODERN_VERSION, 'mcp-method': 'ping' },
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        jsonrpc: '2.0',
+        id: `claimed-${String(badClaimed)}`,
+        error: {
+          code: -32602,
+          message:
+            'Invalid _meta envelope for protocol revision 2026-07-28: io.modelcontextprotocol/protocolVersion: expected a protocol version string',
+        },
+      });
+    }
 
     // POST with malformed _meta (clientInfo / clientCapabilities not objects) -> 400 (-32602)
     const malformedMeta = await harness.post(
@@ -1317,5 +1658,588 @@ describe('RetainedChildren continuation lifecycle, findToolSchema pagination, an
         message: 'MCP server process failed',
       },
     });
+  });
+});
+
+describe('RetainedChildren LRU eviction, busy-flow queueing, ModernRequest cleanup, and LeasedStdio edge cases', () => {
+  test('RetainedChildren evicts oldest handle past 64, handles undefined state continuation, and queues/aborts concurrent continuations', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bear-mcp-retain-'));
+    trackCleanup(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+    const busyArrived = join(tempDir, 'busy.arrived');
+    const busyRelease = join(tempDir, 'busy.release');
+
+    const retainScript = `
+const fs = require('node:fs');
+let buf = '';
+let step = 0;
+process.stdin.setEncoding('utf8');
+const write = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let idx;
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'tools/list') {
+      write({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'flow', inputSchema: { type: 'object', properties: {} } }] } });
+    } else if (msg.method === 'tools/call') {
+      const mode = msg.params?.arguments?.mode;
+      if (mode === 'mint') {
+        step++;
+        write({ jsonrpc: '2.0', id: msg.id, result: { resultType: 'input_required', requestState: 's-' + step, pid: process.pid } });
+      } else if (mode === 'mint-undef') {
+        write({ jsonrpc: '2.0', id: msg.id, result: { resultType: 'input_required', pid: process.pid } });
+      } else if (mode === 'check-undef') {
+        write({ jsonrpc: '2.0', id: msg.id, result: { hasState: Object.hasOwn(msg.params, 'requestState'), pid: process.pid } });
+      } else if (mode === 'hold-then-retain') {
+        fs.writeFileSync(${JSON.stringify(busyArrived)}, '1');
+        const timer = setInterval(() => {
+          if (fs.existsSync(${JSON.stringify(busyRelease)})) {
+            clearInterval(timer);
+            write({ jsonrpc: '2.0', id: msg.id, result: { resultType: 'input_required', requestState: 'after-hold', pid: process.pid } });
+          }
+        }, 10);
+      } else if (mode === 'finish') {
+        write({ jsonrpc: '2.0', id: msg.id, result: { restored: msg.params?.requestState, pid: process.pid } });
+      }
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+`;
+
+    const harness = await createMountHarness({
+      server: { command: process.execPath, args: ['-e', retainScript] },
+      admissionLimit: 16,
+      trackCleanup,
+    });
+
+    const callFlow = (id: string, mode: string, requestState?: string, signal?: AbortSignal) =>
+      harness.request('POST', {
+        signal,
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': MODERN_VERSION,
+          'mcp-method': 'tools/call',
+          'mcp-name': 'flow',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name: 'flow',
+            arguments: { mode },
+            ...(requestState ? { requestState } : {}),
+            _meta: modernMeta(),
+          },
+        }),
+      });
+
+    // 1. Continuation when reused.state === undefined strips sgw:* requestState.
+    const undefStep1 = (await (await callFlow('u1', 'mint-undef')).json()) as {
+      result: { requestState: string; pid: number };
+    };
+    const undefStep2 = (await (
+      await callFlow('u2', 'check-undef', undefStep1.result.requestState)
+    ).json()) as { result: { hasState: boolean; pid: number } };
+    expect(undefStep2.result).toEqual({ hasState: false, pid: undefStep1.result.pid });
+
+    // 2. Concurrent continuation on a busy flow: one waiter aborts via signal, another wakes on release.
+    const busyInit = (await (await callFlow('b0', 'mint')).json()) as {
+      result: { requestState: string; pid: number };
+    };
+    const busyHandle = busyInit.result.requestState;
+    const busyPid = busyInit.result.pid;
+
+    const holderPromise = callFlow('b-hold', 'hold-then-retain', busyHandle);
+    const waitDeadline = Date.now() + 5_000;
+    while (!existsSync(busyArrived)) {
+      if (Date.now() > waitDeadline) throw new Error('Timed out waiting for busy holder');
+      await Bun.sleep(10);
+    }
+
+    const abortController = new AbortController();
+    const abortedWaiter = callFlow('b-abort', 'finish', busyHandle, abortController.signal).catch(
+      (e) => e,
+    );
+    const queuedWaiter = callFlow('b-wake', 'finish', busyHandle);
+
+    await Bun.sleep(40);
+    abortController.abort();
+    expect(await abortedWaiter).toBeInstanceOf(Error);
+
+    writeFileSync(busyRelease, '1');
+    const holderRes = await holderPromise;
+    expect(holderRes.status).toBe(200);
+    const wokenRes = await queuedWaiter;
+    expect(wokenRes.status).toBe(200);
+    expect(
+      ((await wokenRes.json()) as { result: { pid: number; restored: string } }).result,
+    ).toEqual({ restored: 's-1', pid: busyPid });
+
+    // 3. LRU eviction past 64 handles (RETAINED_CHILD_LIMIT): child A gets 1 handle, child B mints 64 handles.
+    const childAInit = (await (await callFlow('evict-a', 'mint')).json()) as {
+      result: { requestState: string };
+    };
+    const victimHandle = childAInit.result.requestState;
+
+    let latestHandle: string | undefined;
+    for (let i = 0; i < 64; i++) {
+      const res = await callFlow(`evict-b-${i}`, 'mint', latestHandle);
+      expect(res.status).toBe(200);
+      const parsed = (await res.json()) as { result: { requestState: string } };
+      latestHandle = parsed.result.requestState;
+    }
+
+    // Victim handle from idle child A must have been evicted and its child discarded.
+    const evictedRes = await callFlow('evict-check', 'finish', victimHandle);
+    expect(evictedRes.status).toBe(400);
+    expect(await evictedRes.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 'evict-check',
+      error: { code: -32602, message: 'Continuation expired or backend unavailable' },
+    });
+  });
+
+  test('ModernRequest handles unknown child response id, framing error -32020 -> 400, SSE write throw, and mid-flight closeMount cleanup', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bear-mcp-mr-'));
+    trackCleanup(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+    const hangPreMarker = join(tempDir, 'hang-pre.marker');
+    const hangSseMarker = join(tempDir, 'hang-sse.marker');
+
+    const script = `
+const fs = require('node:fs');
+let buf = '';
+process.stdin.setEncoding('utf8');
+const write = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let idx;
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'custom/unknown-id') {
+      write({ jsonrpc: '2.0', id: 'stranger-id', result: { ignored: true } });
+      write({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    } else if (msg.method === 'custom/framing') {
+      write({ jsonrpc: '2.0', id: msg.id, error: { code: -32020, message: 'Framing rejected' } });
+    } else if (msg.method === 'custom/sse') {
+      write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: 't', progress: 1 } });
+      write({ jsonrpc: '2.0', id: msg.id, result: { done: true } });
+    } else if (msg.method === 'custom/hang-pre') {
+      fs.writeFileSync(${JSON.stringify(hangPreMarker)}, '1');
+    } else if (msg.method === 'custom/hang-sse') {
+      write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: 't', progress: 1 } });
+      fs.writeFileSync(${JSON.stringify(hangSseMarker)}, '1');
+    }
+  }
+});
+process.on('SIGTERM', () => process.exit(0));
+`;
+
+    // 1. Unknown response id + framing error -32020 -> HTTP 400
+    const harness = await createMountHarness({
+      server: { command: process.execPath, args: ['-e', script] },
+      trackCleanup,
+    });
+    const unknownIdRes = await harness.post(
+      { jsonrpc: '2.0', id: 'req-1', method: 'custom/unknown-id', params: { _meta: modernMeta() } },
+      { 'mcp-protocol-version': MODERN_VERSION, 'mcp-method': 'custom/unknown-id' },
+    );
+    expect(unknownIdRes.status).toBe(200);
+    expect(await unknownIdRes.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 'req-1',
+      result: { ok: true },
+    });
+    const unknownLogs = harness.logs.read({ after: 0 }).entries.map((e) => e.text);
+    expect(
+      unknownLogs.some((t) =>
+        t.includes('Received a response for an unknown request id: stranger-id'),
+      ),
+    ).toBe(true);
+    expect(harness.diagnostics).toEqual([]);
+
+    const framingRes = await harness.post(
+      { jsonrpc: '2.0', id: 'req-2', method: 'custom/framing', params: { _meta: modernMeta() } },
+      { 'mcp-protocol-version': MODERN_VERSION, 'mcp-method': 'custom/framing' },
+    );
+    expect(framingRes.status).toBe(400);
+    expect(await framingRes.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 'req-2',
+      error: { code: -32020, message: 'Framing rejected' },
+    });
+
+    // 2. SSE res.write throwing is caught cleanly and logged as client-caused transport error.
+    const sseThrowLogs = new LogBuffer();
+    const sseThrowDiags: string[] = [];
+    const sseThrowMount = createMount(
+      'sse-throw',
+      { command: process.execPath, args: ['-e', script] },
+      (s) => sseThrowDiags.push(s),
+      new ResourceAdmission(4),
+      new BackendCalls(4),
+      new ResourceAdmission(4),
+      sseThrowLogs,
+    );
+    trackCleanup(() => closeMount(sseThrowMount));
+    const throwRes = Object.assign(new EventEmitter(), {
+      headersSent: false,
+      destroyed: false,
+      writableEnded: false,
+      writableNeedDrain: false,
+      statusCode: 200,
+      writeHead(code: number) {
+        this.statusCode = code;
+        this.headersSent = true;
+      },
+      write() {
+        throw new Error('simulated sse write boom');
+      },
+      end() {
+        this.writableEnded = true;
+      },
+    }) as unknown as ServerResponse;
+    const throwReq = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'custom/sse',
+      },
+      body: {
+        jsonrpc: '2.0',
+        id: 'sse-err',
+        method: 'custom/sse',
+        params: { _meta: modernMeta() },
+      },
+    } as unknown as GatewayRequest;
+    await sseThrowMount.handle(throwReq, throwRes);
+    const sseErrTexts = sseThrowLogs.read({ after: 0 }).entries.map((e) => e.text);
+    expect(
+      sseErrTexts.some(
+        (t) =>
+          t.includes('Failed to write to the response stream') &&
+          t.includes('simulated sse write boom'),
+      ),
+    ).toBe(true);
+    expect(sseThrowDiags).toEqual([]);
+
+    // 3. Mid-flight closeMount before headersSent logs adapter error and writes 500 -32603.
+    const preLogs = new LogBuffer();
+    const preMount = createMount(
+      'hang-pre',
+      { command: process.execPath, args: ['-e', script] },
+      () => {},
+      new ResourceAdmission(4),
+      new BackendCalls(4),
+      new ResourceAdmission(4),
+      preLogs,
+    );
+    let preEndPayload = '';
+    const preRes = Object.assign(new EventEmitter(), {
+      headersSent: false,
+      destroyed: false,
+      writableEnded: false,
+      statusCode: 200,
+      setHeader() {},
+      end(payload?: Buffer | string) {
+        preEndPayload = payload ? payload.toString('utf8') : '';
+        this.headersSent = true;
+        this.writableEnded = true;
+      },
+    }) as unknown as ServerResponse;
+    const preReq = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'custom/hang-pre',
+      },
+      body: {
+        jsonrpc: '2.0',
+        id: 'pre-1',
+        method: 'custom/hang-pre',
+        params: { _meta: modernMeta() },
+      },
+    } as unknown as GatewayRequest;
+    const preHandle = preMount.handle(preReq, preRes);
+    const d1 = Date.now() + 5_000;
+    while (!existsSync(hangPreMarker)) {
+      if (Date.now() > d1) throw new Error('Timed out waiting for hang-pre');
+      await Bun.sleep(10);
+    }
+    await closeMount(preMount);
+    await preHandle;
+    expect(preRes.statusCode).toBe(500);
+    expect(JSON.parse(preEndPayload)).toEqual({
+      jsonrpc: '2.0',
+      id: 'pre-1',
+      error: { code: -32603, message: 'Internal server error' },
+    });
+    expect(
+      preLogs
+        .read({ after: 0 })
+        .entries.some((e) => e.text.includes('Connection closed before a response was produced')),
+    ).toBe(true);
+
+    // 4. Mid-flight closeMount after SSE headers sent ends the SSE stream cleanly.
+    const sseCloseMount = createMount(
+      'hang-sse',
+      { command: process.execPath, args: ['-e', script] },
+      () => {},
+      new ResourceAdmission(4),
+      new BackendCalls(4),
+      new ResourceAdmission(4),
+      new LogBuffer(),
+    );
+    let sseEnded = false;
+    const sseChunks: string[] = [];
+    const sseCloseRes = Object.assign(new EventEmitter(), {
+      headersSent: false,
+      destroyed: false,
+      writableEnded: false,
+      writableNeedDrain: false,
+      statusCode: 200,
+      writeHead(code: number) {
+        this.statusCode = code;
+        this.headersSent = true;
+      },
+      write(chunk: string) {
+        sseChunks.push(chunk);
+        return true;
+      },
+      end() {
+        sseEnded = true;
+        this.writableEnded = true;
+      },
+    }) as unknown as ServerResponse;
+    const sseCloseReq = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'custom/hang-sse',
+      },
+      body: {
+        jsonrpc: '2.0',
+        id: 'sse-1',
+        method: 'custom/hang-sse',
+        params: { _meta: modernMeta() },
+      },
+    } as unknown as GatewayRequest;
+    const sseCloseHandle = sseCloseMount.handle(sseCloseReq, sseCloseRes);
+    const d2 = Date.now() + 5_000;
+    while (!existsSync(hangSseMarker) || sseChunks.length === 0) {
+      if (Date.now() > d2) throw new Error('Timed out waiting for hang-sse');
+      await Bun.sleep(10);
+    }
+    await closeMount(sseCloseMount);
+    await sseCloseHandle;
+    expect(sseEnded).toBe(true);
+    expect(sseChunks[0]).toContain('notifications/progress');
+  });
+
+  test('LeasedStdio handles stderr logTraffic toggle, non-JSON stdout lines, >4 MiB stdout line, backpressured SSE drain, and unexpected mount.handle errors', async () => {
+    const script = `
+let buf = '';
+process.stdin.setEncoding('utf8');
+const write = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let idx;
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'test/stderr-and-noise') {
+      process.stderr.write('child-stderr-line\\n');
+      process.stdout.write('not-valid-json-noise\\n');
+      setTimeout(() => write({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }), 20);
+    } else if (msg.method === 'test/oversized') {
+      process.stdout.write('x'.repeat(${MAX_BACKEND_MESSAGE_BYTES + 128}) + '\\n');
+    } else if (msg.method === 'test/backpressure') {
+      write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: 'bp', progress: 1 } });
+      setTimeout(() => write({ jsonrpc: '2.0', id: msg.id, result: { drained: true } }), 20);
+    }
+  }
+});
+process.on('SIGTERM', () => process.exit(0));
+`;
+
+    // 1. logTraffic: false suppresses raw stderr text; logTraffic: true logs raw Child stderr + non-JSON line.
+    const quietHarness = await createMountHarness({
+      server: { command: process.execPath, args: ['-e', script], logTraffic: false },
+      trackCleanup,
+    });
+    const quietRes = await quietHarness.post(
+      {
+        jsonrpc: '2.0',
+        id: 'q1',
+        method: 'test/stderr-and-noise',
+        params: { _meta: modernMeta() },
+      },
+      { 'mcp-protocol-version': MODERN_VERSION, 'mcp-method': 'test/stderr-and-noise' },
+    );
+    expect(quietRes.status).toBe(200);
+    const quietEntries = quietHarness.logs.read({ after: 0 }).entries;
+    expect(quietEntries.some((e) => e.text.includes('Child stderr output suppressed'))).toBe(true);
+    expect(quietEntries.some((e) => e.text.includes('child-stderr-line'))).toBe(false);
+    expect(quietEntries.some((e) => e.text.includes('Child non-JSON message:'))).toBe(true);
+
+    const loudHarness = await createMountHarness({
+      server: { command: process.execPath, args: ['-e', script], logTraffic: true },
+      trackCleanup,
+    });
+    const loudRes = await loudHarness.post(
+      {
+        jsonrpc: '2.0',
+        id: 'l1',
+        method: 'test/stderr-and-noise',
+        params: { _meta: modernMeta() },
+      },
+      { 'mcp-protocol-version': MODERN_VERSION, 'mcp-method': 'test/stderr-and-noise' },
+    );
+    expect(loudRes.status).toBe(200);
+    const loudEntries = loudHarness.logs.read({ after: 0 }).entries;
+    expect(
+      loudEntries.some((e) => e.source === 'stderr' && e.text.includes('child-stderr-line')),
+    ).toBe(true);
+
+    // 2. Child stdout line > 4 MiB triggers BackendOutputLimitError -> -32603 and diagnostic.
+    const overRes = await quietHarness.post(
+      { jsonrpc: '2.0', id: 'o1', method: 'test/oversized', params: { _meta: modernMeta() } },
+      { 'mcp-protocol-version': MODERN_VERSION, 'mcp-method': 'test/oversized' },
+    );
+    expect(await overRes.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 'o1',
+      error: { code: -32603, message: 'MCP server process failed' },
+    });
+    expect(quietHarness.diagnostics.length).toBeGreaterThan(0);
+
+    // 3. Backpressured ServerResponse pauses and resumes child.stdout via drained([res]).
+    const bpMount = createMount(
+      'bp-server',
+      { command: process.execPath, args: ['-e', script] },
+      () => {},
+      new ResourceAdmission(4),
+      new BackendCalls(4),
+      new ResourceAdmission(4),
+      new LogBuffer(),
+    );
+    trackCleanup(() => closeMount(bpMount));
+    const bpFrames: string[] = [];
+    const bpEmitter = new EventEmitter();
+    const bpRes = Object.assign(bpEmitter, {
+      headersSent: false,
+      destroyed: false,
+      writableEnded: false,
+      writableNeedDrain: false,
+      statusCode: 200,
+      writeHead(code: number) {
+        this.statusCode = code;
+        this.headersSent = true;
+      },
+      write(chunk: string) {
+        bpFrames.push(chunk);
+        if (bpFrames.length === 1) {
+          this.writableNeedDrain = true;
+          setTimeout(() => {
+            this.writableNeedDrain = false;
+            bpEmitter.emit('drain');
+          }, 25);
+        }
+        return false;
+      },
+      end() {
+        this.writableEnded = true;
+      },
+    }) as unknown as ServerResponse;
+    const bpReq = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': 'test/backpressure',
+      },
+      body: {
+        jsonrpc: '2.0',
+        id: 'bp-1',
+        method: 'test/backpressure',
+        params: { _meta: modernMeta() },
+      },
+    } as unknown as GatewayRequest;
+    await bpMount.handle(bpReq, bpRes);
+    expect(bpFrames).toHaveLength(2);
+    expect(bpFrames[0]).toContain('notifications/progress');
+    expect(bpFrames[1]).toContain('"drained":true');
+
+    // 4. Unexpected throw in mount.handle -> 502 before headersSent, res.destroy() after headersSent.
+    const errDiags: string[] = [];
+    const errMount = createMount(
+      'err-server',
+      { command: process.execPath, args: ['-e', script] },
+      (s) => errDiags.push(s),
+      new ResourceAdmission(4),
+      new BackendCalls(4),
+      new ResourceAdmission(4),
+      new LogBuffer(),
+    );
+    trackCleanup(() => closeMount(errMount));
+
+    const throwingHeadersReq = {
+      method: 'POST',
+      get headers() {
+        throw new Error('unexpected req.headers boom');
+      },
+    } as unknown as IncomingMessage;
+
+    const preHdrObj = {
+      headersSent: false,
+      destroyed: false,
+      statusCode: 200,
+      end() {
+        preHdrObj.headersSent = true;
+      },
+      destroy() {
+        preHdrObj.destroyed = true;
+      },
+    };
+    const preHdrRes = preHdrObj as unknown as ServerResponse;
+    await errMount.handle(throwingHeadersReq, preHdrRes);
+    expect(preHdrObj.statusCode).toBe(502);
+    expect(preHdrObj.destroyed).toBe(false);
+
+    const postHdrObj = {
+      headersSent: true,
+      destroyed: false,
+      statusCode: 200,
+      end() {},
+      destroy() {
+        postHdrObj.destroyed = true;
+      },
+    };
+    const postHdrRes = postHdrObj as unknown as ServerResponse;
+    await errMount.handle(throwingHeadersReq, postHdrRes);
+    expect(postHdrRes.destroyed).toBe(true);
+    expect(errDiags.length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -512,6 +512,14 @@ describe('previewConfig', () => {
       length: gatewayObj.length,
     });
 
+    // Missing top-level mcpServers points at the root object.
+    const missingServersText = `{"gateway":{"host":"127.0.0.1","port":3333,"token":"${GW_TOKEN}"}}`;
+    expect(previewConfig(missingServersText, {})).toEqual({
+      message: 'The "mcpServers" property is required.',
+      offset: 0,
+      length: missingServersText.length,
+    });
+
     // Wrong property type points at the offending value.
     const wrongTypeText = `{"gateway":{"host":123,"port":3333,"token":"${GW_TOKEN}"},"mcpServers":{}}`;
     const wrongTypeIssue = previewConfig(wrongTypeText, {});
@@ -519,6 +527,21 @@ describe('previewConfig', () => {
       message: 'A property has the wrong type or value.',
       offset: wrongTypeText.indexOf('123'),
       length: '123'.length,
+    });
+
+    // Numeric array paths inside gateway.allowedPeers and mcpServers.*.args point at the element.
+    const badPeersText = `{"gateway":{"host":"192.168.1.10","port":3333,"token":"${GW_TOKEN}","allowedPeers":[123]},"mcpServers":{}}`;
+    expect(previewConfig(badPeersText, {})).toEqual({
+      message: 'A property has the wrong type or value.',
+      offset: badPeersText.indexOf('123'),
+      length: '123'.length,
+    });
+
+    const badArgsText = `{"gateway":{"host":"127.0.0.1","port":3333,"token":"${GW_TOKEN}"},"mcpServers":{"s":{"command":"/bin/echo","args":[42]}}}`;
+    expect(previewConfig(badArgsText, {})).toEqual({
+      message: 'A property has the wrong type or value.',
+      offset: badArgsText.indexOf('42'),
+      length: '42'.length,
     });
 
     // Non-object root points at the root value.
@@ -607,6 +630,17 @@ describe('keyRefs, resolveKeys, effectiveServerToken, and serverFingerprint', ()
     expect(resolved.mcpServers.lit_srv?.token).toBe(SERVER_TOKEN);
     expect(resolved.mcpServers.inherit_srv?.token).toBeUndefined();
 
+    // Missing both gateway.token and gateway.tokenRef on direct ConfigFile call.
+    expectGatewayError(
+      () =>
+        resolveKeys(
+          { gateway: { host: '127.0.0.1', port: 3333 }, mcpServers: {} },
+          new Map([[UUID_1, GW_TOKEN]]),
+        ),
+      'InvalidConfig',
+      'The gateway needs a token or a tokenRef.',
+    );
+
     // Missing key in Map.
     expectGatewayError(
       () => resolveKeys(config, new Map([[UUID_1, GW_TOKEN]])),
@@ -683,7 +717,7 @@ describe('ensureParent, writePrivateTextAtomic, and readPrivateText', () => {
     expect(read.bytes.equals(Buffer.from(content, 'utf8'))).toBe(true);
   });
 
-  test('ensureParent refuses symlinked ancestor directories', async () => {
+  test('ensureParent refuses symlinked ancestor directories, regular-file parents, and rethrows mkdir EACCES', async () => {
     const root = await makeTempDir();
     const realDir = join(root, 'real');
     const linkDir = join(root, 'link');
@@ -695,6 +729,46 @@ describe('ensureParent, writePrivateTextAtomic, and readPrivateText', () => {
       'UnsafeFile',
       'Configuration paths must not contain symlinks.',
     );
+
+    // Regular file as a parent path segment triggers assertPlainDirectory failure.
+    const regularFile = join(root, 'not-a-dir');
+    await writePrivateTextAtomic(regularFile, 'plain');
+    await expectAsyncGatewayError(
+      () => ensureParent(join(regularFile, 'mcp.json')),
+      'UnsafeFile',
+      'Configuration paths must not contain symlinks.',
+    );
+
+    // Non-EEXIST mkdir error (EACCES on read-only 0o500 parent) is rethrown.
+    const readOnlyDir = join(root, 'readonly');
+    await fs.mkdir(readOnlyDir, { mode: 0o700 });
+    await fs.chmod(readOnlyDir, 0o500);
+    try {
+      let caught: unknown;
+      try {
+        await ensureParent(join(readOnlyDir, 'sub', 'mcp.json'));
+      } catch (error) {
+        caught = error;
+      }
+      expect((caught as NodeJS.ErrnoException)?.code).toBe('EACCES');
+    } finally {
+      await fs.chmod(readOnlyDir, 0o700);
+    }
+  });
+
+  test('writePrivateTextAtomic cleans up its temp file when rename fails on a directory target', async () => {
+    const root = await makeTempDir();
+    const targetDir = join(root, 'existing-dir');
+    await fs.mkdir(targetDir, { mode: 0o700 });
+
+    let caught: unknown;
+    try {
+      await writePrivateTextAtomic(targetDir, '{}\n');
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeDefined();
+    expect(await fs.readdir(root)).toEqual(['existing-dir']);
   });
 
   test('readPrivateText refuses symlinked files via O_NOFOLLOW', async () => {
@@ -724,16 +798,34 @@ describe('ensureParent, writePrivateTextAtomic, and readPrivateText', () => {
     );
   });
 
-  test('readPrivateText refuses files with a second hard link and includes .tmp recovery guidance', async () => {
+  test('readPrivateText refuses hard-linked files (nlink === 2 recovery guidance and nlink >= 3 generic) and FIFOs', async () => {
     const root = await makeTempDir();
     const filePath = join(root, 'mcp.json');
     await writePrivateTextAtomic(filePath, '{}\n');
-    await fs.link(filePath, `${filePath}.link`);
+    await fs.link(filePath, `${filePath}.link1`);
 
     await expectAsyncGatewayError(
       () => readPrivateText(filePath),
       'UnsafeFile',
       'The configuration file has a second hard link. If the app stopped while creating it, delete the hidden .mcp.json.<id>.tmp or .mcp.jsonc.<id>.tmp file in the same folder, then reopen the app.',
+    );
+
+    // Three hard links (nlink === 3) falls through to the generic UnsafeFile message.
+    await fs.link(filePath, `${filePath}.link2`);
+    await expectAsyncGatewayError(
+      () => readPrivateText(filePath),
+      'UnsafeFile',
+      'The configuration must be an owner-only regular file with no hard links.',
+    );
+
+    // Non-regular FIFO file is refused by safeFile.
+    const fifoPath = join(root, 'mcp.fifo');
+    const mkfifoResult = Bun.spawnSync(['/usr/bin/mkfifo', '-m', '600', fifoPath]);
+    expect(mkfifoResult.exitCode).toBe(0);
+    await expectAsyncGatewayError(
+      () => readPrivateText(fifoPath),
+      'UnsafeFile',
+      'The configuration must be an owner-only regular file with no hard links.',
     );
   });
 
@@ -885,6 +977,25 @@ describe('ConfigStore', () => {
     );
   });
 
+  test('read() propagates non-ENOENT exists() errors as ConfigIO when parent dir lacks execute bit', async () => {
+    const root = await makeTempDir();
+    const lockedDir = join(root, 'no-exec');
+    const jsonPath = join(lockedDir, 'mcp.json');
+    const store = new ConfigStore(jsonPath);
+    await store.initialize(async () => ({ port: 3333, token: GW_TOKEN }));
+
+    await fs.chmod(lockedDir, 0o600);
+    try {
+      await expectAsyncGatewayError(
+        () => store.read(),
+        'ConfigIO',
+        'Configuration file access failed.',
+      );
+    } finally {
+      await fs.chmod(lockedDir, 0o700);
+    }
+  });
+
   test('read() before initialize() wraps missing-file ENOENT into ConfigIO and save() refuses a symlinked lock file', async () => {
     const root = await makeTempDir();
     const jsonPath = join(root, 'mcp.json');
@@ -920,10 +1031,18 @@ describe('ConfigStore', () => {
     );
   });
 
-  test('save() updates config with matching revision and throws StaleRevision on mismatch', async () => {
+  test('save() rejects invalid config text without modifying disk, updates on matching revision, and throws StaleRevision on mismatch', async () => {
     const root = await makeTempDir();
     const store = new ConfigStore(join(root, 'mcp.json'));
     const initial = await store.initialize(async () => ({ port: 3333, token: GW_TOKEN }));
+
+    // Invalid config text with preValidated=false rejects with InvalidConfig and leaves disk untouched.
+    await expectAsyncGatewayError(
+      () => store.save(`${makeConfig({ port: 0 })}\n`, initial.revision, false),
+      'InvalidConfig',
+      'The listener port must be an integer from 1 to 65535.',
+    );
+    expect(await store.read()).toEqual(initial);
 
     // Saving identical content returns the same revision.
     const unchanged = await store.save(initial.text, initial.revision);

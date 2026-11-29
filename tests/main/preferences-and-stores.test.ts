@@ -71,7 +71,7 @@ describe('preferences-store', () => {
     }
   });
 
-  test('readPrivateJson returns invalid on malformed JSON, non-object, or wrong schema_version', async () => {
+  test('readPrivateJson returns invalid on malformed JSON, non-object, wrong schema_version, or throwing parse callback', async () => {
     const dir = await makeTempDir();
     const cases: Array<[string, string]> = [
       ['malformed.json', '{not-json'],
@@ -79,6 +79,7 @@ describe('preferences-store', () => {
       ['null.json', 'null'],
       ['missing-schema.json', JSON.stringify({ value: 'x' })],
       ['wrong-schema.json', JSON.stringify({ schema_version: 2, value: 'x' })],
+      ['string-schema.json', JSON.stringify({ schema_version: '1', value: 'x' })],
     ];
     for (const [name, content] of cases) {
       const filePath = join(dir, name);
@@ -88,6 +89,17 @@ describe('preferences-store', () => {
       const result = await readPrivateJson(filePath, (record) => record.value);
       expect(result).toEqual({ status: 'invalid' });
     }
+
+    const validPath = join(dir, 'throwing-parse.json');
+    await writeFile(validPath, JSON.stringify({ schema_version: 1, value: 'ok' }), {
+      mode: 0o600,
+    });
+    await chmod(validPath, 0o600);
+
+    const throwingResult = await readPrivateJson(validPath, () => {
+      throw new Error('validator crashed');
+    });
+    expect(throwingResult).toEqual({ status: 'invalid' });
   });
 
   test('readPrivateJson returns invalid when validator callback returns undefined', async () => {
@@ -104,20 +116,33 @@ describe('preferences-store', () => {
     expect(result).toEqual({ status: 'invalid' });
   });
 
-  test('readPrivateJson returns invalid when file exceeds MAX_PREFERENCE_BYTES (64 KiB)', async () => {
+  test('readPrivateJson accepts exact MAX_PREFERENCE_BYTES (65,536 bytes) and rejects 65,537 bytes', async () => {
     const dir = await makeTempDir();
-    const filePath = join(dir, 'oversized.json');
     const prefix = '{"schema_version":1,"pad":"';
     const suffix = '"}';
-    const payload = `${prefix}${'x'.repeat(65_537 - prefix.length - suffix.length)}${suffix}`;
-    expect(Buffer.byteLength(payload, 'utf8')).toBe(65_537);
-    await writeFile(filePath, payload, { mode: 0o600 });
-    await chmod(filePath, 0o600);
 
-    const result = await readPrivateJson(filePath, (record) =>
+    const exactPad = 'x'.repeat(65_536 - prefix.length - suffix.length);
+    const exactPayload = `${prefix}${exactPad}${suffix}`;
+    expect(Buffer.byteLength(exactPayload, 'utf8')).toBe(65_536);
+    const exactPath = join(dir, 'exact.json');
+    await writeFile(exactPath, exactPayload, { mode: 0o600 });
+    await chmod(exactPath, 0o600);
+
+    const exactResult = await readPrivateJson(exactPath, (record) =>
       typeof record.pad === 'string' ? record.pad : undefined,
     );
-    expect(result).toEqual({ status: 'invalid' });
+    expect(exactResult).toEqual({ status: 'ok', value: exactPad });
+
+    const oversizedPayload = `${prefix}${'x'.repeat(65_537 - prefix.length - suffix.length)}${suffix}`;
+    expect(Buffer.byteLength(oversizedPayload, 'utf8')).toBe(65_537);
+    const oversizedPath = join(dir, 'oversized.json');
+    await writeFile(oversizedPath, oversizedPayload, { mode: 0o600 });
+    await chmod(oversizedPath, 0o600);
+
+    const oversizedResult = await readPrivateJson(oversizedPath, (record) =>
+      typeof record.pad === 'string' ? record.pad : undefined,
+    );
+    expect(oversizedResult).toEqual({ status: 'invalid' });
   });
 
   test('writePrivateJsonAtomic creates parent directories with 0o700 and target file with 0o600', async () => {
@@ -223,7 +248,7 @@ describe('KeyReminderStore', () => {
     expect(reopened.retired).toBe(true);
   });
 
-  test('falls back safely to retired: false when key-reminder.json has an invalid retired field', async () => {
+  test('rejects retired: false and non-boolean retired values as invalid', async () => {
     const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
       const dir = await makeTempDir();
@@ -232,7 +257,34 @@ describe('KeyReminderStore', () => {
       const store = await KeyReminderStore.open(dir, true);
       expect(store.retired).toBe(false);
       expect(errorSpy).toHaveBeenCalledTimes(1);
+
+      const falseDir = await makeTempDir();
+      await writePrivateJsonAtomic(join(falseDir, 'key-reminder.json'), { retired: false });
+
+      const falseStore = await KeyReminderStore.open(falseDir, true);
+      expect(falseStore.retired).toBe(false);
+      expect(errorSpy).toHaveBeenCalledTimes(2);
     } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  test('open(dir, false) when already retired: true does not rewrite key-reminder.json', async () => {
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+    const dir = await makeTempDir();
+    try {
+      const filePath = join(dir, 'key-reminder.json');
+      await writePrivateJsonAtomic(filePath, { retired: true });
+      const beforeIno = (await stat(filePath)).ino;
+
+      // Make directory read-only so any attempted atomic rewrite would fail and log an error.
+      await chmod(dir, 0o500);
+      const store = await KeyReminderStore.open(dir, false);
+      expect(store.retired).toBe(true);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect((await stat(filePath)).ino).toBe(beforeIno);
+    } finally {
+      await chmod(dir, 0o700);
       errorSpy.mockRestore();
     }
   });
@@ -276,7 +328,7 @@ describe('WhatsNewStore', () => {
     });
   });
 
-  test('queues installed version on existing install when missing or older, then persists 0o600 seen-version.json on dismiss()', async () => {
+  test('queues installed version on existing install when missing or older, persists 0o600 seen-version.json on dismiss(), and skips disk write on second dismiss()', async () => {
     const missingDir = await makeTempDir();
     const missingStore = await WhatsNewStore.open(missingDir, '0.9.0', true);
     expect(missingStore.pending).toBe('0.9.0');
@@ -298,8 +350,58 @@ describe('WhatsNewStore', () => {
       version: '0.9.0',
     });
 
+    // Second dismiss() must be a no-op and skip disk writes entirely.
+    await rm(filePath);
+    await store.dismiss();
+    expect(await readdir(upgradeDir)).toEqual([]);
+
+    // Restore file and confirm reopen sees dismissed version.
+    await writePrivateJsonAtomic(filePath, { version: '0.9.0' });
     const reopened = await WhatsNewStore.open(upgradeDir, '0.9.0', true);
     expect(reopened.pending).toBeNull();
+  });
+
+  test('handles corrupt seen-version.json on existing and fresh installs and preserves pre-existing older seen-version.json on fresh install', async () => {
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // Existing install with corrupt seen-version.json: queues installedVersion and logs error.
+      const corruptExistingDir = await makeTempDir();
+      const corruptExistingPath = join(corruptExistingDir, 'seen-version.json');
+      await writeFile(corruptExistingPath, '{corrupt', { mode: 0o600 });
+      await chmod(corruptExistingPath, 0o600);
+
+      const existingStore = await WhatsNewStore.open(corruptExistingDir, '0.9.0', true);
+      expect(existingStore.pending).toBe('0.9.0');
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+
+      // Fresh install with corrupt seen-version.json: logs error and auto-dismisses.
+      const corruptFreshDir = await makeTempDir();
+      const corruptFreshPath = join(corruptFreshDir, 'seen-version.json');
+      await writeFile(corruptFreshPath, '{corrupt', { mode: 0o600 });
+      await chmod(corruptFreshPath, 0o600);
+
+      const freshCorruptStore = await WhatsNewStore.open(corruptFreshDir, '0.9.0', false);
+      expect(freshCorruptStore.pending).toBeNull();
+      expect(errorSpy).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(await readFile(corruptFreshPath, 'utf8'))).toEqual({
+        schema_version: 1,
+        version: '0.9.0',
+      });
+
+      // Fresh install with pre-existing older seen-version.json: does not auto-dismiss.
+      const olderFreshDir = await makeTempDir();
+      const olderFreshPath = join(olderFreshDir, 'seen-version.json');
+      await writePrivateJsonAtomic(olderFreshPath, { version: '0.8.3' });
+
+      const olderFreshStore = await WhatsNewStore.open(olderFreshDir, '0.9.0', false);
+      expect(olderFreshStore.pending).toBe('0.9.0');
+      expect(JSON.parse(await readFile(olderFreshPath, 'utf8'))).toEqual({
+        schema_version: 1,
+        version: '0.8.3',
+      });
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   test('does not queue or write anything when installedVersion is null (dev / non-stable build)', async () => {

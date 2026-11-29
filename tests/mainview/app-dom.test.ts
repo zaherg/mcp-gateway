@@ -942,3 +942,578 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     expect(isWindowDragTarget(null)).toBe(false);
   });
 });
+
+describe('AppView subscriptions, view branches, and child onEmit DOM wiring', () => {
+  test('handles live snapshot pushes, menu-command navigation/clean reload, and system-appearance matchMedia subscription lifecycle', async () => {
+    const origMatchMedia = window.matchMedia;
+    let prefersDark = false;
+    const listeners = new Set<(e: MediaQueryListEvent) => void>();
+    let addCalls = 0;
+    let removeCalls = 0;
+
+    window.matchMedia = ((query: string) =>
+      ({
+        matches: query.includes('dark') ? prefersDark : false,
+        media: query,
+        onchange: null,
+        addEventListener: (_type: string, fn: (e: MediaQueryListEvent) => void) => {
+          addCalls += 1;
+          listeners.add(fn);
+        },
+        removeEventListener: (_type: string, fn: (e: MediaQueryListEvent) => void) => {
+          removeCalls += 1;
+          listeners.delete(fn);
+        },
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => true,
+      }) as unknown as MediaQueryList) as typeof window.matchMedia;
+
+    try {
+      let snapshotCalls = 0;
+      const initialSnap = makeSnapshot({
+        appearance: 'system',
+        gateway: {
+          running: false,
+          revision: DEFAULT_REVISION,
+          configText: makeConfigText({ bear: { command: '/usr/bin/bear' } }),
+        },
+      });
+      const mockBundle = createMockAppClient(initialSnap, {
+        snapshot: async () => {
+          snapshotCalls += 1;
+          return {
+            ok: true,
+            value:
+              snapshotCalls === 1
+                ? initialSnap
+                : makeSnapshot({
+                    appearance: 'system',
+                    gateway: {
+                      running: true,
+                      revision: SECOND_REVISION,
+                      configText: makeConfigText({ bear: { command: '/usr/bin/bear' } }),
+                    },
+                  }),
+          };
+        },
+      });
+
+      const view = await mountApp(mockBundle.client);
+      await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+      // 1. system-appearance subscription is active while appearance === "system"
+      await waitFor(() => {
+        expect(addCalls).toBeGreaterThanOrEqual(1);
+        expect(listeners.size).toBe(1);
+      });
+      expect(document.documentElement.dataset.appearance).toBe('light');
+
+      prefersDark = true;
+      for (const listener of listeners) {
+        listener({ matches: true } as MediaQueryListEvent);
+      }
+      await waitFor(() => {
+        expect(document.documentElement.dataset.appearance).toBe('dark');
+      });
+
+      prefersDark = false;
+      for (const listener of listeners) {
+        listener({ matches: false } as MediaQueryListEvent);
+      }
+      await waitFor(() => {
+        expect(document.documentElement.dataset.appearance).toBe('light');
+      });
+
+      // 2. External emitSnapshot updates DOM live and tears down system-appearance when switching to "dark"
+      mockBundle.emitSnapshot(
+        makeSnapshot({
+          appearance: 'dark',
+          gateway: {
+            running: true,
+            revision: SECOND_REVISION,
+            configText: makeConfigText({ bear: { command: '/usr/bin/bear' } }),
+          },
+        }),
+      );
+      await waitFor(() => {
+        expect(view.getByRole('button', { name: t('common.stopGateway') })).toBeTruthy();
+        expect(document.documentElement.dataset.appearance).toBe('dark');
+        expect(removeCalls).toBeGreaterThanOrEqual(1);
+        expect(listeners.size).toBe(0);
+      });
+
+      // 3. menu-command tab navigation and clean-doc gateway:reload (no confirmDiscard)
+      mockBundle.emitMenuCommand('tab:logs');
+      await view.findByRole('heading', { level: 1, name: t('shell.title.logs') });
+
+      mockBundle.emitMenuCommand('tab:settings');
+      await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+
+      mockBundle.emitMenuCommand('tab:raw-config');
+      await waitFor(() => {
+        expect(
+          view.container.querySelector('button.raw-heading')?.getAttribute('aria-expanded'),
+        ).toBe('true');
+      });
+
+      mockBundle.emitMenuCommand('tab:overview');
+      await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+      const callsBeforeReload = snapshotCalls;
+      mockBundle.emitMenuCommand('gateway:reload');
+      await waitFor(() => {
+        expect(snapshotCalls).toBe(callsBeforeReload + 1);
+      });
+      expect(mockBundle.calls.confirmDiscard).toBe(0);
+    } finally {
+      window.matchMedia = origMatchMedia;
+      delete document.documentElement.dataset.appearance;
+    }
+  });
+
+  test('renders LogsView while snapshot is still loading, disables fieldset while busy, and guards Updates modal when unsupported/restarting/updateBusy', async () => {
+    const pendingSnapshot = deferred<AppResult<AppSnapshot>>();
+    const pendingStart = deferred<AppResult<AppSnapshot>>();
+    const pendingCheck = deferred<AppResult<AppSnapshot['update']>>();
+    let startCalls = 0;
+    const loadedSnap = makeSnapshot({
+      gateway: {
+        running: false,
+        revision: DEFAULT_REVISION,
+        configText: makeConfigText({
+          liveErr: { command: '/usr/bin/live' },
+          offlineOn: { command: '/usr/bin/offline' },
+          offlineOff: { command: '/usr/bin/disabled', disabled: true },
+        }),
+        servers: [
+          {
+            name: 'liveErr',
+            status: 'error',
+            enabled: true,
+            endpoint: '/mcp/liveErr',
+            error: { occurrenceId: 'srv-1', code: 'BackendFailure', message: 'Process crashed' },
+          },
+        ],
+      },
+      update: { supported: true, phase: 'available', availableVersion: '0.11.0' },
+    });
+
+    const mockBundle = createMockAppClient(loadedSnap, {
+      snapshot: () => pendingSnapshot.promise,
+      start: () => {
+        startCalls += 1;
+        return pendingStart.promise;
+      },
+      updatesCheck: () => {
+        mockBundle.calls.updatesCheck += 1;
+        return pendingCheck.promise;
+      },
+    });
+
+    try {
+      const view = await mountApp(mockBundle.client);
+      expect(view.getByText(t('app.connecting'))).toBeTruthy();
+
+      // Switching to Logs while !snapshot renders LogsView instead of connecting spinner
+      const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
+      fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.logs') }));
+      await view.findByRole('heading', { level: 1, name: t('shell.title.logs') });
+      expect(view.queryByText(t('app.connecting')) === null).toBe(true);
+
+      // Resolve snapshot and switch back to Overview
+      pendingSnapshot.resolve({ ok: true, value: loadedSnap });
+      fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.overview') }));
+      await view.findByText('Process crashed');
+
+      // Overview server rows: hasLive: false disables copy button; liveError is displayed
+      const rows = Array.from(view.container.querySelectorAll('article'));
+      expect(rows).toHaveLength(3);
+      const liveRow = must(
+        rows.find((r) => r.textContent?.includes('liveErr')),
+        'liveErr row',
+      );
+      const offlineRow = must(
+        rows.find((r) => r.textContent?.includes('offlineOn')),
+        'offlineOn row',
+      );
+      const disabledRow = must(
+        rows.find((r) => r.textContent?.includes('offlineOff')),
+        'offlineOff row',
+      );
+      expect(
+        (
+          within(liveRow).getByRole('button', {
+            name: t('overview.copyClientConfig'),
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false);
+      expect(
+        (
+          within(offlineRow).getByRole('button', {
+            name: t('overview.copyClientConfig'),
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+      expect(
+        (
+          within(disabledRow).getByRole('button', {
+            name: t('overview.copyClientConfig'),
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+
+      // Starting gateway sets busy -> <fieldset disabled>
+      fireEvent.click(view.getByRole('button', { name: t('common.startGateway') }));
+      await waitFor(() => {
+        expect(startCalls).toBe(1);
+        const fieldset = view.container.querySelector(
+          'main fieldset',
+        ) as HTMLFieldSetElement | null;
+        expect(fieldset?.disabled).toBe(true);
+      });
+      pendingStart.resolve({
+        ok: true,
+        value: makeSnapshot({
+          ...loadedSnap,
+          gateway: { ...loadedSnap.gateway, running: true },
+        }),
+      });
+      await waitFor(() => {
+        const fieldset = view.container.querySelector(
+          'main fieldset',
+        ) as HTMLFieldSetElement | null;
+        expect(fieldset?.disabled).toBe(false);
+      });
+
+      // Updates modal: updateBusy blocks Escape cancel from closing dialog
+      mockBundle.emitMenuCommand('updates:open');
+      const updatesDialog = await view.findByRole('dialog', { name: t('common.updates') });
+      fireEvent.click(within(updatesDialog).getByRole('button', { name: t('updates.check') }));
+      await waitFor(() => {
+        expect(mockBundle.calls.updatesCheck).toBe(1);
+        expect(
+          (
+            within(updatesDialog).getByRole('button', {
+              name: t('common.closeDialog'),
+            }) as HTMLButtonElement
+          ).disabled,
+        ).toBe(true);
+      });
+      updatesDialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+      await flushDom();
+      expect(view.queryByRole('dialog', { name: t('common.updates') }) !== null).toBe(true);
+
+      // Resolving updatesCheck with restarting closes Updates modal automatically
+      pendingCheck.resolve({
+        ok: true,
+        value: { ...loadedSnap.update, phase: 'restarting' },
+      });
+      await waitFor(() => {
+        expect(view.queryByRole('dialog') === null).toBe(true);
+      });
+
+      // Unsupported updates hides Updates modal even when requested via menu
+      mockBundle.emitSnapshot(
+        makeSnapshot({
+          update: { supported: false, phase: 'idle' },
+        }),
+      );
+      await flushDom();
+      mockBundle.emitMenuCommand('updates:open');
+      await flushDom();
+      expect(view.queryByRole('dialog') === null).toBe(true);
+    } finally {
+      pendingSnapshot.resolve({ ok: true, value: loadedSnap });
+      pendingStart.resolve({ ok: true, value: loadedSnap });
+      pendingCheck.resolve({ ok: true, value: loadedSnap.update });
+    }
+  });
+
+  test('wires all UpdatesView, KeyMigrationView, and ServerEditorView child emits in DOM', async () => {
+    const initialSnap = makeSnapshot({
+      keyReminder: true,
+      gateway: {
+        configText: makeConfigText({}),
+        revision: DEFAULT_REVISION,
+        keyMigration: { gateway: true, servers: [] },
+      },
+      update: { supported: true, phase: 'available', availableVersion: '1.2.0' },
+    });
+    const mockBundle = createMockAppClient(initialSnap, {
+      updatesCheck: async () => {
+        mockBundle.calls.updatesCheck += 1;
+        return { ok: false, error: { code: 'NetError', message: 'Offline' } };
+      },
+      updatesInstall: async () => {
+        mockBundle.calls.updatesInstall += 1;
+        return { ok: true, value: { ...initialSnap.update, phase: 'ready' } };
+      },
+    });
+
+    const view = await mountApp(mockBundle.client);
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+    // 1. UpdatesView emits: Check (error -> DismissError), ToggleAutomatic, Install, Restart
+    mockBundle.emitMenuCommand('updates:open');
+    const updatesDialog = await view.findByRole('dialog', { name: t('common.updates') });
+    fireEvent.click(within(updatesDialog).getByRole('button', { name: t('updates.check') }));
+    await waitFor(() => {
+      expect(within(updatesDialog).getByRole('alert').textContent).toContain('Offline');
+    });
+    fireEvent.click(
+      within(within(updatesDialog).getByRole('alert')).getByRole('button', {
+        name: t('common.dismissError'),
+      }),
+    );
+    await waitFor(() => {
+      expect(within(updatesDialog).queryByRole('alert') === null).toBe(true);
+    });
+
+    // Toggle automatic updates
+    const autoSwitch = within(updatesDialog).getByRole('switch');
+    fireEvent.click(autoSwitch);
+    await waitFor(() => {
+      expect(mockBundle.calls.updatesSetAutomatic).toEqual([{ automatic: false }]);
+    });
+
+    // Install (available -> ready), wait until phase is ready & button re-enabled, then Restart
+    fireEvent.click(within(updatesDialog).getByRole('button', { name: 'Install and Relaunch' }));
+    await waitFor(() => {
+      expect(mockBundle.calls.updatesInstall).toBe(1);
+      expect(within(updatesDialog).getByRole('status').textContent).toBe(
+        t('updates.status.readyVersion', { version: '1.2.0' }),
+      );
+      expect(
+        (
+          within(updatesDialog).getByRole('button', {
+            name: 'Install and Relaunch',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false);
+    });
+    fireEvent.click(within(updatesDialog).getByRole('button', { name: 'Install and Relaunch' }));
+    await waitFor(() => {
+      expect(mockBundle.calls.updatesRestart).toBe(1);
+      expect(view.queryByRole('dialog') === null).toBe(true);
+    });
+
+    // 2. KeyMigrationView emits: Continue -> Move -> Done, then Keep keys in file
+    fireEvent.click(view.getByRole('button', { name: t('keys.review') }));
+    const kmDialog = await view.findByRole('dialog', { name: t('keys.title') });
+    fireEvent.click(within(kmDialog).getByRole('button', { name: t('keys.continue') }));
+    await within(kmDialog).findByRole('button', { name: t('keys.moveOne') });
+    fireEvent.click(within(kmDialog).getByRole('button', { name: t('keys.moveOne') }));
+    await waitFor(() => {
+      expect(mockBundle.calls.migrateKeys).toHaveLength(1);
+      expect(within(kmDialog).getByRole('status').textContent).toContain(t('keys.moved'));
+    });
+    fireEvent.click(within(kmDialog).getByRole('button', { name: t('keys.done') }));
+    await waitFor(() => {
+      expect(view.queryByRole('dialog') === null).toBe(true);
+    });
+
+    // Reopen KeyMigration -> Keep keys in file calls dismissKeyReminder
+    fireEvent.click(view.getByRole('button', { name: t('keys.review') }));
+    const kmDialog2 = await view.findByRole('dialog', { name: t('keys.title') });
+    fireEvent.click(within(kmDialog2).getByRole('button', { name: t('keys.keep') }));
+    await waitFor(() => {
+      expect(mockBundle.calls.dismissKeyReminder).toBe(1);
+      expect(view.queryByRole('dialog') === null).toBe(true);
+    });
+
+    // 3. Overview Bear preset -> ServerEditorView empty custom key submit -> editorError alert -> DismissedEditorError -> Close
+    fireEvent.click(view.getByRole('button', { name: t('overview.bearPreset') }));
+    const editorDialog = await view.findByRole('dialog', { name: t('editor.addTitle') });
+    const nameInput = within(editorDialog).getByLabelText(t('editor.name')) as HTMLInputElement;
+    expect(nameInput.value).toBe('bear');
+    const authSelect = within(editorDialog).getByLabelText(t('editor.auth')) as HTMLSelectElement;
+    fireEvent.change(authSelect, { target: { value: 'custom' } });
+    await flushDom();
+    fireEvent.submit(must(editorDialog.querySelector('form'), 'editor form'));
+    await waitFor(() => {
+      expect(editorDialog.querySelector('[data-slot="alert"]') !== null).toBe(true);
+    });
+    const editorAlert = must(
+      editorDialog.querySelector('[data-slot="alert"]') as HTMLElement | null,
+      'editor alert',
+    );
+    expect(editorAlert.textContent).toContain(t('app.serverKeyEmpty'));
+    fireEvent.click(
+      within(editorAlert).getByRole('button', {
+        name: t('common.dismissError'),
+      }),
+    );
+    await waitFor(() => {
+      expect(editorDialog.querySelector('[data-slot="alert"]') === null).toBe(true);
+    });
+    fireEvent.click(within(editorDialog).getByRole('button', { name: t('common.closeDialog') }));
+    await waitFor(() => {
+      expect(view.queryByRole('dialog') === null).toBe(true);
+    });
+  });
+
+  test('wires OverviewView and SettingsView child emits (toggle/delete/copy-error/key-reminder/start-stop/retryLogin/token-visibility/appearance/language/advanced)', async () => {
+    let stopCalls = 0;
+    const initialText = makeConfigText(
+      { bear: { command: '/usr/bin/bear' } },
+      { launchAtLogin: true },
+    );
+    const initialSnap = makeSnapshot({
+      keyReminder: true,
+      login: { supported: true, enabled: false, error: 'Permission needed' },
+      language: {
+        preference: 'system',
+        locale: 'en_US',
+        system: 'en_US',
+        available: ['en_US', 'de_DE'],
+      },
+      gateway: {
+        running: true,
+        configText: initialText,
+        revision: DEFAULT_REVISION,
+        keyMigration: { gateway: false, servers: ['bear'] },
+        servers: [
+          {
+            name: 'bear',
+            status: 'mounted',
+            enabled: true,
+            endpoint: '/mcp/bear',
+            error: null,
+          },
+        ],
+      },
+    });
+    const mockBundle = createMockAppClient(initialSnap, {
+      stop: async () => {
+        stopCalls += 1;
+        const next = {
+          ...initialSnap,
+          gateway: { ...initialSnap.gateway, running: false },
+        };
+        mockBundle.emitSnapshot(next);
+        return { ok: true, value: next };
+      },
+      copyClientConfig: async () => ({
+        ok: false,
+        error: { code: 'ClipboardError', message: 'Clipboard locked' },
+      }),
+    });
+
+    const view = await mountApp(mockBundle.client);
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+    // Overview: Stop gateway
+    fireEvent.click(view.getByRole('button', { name: t('common.stopGateway') }));
+    await waitFor(() => {
+      expect(stopCalls).toBe(1);
+    });
+
+    // Overview: Dismiss key reminder
+    fireEvent.click(view.getByRole('button', { name: t('keys.dismiss') }));
+    await waitFor(() => {
+      expect(mockBundle.calls.dismissKeyReminder).toBe(1);
+    });
+
+    // Overview: Copy client config failure -> ReportedError -> DismissedError
+    fireEvent.click(view.getByRole('button', { name: t('overview.copyClientConfig') }));
+    await waitFor(() => {
+      expect(view.getByRole('alert').textContent).toContain('Clipboard locked');
+    });
+    fireEvent.click(
+      within(view.getByRole('alert')).getByRole('button', { name: t('common.dismissError') }),
+    );
+    await waitFor(() => {
+      expect(view.queryByRole('alert') === null).toBe(true);
+    });
+
+    // Overview: Toggle server switch -> saveConfig
+    const serverSwitch = view.getByRole('switch', { name: t('overview.stop') });
+    fireEvent.click(serverSwitch);
+    await waitFor(() => {
+      expect(mockBundle.calls.saveConfig).toHaveLength(1);
+    });
+
+    // Overview: Delete server -> confirmDeleteServer -> saveConfig
+    fireEvent.click(view.getByRole('button', { name: t('overview.delete', { name: 'bear' }) }));
+    await waitFor(() => {
+      expect(mockBundle.calls.confirmDeleteServer).toEqual([{ name: 'bear' }]);
+      expect(mockBundle.calls.saveConfig).toHaveLength(2);
+    });
+
+    // Switch to SettingsView
+    const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+
+    // Settings: retryLogin button rendered & clickable
+    fireEvent.click(view.getByRole('button', { name: t('draft.retryLogin') }));
+    await waitFor(() => {
+      expect(mockBundle.calls.saveConfig).toHaveLength(3);
+    });
+
+    // Settings: Show/Hide token toggle
+    const tokenInput = must(
+      view.container.querySelector('#settings-token') as HTMLInputElement | null,
+      '#settings-token',
+    );
+    expect(tokenInput.type).toBe('password');
+    fireEvent.click(view.getByRole('button', { name: t('settings.showToken') }));
+    await waitFor(() => {
+      expect(
+        (view.container.querySelector('#settings-token') as HTMLInputElement | null)?.type,
+      ).toBe('text');
+    });
+
+    // Settings: Reveal config, Open in External Editor, Import External Servers, Open Key Migration
+    const settingsSection = must(
+      view.container.querySelector('main fieldset > section') as HTMLElement | null,
+      'settings section',
+    );
+    fireEvent.click(within(settingsSection).getByRole('button', { name: t('raw.showInFinder') }));
+    await waitFor(() => {
+      expect(mockBundle.calls.revealConfig).toBe(1);
+    });
+
+    fireEvent.click(
+      within(settingsSection).getByRole('button', { name: 'Open in External Editor' }),
+    );
+    await waitFor(() => {
+      expect(mockBundle.calls.openConfigInEditor).toBe(1);
+    });
+
+    fireEvent.click(
+      within(settingsSection).getByRole('button', {
+        name: 'Import Servers from Claude Desktop / Cursor',
+      }),
+    );
+    await waitFor(() => {
+      expect(mockBundle.calls.importExternalServers).toHaveLength(1);
+    });
+
+    // Settings: Appearance and Language selects (verifies live German translation too)
+    const appearanceSelect = must(
+      view.container.querySelector('#settings-appearance') as HTMLSelectElement | null,
+      '#settings-appearance',
+    );
+    fireEvent.change(appearanceSelect, { target: { value: 'dark' } });
+    await waitFor(() => {
+      expect(mockBundle.calls.setAppearance).toEqual([{ preference: 'dark' }]);
+    });
+
+    const languageSelect = must(
+      view.container.querySelector('#settings-language') as HTMLSelectElement | null,
+      '#settings-language',
+    );
+    fireEvent.change(languageSelect, { target: { value: 'de_DE' } });
+    await waitFor(() => {
+      expect(mockBundle.calls.setLanguage).toEqual([{ preference: 'de_DE' }]);
+      expect(document.documentElement.lang).toBe('de-DE');
+    });
+
+    // hasMovableKeys button opens KeyMigration modal (now localized in de_DE)
+    const tDe = translator('de_DE');
+    fireEvent.click(within(settingsSection).getByRole('button', { name: tDe('keys.title') }));
+    await view.findByRole('dialog', { name: tDe('keys.title') });
+  });
+});

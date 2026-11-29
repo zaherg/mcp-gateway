@@ -3,6 +3,8 @@ import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { undoDepth } from '@codemirror/commands';
 import { indentUnit, language, matchBrackets, syntaxTree } from '@codemirror/language';
 import { EditorState } from '@codemirror/state';
+import { EditorView, runScopeHandlers } from '@codemirror/view';
+import { classHighlighter, highlightTree } from '@lezer/highlight';
 import { Redacted } from 'effect';
 
 import {
@@ -16,7 +18,7 @@ import {
 import { jsonEditing } from '@mcp-gateway/mainview/lib/json-editing';
 import { generateToken } from '@mcp-gateway/mainview/lib/token';
 import type { AppSnapshot, MenuCommand } from '@mcp-gateway/shared/types';
-import { installDomEnvironment } from '../helpers/dom';
+import { cleanupDom, installDomEnvironment } from '../helpers/dom';
 import { makeSnapshot } from '../helpers/mainview';
 
 describe('generateToken', () => {
@@ -71,6 +73,87 @@ describe('jsonEditing', () => {
     expect(undoDepth(state)).toBe(0);
     const updated = state.update({ changes: { from: doc.length, insert: '\n' } }).state;
     expect(undoDepth(updated)).toBe(1);
+  });
+
+  test('highlights JSON property keys with tok-propertyName and string values with tok-string', () => {
+    const doc = '{\n  "gateway": { "host": "127.0.0.1", "port": 3100 }\n}';
+    const state = EditorState.create({ doc, extensions: jsonEditing });
+
+    const tokens: Array<{ text: string; classes: string }> = [];
+    highlightTree(syntaxTree(state), classHighlighter, (from, to, classes) => {
+      tokens.push({ text: doc.slice(from, to), classes });
+    });
+
+    expect(
+      tokens.some((tok) => tok.text === '"gateway"' && tok.classes.includes('tok-propertyName')),
+    ).toBe(true);
+    expect(
+      tokens.some((tok) => tok.text === '"host"' && tok.classes.includes('tok-propertyName')),
+    ).toBe(true);
+    expect(
+      tokens.some((tok) => tok.text === '"port"' && tok.classes.includes('tok-propertyName')),
+    ).toBe(true);
+    const hostValueToken = tokens.find((tok) => tok.text === '"127.0.0.1"');
+    expect(hostValueToken?.classes).toContain('tok-string');
+    expect(hostValueToken?.classes).not.toContain('tok-propertyName');
+  });
+
+  test('supports Tab indentation and history undo/redo keymap bindings in a mounted EditorView', async () => {
+    installDomEnvironment();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const initialDoc = '{\n"port": 3100\n}';
+    const view = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: initialDoc,
+        selection: { anchor: 2 },
+        extensions: jsonEditing,
+      }),
+    });
+
+    try {
+      // Property key DOM span receives tok-propertyName class from syntaxHighlighting(classHighlighter).
+      const propSpans = Array.from(view.dom.querySelectorAll('.tok-propertyName')).map(
+        (el) => el.textContent,
+      );
+      expect(propSpans).toContain('"port"');
+
+      // Tab inserts 2-space indent via indentWithTab.
+      const tabHandled = runScopeHandlers(
+        view,
+        new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', cancelable: true }),
+        'editor',
+      );
+      expect(tabHandled).toBe(true);
+      expect(view.state.doc.toString()).toBe('{\n  "port": 3100\n}');
+      expect(undoDepth(view.state)).toBe(1);
+
+      // History keymap undo (Mod-z) / redo (Mod-Shift-z): CodeMirror resolves Mod
+      // at module-load time from navigator.platform (Meta on Mac, Ctrl otherwise).
+      const dispatchMod = (key: string, code: string, shiftKey = false) =>
+        runScopeHandlers(
+          view,
+          new KeyboardEvent('keydown', { key, code, metaKey: true, shiftKey, cancelable: true }),
+          'editor',
+        ) ||
+        runScopeHandlers(
+          view,
+          new KeyboardEvent('keydown', { key, code, ctrlKey: true, shiftKey, cancelable: true }),
+          'editor',
+        );
+
+      const undoHandled = dispatchMod('z', 'KeyZ', false);
+      expect(undoHandled).toBe(true);
+      expect(view.state.doc.toString()).toBe(initialDoc);
+
+      const redoHandled = dispatchMod('z', 'KeyZ', true);
+      expect(redoHandled).toBe(true);
+      expect(view.state.doc.toString()).toBe('{\n  "port": 3100\n}');
+    } finally {
+      view.destroy();
+      await cleanupDom();
+    }
   });
 });
 
@@ -331,35 +414,36 @@ describe('formConfig', () => {
   });
 });
 
+interface CapturedRpcConfig {
+  maxRequestTime: number;
+  handlers: {
+    requests: {
+      hasUnsavedRawConfig: () => boolean;
+    };
+    messages: {
+      snapshotChanged: (snapshot: AppSnapshot) => void;
+      menuCommand: (payload: { command: MenuCommand }) => void;
+    };
+  };
+}
+
 describe('renderer RPC bridge and window secret scrubbing (src/mainview/rpc.ts)', () => {
-  test('scrubs window.__electrobunSecretKeyBytes and __electrobunRpcSocketPort, zeroes key bytes on microtask, and routes RPC bridge handlers', async () => {
-    installDomEnvironment();
+  const rpcResolvedPath = Bun.resolveSync('@mcp-gateway/mainview/rpc', import.meta.dir);
 
-    const secretBytes = new Uint8Array([11, 22, 33, 44]);
-    const globalWin = window as unknown as Record<string, unknown>;
-    globalWin.__electrobunSecretKeyBytes = secretBytes;
-    globalWin.__electrobunRpcSocketPort = 54321;
-
-    interface CapturedRpcConfig {
-      maxRequestTime: number;
-      handlers: {
-        requests: {
-          hasUnsavedRawConfig: () => boolean;
-        };
-        messages: {
-          snapshotChanged: (snapshot: AppSnapshot) => void;
-          menuCommand: (payload: { command: MenuCommand }) => void;
-        };
-      };
-    }
-
+  const loadFreshRpc = async () => {
     let capturedConfig: CapturedRpcConfig | null = null;
     let instantiatedRpc: unknown = null;
+    const startWindowDragMock = mock(() => {});
+    const snapshotRequestMock = mock(async () => ({ ok: true as const, value: makeSnapshot() }));
+    const mockRequest = { snapshot: snapshotRequestMock };
 
     class MockElectroview {
       static defineRPC(config: CapturedRpcConfig) {
         capturedConfig = config;
-        return { request: {} };
+        return {
+          request: mockRequest,
+          send: { startWindowDrag: startWindowDragMock },
+        };
       }
 
       constructor(options: { rpc: unknown }) {
@@ -371,7 +455,35 @@ describe('renderer RPC bridge and window secret scrubbing (src/mainview/rpc.ts)'
       Electroview: MockElectroview,
     }));
 
-    const rpcModule = await import('@mcp-gateway/mainview/rpc');
+    delete require.cache[rpcResolvedPath];
+    const rpcModule = (await import(rpcResolvedPath)) as typeof import('@mcp-gateway/mainview/rpc');
+
+    return {
+      rpcModule,
+      capturedConfig: capturedConfig as CapturedRpcConfig | null,
+      instantiatedRpc,
+      startWindowDragMock,
+      snapshotRequestMock,
+      mockRequest,
+    };
+  };
+
+  test('scrubs Uint8Array key bytes, enforces maxRequestTime: 120_000, forwards startWindowDrag, exposes client, and manages concurrent listeners', async () => {
+    installDomEnvironment();
+
+    const secretBytes = new Uint8Array([11, 22, 33, 44]);
+    const globalWin = window as unknown as Record<string, unknown>;
+    globalWin.__electrobunSecretKeyBytes = secretBytes;
+    globalWin.__electrobunRpcSocketPort = 54321;
+
+    const {
+      rpcModule,
+      capturedConfig,
+      instantiatedRpc,
+      startWindowDragMock,
+      snapshotRequestMock,
+      mockRequest,
+    } = await loadFreshRpc();
 
     expect('__electrobunSecretKeyBytes' in window).toBe(false);
     expect('__electrobunRpcSocketPort' in window).toBe(false);
@@ -382,7 +494,19 @@ describe('renderer RPC bridge and window secret scrubbing (src/mainview/rpc.ts)'
     expect(capturedConfig).not.toBeNull();
     expect(instantiatedRpc).not.toBeNull();
     if (!capturedConfig) throw new Error('Expected defineRPC to capture config');
-    const handlers = (capturedConfig as CapturedRpcConfig).handlers;
+    expect(capturedConfig.maxRequestTime).toBe(120_000);
+    const handlers = capturedConfig.handlers;
+
+    // startWindowDrag delegates directly to rpc.send.startWindowDrag().
+    rpcModule.startWindowDrag();
+    expect(startWindowDragMock).toHaveBeenCalledTimes(1);
+
+    // client merges rpc.request with onSnapshotChanged and onMenuCommand.
+    expect(rpcModule.client).toBe(mockRequest as unknown as typeof rpcModule.client);
+    expect(rpcModule.client.onSnapshotChanged).toBe(rpcModule.onSnapshotChanged);
+    expect(rpcModule.client.onMenuCommand).toBe(rpcModule.onMenuCommand);
+    await rpcModule.client.snapshot();
+    expect(snapshotRequestMock).toHaveBeenCalledTimes(1);
 
     // Verify setUnsavedRawConfigChecker wires into hasUnsavedRawConfig request handler.
     expect(handlers.requests.hasUnsavedRawConfig()).toBe(false);
@@ -391,31 +515,81 @@ describe('renderer RPC bridge and window secret scrubbing (src/mainview/rpc.ts)'
     rpcModule.setUnsavedRawConfigChecker(() => false);
     expect(handlers.requests.hasUnsavedRawConfig()).toBe(false);
 
-    // Verify onSnapshotChanged and onMenuCommand dispatch and unsubscribe cleanly.
-    const receivedSnapshots: AppSnapshot[] = [];
-    const receivedCommands: MenuCommand[] = [];
+    // Multiple concurrent listeners: unsubscribing one keeps the other active.
+    const snapshotsA: AppSnapshot[] = [];
+    const snapshotsB: AppSnapshot[] = [];
+    const commandsA: MenuCommand[] = [];
+    const commandsB: MenuCommand[] = [];
 
-    const unsubSnapshot = rpcModule.onSnapshotChanged((snap) => {
-      receivedSnapshots.push(snap);
+    const unsubSnapA = rpcModule.onSnapshotChanged((snap) => {
+      snapshotsA.push(snap);
     });
-    const unsubMenu = rpcModule.onMenuCommand((cmd) => {
-      receivedCommands.push(cmd);
+    const unsubSnapB = rpcModule.onSnapshotChanged((snap) => {
+      snapshotsB.push(snap);
+    });
+    const unsubCmdA = rpcModule.onMenuCommand((cmd) => {
+      commandsA.push(cmd);
+    });
+    const unsubCmdB = rpcModule.onMenuCommand((cmd) => {
+      commandsB.push(cmd);
     });
 
-    const sampleSnapshot = makeSnapshot();
-    handlers.messages.snapshotChanged(sampleSnapshot);
+    const sampleSnapshot1 = makeSnapshot({ revision: 'rev-1' });
+    const sampleSnapshot2 = makeSnapshot({ revision: 'rev-2' });
+    handlers.messages.snapshotChanged(sampleSnapshot1);
     handlers.messages.menuCommand({ command: 'tab:settings' });
 
-    expect(receivedSnapshots).toEqual([sampleSnapshot]);
-    expect(receivedCommands).toEqual(['tab:settings']);
+    expect(snapshotsA).toEqual([sampleSnapshot1]);
+    expect(snapshotsB).toEqual([sampleSnapshot1]);
+    expect(commandsA).toEqual(['tab:settings']);
+    expect(commandsB).toEqual(['tab:settings']);
 
-    unsubSnapshot();
-    unsubMenu();
+    // Unsubscribe listener A; listener B continues receiving events.
+    unsubSnapA();
+    unsubCmdA();
 
-    handlers.messages.snapshotChanged(sampleSnapshot);
+    handlers.messages.snapshotChanged(sampleSnapshot2);
     handlers.messages.menuCommand({ command: 'tab:logs' });
 
-    expect(receivedSnapshots).toHaveLength(1);
-    expect(receivedCommands).toHaveLength(1);
+    expect(snapshotsA).toEqual([sampleSnapshot1]);
+    expect(snapshotsB).toEqual([sampleSnapshot1, sampleSnapshot2]);
+    expect(commandsA).toEqual(['tab:settings']);
+    expect(commandsB).toEqual(['tab:settings', 'tab:logs']);
+
+    // Unsubscribe listener B; neither receives further events.
+    unsubSnapB();
+    unsubCmdB();
+
+    handlers.messages.snapshotChanged(sampleSnapshot1);
+    handlers.messages.menuCommand({ command: 'tab:overview' });
+    expect(snapshotsB).toHaveLength(2);
+    expect(commandsB).toHaveLength(2);
+  });
+
+  test('zeroes plain Array __electrobunSecretKeyBytes on microtask and handles missing/falsy key bytes safely', async () => {
+    installDomEnvironment();
+
+    // 1. Plain Array secret key bytes
+    const plainBytes = [9, 8, 7, 6];
+    const globalWin = window as unknown as Record<string, unknown>;
+    globalWin.__electrobunSecretKeyBytes = plainBytes;
+    globalWin.__electrobunRpcSocketPort = 61234;
+
+    await loadFreshRpc();
+    expect('__electrobunSecretKeyBytes' in window).toBe(false);
+    expect('__electrobunRpcSocketPort' in window).toBe(false);
+    await Promise.resolve();
+    expect(plainBytes).toEqual([0, 0, 0, 0]);
+
+    // 2. Missing / undefined __electrobunSecretKeyBytes
+    globalWin.__electrobunRpcSocketPort = 61235;
+    await loadFreshRpc();
+    expect('__electrobunSecretKeyBytes' in window).toBe(false);
+    expect('__electrobunRpcSocketPort' in window).toBe(false);
+
+    // 3. Falsy (null) __electrobunSecretKeyBytes
+    globalWin.__electrobunSecretKeyBytes = null;
+    await loadFreshRpc();
+    expect('__electrobunSecretKeyBytes' in window).toBe(false);
   });
 });

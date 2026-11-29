@@ -182,9 +182,34 @@ describe('OverviewView Story tests', () => {
       .emitted(OverviewEvent.ReportedError({ message: 'ClipboardError: unavailable' }))
       .expectNone();
     assert.strictEqual(story.model.copiedServer, null);
+
+    // Bridge errors and null errorMessage fall back to operations.nativeFailed.
+    story
+      .send(
+        OverviewMessage.CopyClientConfigCompleted({
+          name: 'notes',
+          copied: false,
+          errorKind: 'bridge',
+          errorMessage: 'Bridge disconnected',
+        }),
+      )
+      .emitted(OverviewEvent.ReportedError({ message: t('operations.nativeFailed') }))
+      .expectNone();
+
+    story
+      .send(
+        OverviewMessage.CopyClientConfigCompleted({
+          name: 'notes',
+          copied: false,
+          errorKind: 'rpc',
+          errorMessage: null,
+        }),
+      )
+      .emitted(OverviewEvent.ReportedError({ message: t('operations.nativeFailed') }))
+      .expectNone();
   });
 
-  it('enforces configurationLocked, dirty, hasConfigError, and hasConfig guards and emits events', () => {
+  it('enforces configurationLocked, dirty, hasConfigError, revision, and hasConfig guards and emits events', () => {
     const lockedStory = Story.start(OverviewView, {
       ...defaultProps,
       configurationLocked: true,
@@ -211,6 +236,22 @@ describe('OverviewView Story tests', () => {
       .expectNone()
       .send(OverviewMessage.ClickedCopyClientConfig({ name: 'bear' }))
       .expectNone();
+
+    const configErrorStory = Story.start(OverviewView, {
+      ...defaultProps,
+      hasConfigError: true,
+    });
+    configErrorStory
+      .send(OverviewMessage.ToggledServer({ name: 'bear', enabled: false }))
+      .expectNone();
+    assert.deepStrictEqual(configErrorStory.current.emitted, []);
+
+    const nullRevisionStory = Story.start(OverviewView, {
+      ...defaultProps,
+      revision: null,
+    });
+    nullRevisionStory.send(OverviewMessage.ClickedTestServer({ name: 'bear' })).expectNone();
+    assert.isNull(nullRevisionStory.model.test);
 
     const noConfigStory = Story.start(OverviewView, { ...defaultProps, hasConfig: false });
     noConfigStory.send(OverviewMessage.ClickedAddServer()).expectNone();

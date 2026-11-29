@@ -3,6 +3,7 @@ import { Story } from '@effect/ui/testing';
 import { assert, describe, it } from '@effect/vitest';
 
 import {
+  CheckScrollBottom,
   ClearLogs,
   CopyLogEntry,
   ExpireCopyBadge,
@@ -45,13 +46,21 @@ const emptyCleanPage: LogPage = {
 };
 
 describe('LogsView Story tests', () => {
-  it('polls immediately on init, drains hasMore at 0ms, and retries after error', () => {
+  it('polls immediately on init, drains hasMore at 0ms, and retries after rpc and bridge errors', () => {
     const story = Story.start(LogsView, defaultProps);
     story
       .expectExact(ReadLogsPage.make({ after: 0 }))
       .resolve(ReadLogsPage, LogsMessage.PollFailed({ kind: 'rpc', message: 'LogIO: busy' }))
       .expectExact(SchedulePollWait.make({ delayMs: 2000 }));
     assert.strictEqual(story.model.readError, 'LogIO: busy');
+
+    // Bridge poll failure falls back to localized logs.readFailed.
+    story
+      .resolve(SchedulePollWait, LogsMessage.PollTicked())
+      .expectExact(ReadLogsPage.make({ after: 0 }))
+      .resolve(ReadLogsPage, LogsMessage.PollFailed({ kind: 'bridge', message: 'IPC timeout' }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }));
+    assert.strictEqual(story.model.readError, t('logs.readFailed'));
 
     story
       .resolve(SchedulePollWait, LogsMessage.PollTicked())
@@ -79,7 +88,7 @@ describe('LogsView Story tests', () => {
     assert.isTrue(Object.is(prevEntries, story.model.entries));
   });
 
-  it('interrupts polling on Clear, keeps entries on failure, and resets on success', () => {
+  it('interrupts polling on Clear, guards clearing phase against PollTicked/PollFailed/ClickedClear, keeps entries on failure, and resets on success', () => {
     const story = Story.start(LogsView, defaultProps);
     story
       .expectExact(ReadLogsPage.make({ after: 0 }))
@@ -95,6 +104,17 @@ describe('LogsView Story tests', () => {
 
     story.send(LogsMessage.ClickedClear()).expectExact(ClearLogs.make());
     assert.strictEqual(story.model.pollPhase, 'clearing');
+
+    // While clearing, PollTicked, PollFailed, and duplicate ClickedClear are no-ops.
+    story
+      .send(LogsMessage.PollTicked())
+      .expectExact(ClearLogs.make())
+      .send(LogsMessage.PollFailed({ kind: 'rpc', message: 'Stale error' }))
+      .expectExact(ClearLogs.make())
+      .send(LogsMessage.ClickedClear())
+      .expectExact(ClearLogs.make());
+    assert.strictEqual(story.model.pollPhase, 'clearing');
+    assert.isNull(story.model.readError);
 
     story
       .resolve(ClearLogs, LogsMessage.ClearFailed({ kind: 'bridge', message: 'timeout' }))
@@ -116,13 +136,25 @@ describe('LogsView Story tests', () => {
     assert.strictEqual(story.model.pollPhase, 'polling');
   });
 
-  it('tracks copy badge expiry without stale overwrites', () => {
+  it('tracks copy badge expiry without stale overwrites and ignores failed copies', () => {
     const story = Story.start(LogsView, defaultProps);
     story
       .expectExact(ReadLogsPage.make({ after: 0 }))
       .resolve(ReadLogsPage, LogsMessage.PollSucceeded({ page: emptyCleanPage }))
       .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
       .keepPending(SchedulePollWait);
+
+    // Failed copy does not set copiedId or start ExpireCopyBadge.
+    story
+      .send(LogsMessage.ClickedCopy({ entryId: 1, text: 'line 1' }))
+      .expectExact(
+        SchedulePollWait.make({ delayMs: 2000 }),
+        CopyLogEntry.make({ entryId: 1, text: 'line 1' }),
+      )
+      .resolve(CopyLogEntry, LogsMessage.CopyCompleted({ entryId: 1, copied: false }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait);
+    assert.isNull(story.model.copiedId);
 
     story
       .send(LogsMessage.ClickedCopy({ entryId: 1, text: 'line 1' }))
@@ -141,6 +173,75 @@ describe('LogsView Story tests', () => {
 
     story.resolve(ExpireCopyBadge, LogsMessage.CopyBadgeExpired({ entryId: 1 }));
     assert.strictEqual(story.model.copiedId, null);
+  });
+
+  it('normalizes invalid levels, handles scroll detection, and suppresses ScrollToBottom when followTail is false', () => {
+    const story = Story.start(LogsView, defaultProps);
+    story
+      .expectExact(ReadLogsPage.make({ after: 0 }))
+      .resolve(ReadLogsPage, LogsMessage.PollSucceeded({ page: emptyCleanPage }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait);
+
+    // Invalid level string normalizes to ''.
+    story
+      .send(LogsMessage.ChangedLevel({ level: 'error' }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }), ScrollToBottom.make())
+      .resolve(ScrollToBottom, Component.noop)
+      .keepPending(SchedulePollWait);
+    assert.strictEqual(story.model.level, 'error');
+
+    story
+      .send(LogsMessage.ChangedLevel({ level: 'verbose-invalid' }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }), ScrollToBottom.make())
+      .resolve(ScrollToBottom, Component.noop)
+      .keepPending(SchedulePollWait);
+    assert.strictEqual(story.model.level, '');
+
+    // ScrolledList triggers CheckScrollBottom; MeasuredScrollBottom updates followTail or no-ops when unchanged.
+    story
+      .send(LogsMessage.ScrolledList())
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }), CheckScrollBottom.make())
+      .resolve(CheckScrollBottom, LogsMessage.MeasuredScrollBottom({ atBottom: true }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait);
+    assert.isTrue(story.model.followTail);
+
+    story
+      .send(LogsMessage.ScrolledList())
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }), CheckScrollBottom.make())
+      .resolve(CheckScrollBottom, LogsMessage.MeasuredScrollBottom({ atBottom: false }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait);
+    assert.isFalse(story.model.followTail);
+
+    // With followTail: false, filter changes and PollSucceeded with entries do NOT run ScrollToBottom.
+    story
+      .send(LogsMessage.ChangedLevel({ level: 'warn' }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait)
+      .send(LogsMessage.ChangedServer({ server: 'bear' }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait)
+      .send(LogsMessage.ChangedSearch({ text: 'hello' }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait);
+
+    story
+      .resolve(SchedulePollWait, LogsMessage.PollTicked())
+      .expectExact(ReadLogsPage.make({ after: 0 }))
+      .resolve(
+        ReadLogsPage,
+        LogsMessage.PollSucceeded({ page: { ...pageWithMore, hasMore: false } }),
+      )
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait);
+
+    // MeasuredScrollBottom({ atBottom: true }) turns followTail back on.
+    story
+      .send(LogsMessage.MeasuredScrollBottom({ atBottom: true }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }));
+    assert.isTrue(story.model.followTail);
   });
 
   it('exhaustively explores overlapping poll and clear settlement orders', () => {

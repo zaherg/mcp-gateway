@@ -18,7 +18,7 @@ const t = translator('en_US');
 const defaultProps = { servers: ['bear'], locale: 'en_US' as const };
 
 describe('LogsView Scene tests', () => {
-  it('disables Clear while ClearLogs is running and toggles toolbar controls', () => {
+  it('disables Clear while ClearLogs is running, toggles info aria-expanded, dismisses errors, and handles shortcuts', () => {
     const scene = HtmlScene.start(LogsView, defaultProps);
     scene
       .expectExact(ReadLogsPage.make({ after: 0 }))
@@ -56,6 +56,31 @@ describe('LogsView Scene tests', () => {
       .expectExact(ClearLogs.make())
       .expect(clearButton)
       .toBeDisabled()
+      .resolve(ClearLogs, LogsMessage.ClearFailed({ kind: 'rpc', message: 'ClearDenied: locked' }))
+      .expectExact(ReadLogsPage.make({ after: 1 }))
+      .keepPending(ReadLogsPage)
+      .expect(HtmlLocator.role('alert'))
+      .toHaveText('ClearDenied: locked')
+      .click(HtmlLocator.role('button', { name: t('common.dismissError') }))
+      .expect(HtmlLocator.role('alert'))
+      .toBeAbsent();
+
+    // Read error alert dismiss button click clears readError.
+    scene
+      .resolve(ReadLogsPage, LogsMessage.PollFailed({ kind: 'rpc', message: 'ReadIO: busy' }))
+      .expectExact(SchedulePollWait.make({ delayMs: 2000 }))
+      .keepPending(SchedulePollWait)
+      .expect(HtmlLocator.role('alert'))
+      .toHaveText('ReadIO: busy')
+      .click(HtmlLocator.role('button', { name: t('common.dismissError') }))
+      .expect(HtmlLocator.role('alert'))
+      .toBeAbsent();
+
+    scene
+      .click(clearButton)
+      .expectExact(ClearLogs.make())
+      .expect(clearButton)
+      .toBeDisabled()
       .resolve(ClearLogs, LogsMessage.ClearSucceeded())
       .expectExact(ReadLogsPage.make({ after: 0 }))
       .keepPending(ReadLogsPage)
@@ -64,11 +89,21 @@ describe('LogsView Scene tests', () => {
       .expect(Locator.text(t('logs.empty')))
       .toExist();
 
+    // ToggledInfo flips aria-expanded false -> true -> false and hides info panel on close.
     const infoButton = HtmlLocator.role('button', { name: t('logs.sensitiveTitle') });
     scene
+      .expect(infoButton)
+      .toHaveAttribute('aria-expanded', 'false')
       .click(infoButton)
+      .expect(infoButton)
+      .toHaveAttribute('aria-expanded', 'true')
       .expect(Locator.text(t('logs.sensitiveBody')))
-      .toExist();
+      .toExist()
+      .click(infoButton)
+      .expect(infoButton)
+      .toHaveAttribute('aria-expanded', 'false')
+      .expect(Locator.text(t('logs.sensitiveBody')))
+      .toBeAbsent();
 
     const followTailSwitch = HtmlLocator.role('switch', { name: 'Follow Tail' });
     scene
@@ -83,9 +118,17 @@ describe('LogsView Scene tests', () => {
       .expect(followTailSwitch)
       .toHaveAttribute('aria-checked', 'true');
 
+    // Find shortcut matches meta+f, ctrl+f, and uppercase F; ignores unmodified 'f' and meta+k.
     scene
       .fireDocument('keydown', { key: 'f', meta: true })
       .expectExact(ReadLogsPage.make({ after: 0 }), FocusSearch.make())
-      .resolve(FocusSearch, Component.noop);
+      .resolve(FocusSearch, Component.noop)
+      .fireDocument('keydown', { key: 'F', ctrl: true })
+      .expectExact(ReadLogsPage.make({ after: 0 }), FocusSearch.make())
+      .resolve(FocusSearch, Component.noop)
+      .fireDocument('keydown', { key: 'f' })
+      .expectIgnored()
+      .fireDocument('keydown', { key: 'k', meta: true })
+      .expectIgnored();
   });
 });

@@ -1,5 +1,6 @@
-import { describe, expect, test } from 'bun:test';
-import { spawn } from 'node:child_process';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PassThrough, type Readable } from 'node:stream';
 import { text as collectStreamText } from 'node:stream/consumers';
@@ -21,11 +22,13 @@ import {
 import { BackendProcesses, childEnvironment, createCommandRunner } from '@mcp-gateway/core/process';
 import { deferred } from '../helpers/core';
 
-const createTestLogger = () => ({
+const createTestLogger = (errors: unknown[] = []) => ({
   info: () => {},
   debug: () => {},
   warn: () => {},
-  error: () => {},
+  error: (...args: unknown[]) => {
+    errors.push(args);
+  },
 });
 
 const readFirstLine = (stream: Readable): Promise<string> =>
@@ -58,6 +61,15 @@ const forceKill = (targetPid: number) => {
   } catch {
     // Ignore ESRCH / already-reaped processes during test teardown.
   }
+};
+
+const waitUntil = async (predicate: () => boolean, timeoutMs = 3_000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await Bun.sleep(15);
+  }
+  throw new Error('Timed out waiting for condition');
 };
 
 interface MockResponseState {
@@ -195,7 +207,7 @@ describe('src/core/process.ts — createCommandRunner', () => {
     }
   });
 
-  test('captures stdout, stderr, exitCode, passes custom env, and rejects on ENOENT', async () => {
+  test('captures stdout, stderr, exitCode, signal termination (-1), passes custom env, and rejects on ENOENT', async () => {
     const run = createCommandRunner();
 
     const echoed = await run('/bin/echo', ['hello', 'world']);
@@ -213,6 +225,14 @@ describe('src/core/process.ts — createCommandRunner', () => {
       stdout: 'out-text',
       stderr: 'err-text',
       exitCode: 7,
+    });
+
+    // Signal-killed child reports exitCode: -1 (null close code).
+    const signaled = await run(process.execPath, ['-e', "process.kill(process.pid, 'SIGKILL');"]);
+    expect(signaled).toEqual({
+      stdout: '',
+      stderr: '',
+      exitCode: -1,
     });
 
     const customEnvRun = createCommandRunner({
@@ -315,6 +335,29 @@ describe('src/core/process.ts — BackendProcesses', () => {
     expect(finishedB).toBe(true);
   });
 
+  test('own handles pid === undefined and already-exited leaders cleanly', async () => {
+    const processes = new BackendProcesses(createTestLogger());
+
+    const noPidChild = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      exitCode: null,
+      signalCode: null,
+    }) as unknown as ChildProcess;
+    const stopNoPid = processes.own(noPidChild);
+    noPidChild.emit('close');
+    await stopNoPid();
+
+    // Already exited before own() resolves immediately without hanging.
+    const exitedChild = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      exitCode: 0,
+      signalCode: null,
+    }) as unknown as ChildProcess;
+    const stopExited = processes.own(exitedChild);
+    await stopExited();
+    await processes.close();
+  });
+
   test('own terminates a detached leader process cleanly with a single SIGTERM', async () => {
     const processes = new BackendProcesses(createTestLogger());
 
@@ -362,7 +405,7 @@ describe('src/core/process.ts — BackendProcesses', () => {
     }
   });
 
-  test('own cleans up a background helper in the same process group after the leader exits', async () => {
+  test('own cleans up a background helper automatically via stopOnExit when the leader exits spontaneously', async () => {
     const processes = new BackendProcesses(createTestLogger());
 
     const script = [
@@ -391,7 +434,7 @@ describe('src/core/process.ts — BackendProcesses', () => {
         if (leader.exitCode !== null || leader.signalCode !== null) resolve();
         else leader.once('exit', () => resolve());
       });
-      const stop = processes.own(leader);
+      processes.own(leader);
       const stdout = leader.stdout;
       expect(stdout).not.toBeNull();
       if (!stdout) throw new Error('Expected leader stdout pipe');
@@ -403,13 +446,176 @@ describe('src/core/process.ts — BackendProcesses', () => {
       await leaderExited;
       expect(leader.exitCode).toBe(0);
 
-      await stop();
-
-      expect(isProcessGone(helperPid)).toBe(true);
+      // Do not call stop() manually: stopOnExit must reap the helper automatically.
+      const trackedHelperPid = helperPid;
+      await waitUntil(() => isProcessGone(trackedHelperPid) && isProcessGone(-leaderPid));
+      expect(isProcessGone(trackedHelperPid)).toBe(true);
       expect(isProcessGone(-leaderPid)).toBe(true);
     } finally {
       forceKill(-leaderPid);
       if (helperPid !== undefined) forceKill(helperPid);
+    }
+  });
+
+  test('own recognizes remembered helpers after EXIT_TRUST_MS has elapsed past leader exit', async () => {
+    const processes = new BackendProcesses(createTestLogger());
+    const realNow = Date.now.bind(Date);
+    let clockOffset = 0;
+
+    // Leader spawns a helper immediately, reports its PID, and waits for stdin EOF before exiting
+    // so initial registration inspects the live group containing both leader and helper.
+    const script = [
+      "const { spawn } = require('node:child_process');",
+      "const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000);'], {",
+      "  stdio: 'ignore',",
+      '});',
+      'helper.unref();',
+      "process.stdout.write(String(helper.pid) + '\\n');",
+      'process.stdin.resume();',
+      "process.stdin.once('end', () => process.exit(0));",
+    ].join('\n');
+
+    const leader = spawn(process.execPath, ['-e', script], {
+      detached: true,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const leaderPid = leader.pid;
+    expect(leaderPid).toBeDefined();
+    if (leaderPid === undefined) throw new Error('Expected spawned leader PID');
+
+    let helperPid: number | undefined;
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => realNow() + clockOffset);
+    try {
+      const stdout = leader.stdout;
+      const stdin = leader.stdin;
+      expect(stdout).not.toBeNull();
+      expect(stdin).not.toBeNull();
+      if (!stdout || !stdin) throw new Error('Expected leader stdio pipes');
+
+      const line = await readFirstLine(stdout);
+      helperPid = Number(line.trim());
+      expect(Number.isSafeInteger(helperPid) && helperPid > 0).toBe(true);
+
+      const stop = processes.own(leader);
+      // Let initial registration inspect the live group and record both leader + helper start times.
+      await Bun.sleep(150);
+
+      // On exit, jump the clock past EXIT_TRUST_MS right after exitedAt is recorded so remember()
+      // must rely on the remembered helper start time rather than the post-exit trust window.
+      leader.once('exit', () => {
+        clockOffset = 2_000;
+      });
+      stdin.end();
+
+      await stop();
+      expect(isProcessGone(helperPid)).toBe(true);
+      expect(isProcessGone(-leaderPid)).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+      forceKill(-leaderPid);
+      if (helperPid !== undefined) forceKill(helperPid);
+    }
+  });
+
+  test('own logs unconfirmed group identity once when a pre-exited handle points at an unremembered live group', async () => {
+    const errors: unknown[] = [];
+    const processes = new BackendProcesses(createTestLogger(errors));
+
+    const liveGroup = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000);'], {
+      detached: true,
+      shell: false,
+      stdio: 'ignore',
+    });
+    const livePid = liveGroup.pid;
+    expect(livePid).toBeDefined();
+    if (livePid === undefined) throw new Error('Expected live group PID');
+
+    try {
+      // Simulate an already-exited child handle (exitCode = 0, no exitedAt, no remembered members)
+      // referencing a still-live process group: remember() returns false and reportOnce logs once.
+      const preExitedHandle = Object.assign(new EventEmitter(), {
+        pid: livePid,
+        exitCode: 0,
+        signalCode: null,
+      }) as unknown as ChildProcess;
+
+      const stop = processes.own(preExitedHandle);
+      const stopPromise = stop();
+
+      await waitUntil(() => errors.length >= 1);
+      // Wait across another poll cycle to prove reportOnce suppresses duplicate logs.
+      await Bun.sleep(120);
+      expect(errors).toEqual([
+        ['Backend process-group identity could not be confirmed; cleanup remains pending.'],
+      ]);
+
+      // Kill the unrelated group so stop() detects groupGone and exits cleanly.
+      forceKill(-livePid);
+      await stopPromise;
+    } finally {
+      forceKill(-livePid);
+    }
+  });
+
+  test('own escalates to SIGKILL when a child traps SIGTERM and logs non-ESRCH kill failures once', async () => {
+    const errors: unknown[] = [];
+    const processes = new BackendProcesses(createTestLogger(errors));
+    const realNow = Date.now.bind(Date);
+    const realKill = process.kill.bind(process);
+    let clockOffset = 0;
+
+    const script = [
+      "process.on('SIGTERM', () => {",
+      "  process.stdout.write('trapped\\n');",
+      '});',
+      "process.stdout.write('ready\\n');",
+      'setInterval(() => {}, 30_000);',
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['-e', script], {
+      detached: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const pid = child.pid;
+    expect(pid).toBeDefined();
+    if (pid === undefined) throw new Error('Expected spawned child PID');
+
+    let failFirstSigterm = true;
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => realNow() + clockOffset);
+    const killSpy = spyOn(process, 'kill').mockImplementation((target, signal) => {
+      if (target === -pid && signal === 'SIGTERM' && failFirstSigterm) {
+        failFirstSigterm = false;
+        const err = Object.assign(new Error('Operation not permitted'), { code: 'EPERM' });
+        throw err;
+      }
+      return realKill(target, signal as NodeJS.Signals | number | undefined);
+    });
+
+    try {
+      const stop = processes.own(child);
+      const stdout = child.stdout;
+      expect(stdout).not.toBeNull();
+      if (!stdout) throw new Error('Expected child stdout');
+
+      expect(await readFirstLine(stdout)).toBe('ready');
+
+      const stopPromise = stop();
+      // First SIGTERM throws EPERM (reported once), second poll sends real SIGTERM which is trapped.
+      expect(await readFirstLine(stdout)).toBe('trapped');
+      expect(errors).toEqual([['Backend process-group termination is unconfirmed.']]);
+
+      // Advance clock past TERMINATION_GRACE_MS (5_000ms) so the next poll escalates to SIGKILL.
+      clockOffset = 6_000;
+      await stopPromise;
+
+      expect(child.signalCode).toBe('SIGKILL');
+      expect(isProcessGone(-pid)).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+      nowSpy.mockRestore();
+      forceKill(-pid);
     }
   });
 });
@@ -458,7 +664,7 @@ describe('src/core/limits.ts — writeJsonRpcError', () => {
 });
 
 describe('src/core/limits.ts — readBackendLines', () => {
-  test('reassembles lines split across chunks and strips trailing CR on CRLF lines', () => {
+  test('reassembles lines across chunks including buffer doubling, strips CR on CRLF, and discards unterminated trailing data on close', async () => {
     const stdout = new PassThrough();
     const lines: string[] = [];
     const failures: Error[] = [];
@@ -474,13 +680,26 @@ describe('src/core/limits.ts — readBackendLines', () => {
     stdout.write(Buffer.from('1}\r\n{"b":2}\npart1'));
     stdout.write(Buffer.from('part2\r'));
     stdout.write(Buffer.from('\n'));
-    stdout.end();
+
+    // Multi-chunk growth past initial 16 KiB buffer allocation (10 KiB + 10 KiB + 20 KiB).
+    const p1 = 'a'.repeat(10 * 1024);
+    const p2 = 'b'.repeat(10 * 1024);
+    const p3 = 'c'.repeat(20 * 1024);
+    stdout.write(Buffer.from(p1));
+    stdout.write(Buffer.from(p2));
+    stdout.write(Buffer.from(`${p3}\n`));
+
+    // Unterminated trailing fragment is discarded on close without calling deliver or fail.
+    stdout.write(Buffer.from('trailing-without-newline'));
+    const closed = new Promise<void>((resolve) => stdout.once('close', resolve));
+    stdout.destroy();
+    await closed;
 
     expect(failures).toEqual([]);
-    expect(lines).toEqual(['{"a":1}', '{"b":2}', 'part1part2']);
+    expect(lines).toEqual(['{"a":1}', '{"b":2}', 'part1part2', `${p1}${p2}${p3}`]);
   });
 
-  test('pauses stdout when output() returns an unsettled promise, resumes once resolved, and stops via fail() on rejection', async () => {
+  test('pauses stdout when output() returns an unsettled promise, handles rejections, sync deliver throws, and does not resume after stop()', async () => {
     const stdout = new PassThrough();
     const lines: string[] = [];
     const failures: Error[] = [];
@@ -516,7 +735,7 @@ describe('src/core/limits.ts — readBackendLines', () => {
     expect(failures).toEqual([]);
     stdout.end();
 
-    // When output() rejects, readBackendLines stops reading and calls fail(error).
+    // When output() rejects with an Error or non-Error, readBackendLines stops and calls fail().
     const rejectStream = new PassThrough();
     const rejectLines: string[] = [];
     const rejectFailures: Error[] = [];
@@ -536,6 +755,62 @@ describe('src/core/limits.ts — readBackendLines', () => {
     rejectStream.write('after-failure\n');
     expect(rejectLines).toEqual(['trigger']);
     expect(rejectFailures).toHaveLength(1);
+
+    // Non-Error rejection from output() falls back to 'Backend output failed.'.
+    const nonErrorStream = new PassThrough();
+    const nonErrorFailures: Error[] = [];
+    readBackendLines(
+      nonErrorStream,
+      () => {},
+      (error) => nonErrorFailures.push(error),
+      () => Promise.reject('raw string rejection'),
+    );
+    nonErrorStream.write('line\n');
+    await Promise.resolve();
+    expect(nonErrorFailures).toHaveLength(1);
+    expect(nonErrorFailures[0]).toBeInstanceOf(Error);
+    expect(nonErrorFailures[0]?.message).toBe('Backend output failed.');
+
+    // Synchronous throw inside deliver() stops reading and forwards the error to fail().
+    const throwStream = new PassThrough();
+    const throwFailures: Error[] = [];
+    readBackendLines(
+      throwStream,
+      () => {
+        throw new Error('deliver exploded');
+      },
+      (error) => throwFailures.push(error),
+      () => undefined,
+    );
+    throwStream.write('boom\n');
+    expect(throwFailures).toHaveLength(1);
+    expect(throwFailures[0]?.message).toBe('deliver exploded');
+    expect(throwStream.isPaused()).toBe(true);
+
+    // If stop() occurs while an output() promise is pending, resolving output() must NOT resume stdout.
+    const raceStream = new PassThrough();
+    const resumeSpy = spyOn(raceStream, 'resume');
+    const raceGate = deferred();
+    const raceFailures: Error[] = [];
+    readBackendLines(
+      raceStream,
+      () => {},
+      (error) => raceFailures.push(error),
+      () => raceGate.promise,
+    );
+    raceStream.write('ok\n');
+    expect(raceStream.isPaused()).toBe(true);
+    // Trigger stop() via an oversized chunk emitted directly while output() is pending.
+    raceStream.emit('data', Buffer.alloc(MAX_BACKEND_MESSAGE_BYTES + 1, 0x78));
+    expect(raceFailures).toHaveLength(1);
+    expect(raceFailures[0]).toBeInstanceOf(BackendOutputLimitError);
+    resumeSpy.mockClear();
+
+    raceGate.resolve();
+    await Bun.sleep(0);
+    expect(resumeSpy).not.toHaveBeenCalled();
+    expect(raceStream.isPaused()).toBe(true);
+    resumeSpy.mockRestore();
   });
 
   test('fails with BackendOutputLimitError and stops reading when a line exceeds 4 MiB', () => {
@@ -583,19 +858,27 @@ describe('src/core/limits.ts — readBackendLines', () => {
 });
 
 describe('src/core/limits.ts — boundedBackendResponse', () => {
-  test('returns null-body responses untouched, passes JSON up to 4 MiB, and errors + calls onLimit above 4 MiB', async () => {
+  test('returns null-body responses untouched, preserves url/redirected, passes JSON up to 4 MiB, and errors + calls onLimit above 4 MiB', async () => {
     const noContent = new Response(null, { status: 204 });
     expect(boundedBackendResponse(noContent)).toBe(noContent);
 
     const exactPayload = new Uint8Array(MAX_BACKEND_MESSAGE_BYTES).fill(0x78);
     const exactOnLimit: BackendOutputLimitError[] = [];
-    const exactResponse = boundedBackendResponse(
+    const sourceResponse = Object.defineProperties(
       new Response(streamFromChunks([exactPayload]), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }),
-      (error) => exactOnLimit.push(error),
+      {
+        url: { value: 'http://127.0.0.1:8787/mcp/test' },
+        redirected: { value: true },
+      },
     );
+    const exactResponse = boundedBackendResponse(sourceResponse, (error) =>
+      exactOnLimit.push(error),
+    );
+    expect(exactResponse.url).toBe('http://127.0.0.1:8787/mcp/test');
+    expect(exactResponse.redirected).toBe(true);
     const exactBytes = new Uint8Array(await exactResponse.arrayBuffer());
     expect(exactBytes.byteLength).toBe(MAX_BACKEND_MESSAGE_BYTES);
     expect(exactOnLimit).toEqual([]);
@@ -613,7 +896,7 @@ describe('src/core/limits.ts — boundedBackendResponse', () => {
     expect(oversizedOnLimit[0]).toBeInstanceOf(BackendOutputLimitError);
   });
 
-  test('applies per-event BackendEventBudget to 200 OK text/event-stream responses and total cap to non-200 SSE', async () => {
+  test('applies per-event BackendEventBudget (LF, CRLF, and CRCR separators) to 200 OK text/event-stream responses and total cap to non-200 SSE', async () => {
     const encoder = new TextEncoder();
     const threeMiB = 'a'.repeat(3 * 1024 * 1024);
 
@@ -656,6 +939,25 @@ describe('src/core/limits.ts — boundedBackendResponse', () => {
     expect(crlfText.length).toBeGreaterThan(MAX_SSE_EVENT_BYTES);
     expect(crlfLimits).toEqual([]);
 
+    // CRCR (\r\r) blank-line separator: also resets event budget.
+    const crLimits: BackendOutputLimitError[] = [];
+    const crResponse = boundedBackendResponse(
+      new Response(
+        streamFromChunks([
+          encoder.encode(`data: ${threeMiB}\r\r`),
+          encoder.encode(`data: ${threeMiB}\r\r`),
+        ]),
+        {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        },
+      ),
+      (error) => crLimits.push(error),
+    );
+    const crText = await crResponse.text();
+    expect(crText.length).toBeGreaterThan(MAX_SSE_EVENT_BYTES);
+    expect(crLimits).toEqual([]);
+
     // Single SSE event exceeding 4 MiB fails with BackendOutputLimitError.
     const singleOverflowLimits: BackendOutputLimitError[] = [];
     const singleOverflowResponse = boundedBackendResponse(
@@ -693,7 +995,7 @@ describe('src/core/limits.ts — boundedBackendResponse', () => {
     expect(nonOkSseLimits).toHaveLength(1);
   });
 
-  test('forwards body.cancel() reason and wraps reader.cancel() failure on limit overflow into AggregateError', async () => {
+  test('forwards body.cancel() reason including while read() is pending, skips onLimit on non-limit errors, and wraps cleanup errors into AggregateError', async () => {
     let cancelReason: unknown;
     const cancellableStream = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -706,6 +1008,55 @@ describe('src/core/limits.ts — boundedBackendResponse', () => {
     const boundedCancel = boundedBackendResponse(new Response(cancellableStream, { status: 200 }));
     await boundedCancel.body?.cancel('user-cancelled');
     expect(cancelReason).toBe('user-cancelled');
+
+    // Cancel wrapped stream while reader.read() is still pending.
+    let pendingCancelReason: unknown;
+    const pendingGate = deferred();
+    const pendingStream = new ReadableStream<Uint8Array>({
+      async pull() {
+        await pendingGate.promise;
+      },
+      cancel(reason) {
+        pendingCancelReason = reason;
+        pendingGate.resolve();
+      },
+    });
+    const boundedPending = boundedBackendResponse(new Response(pendingStream, { status: 200 }));
+    const wrappedReader = boundedPending.body?.getReader();
+    expect(wrappedReader).toBeDefined();
+    if (!wrappedReader) throw new Error('Expected wrapped reader');
+    const pendingRead = wrappedReader.read();
+    await Bun.sleep(0);
+    await wrappedReader.cancel('cancelled-in-flight');
+    const readResult = await pendingRead;
+    expect(readResult.done).toBe(true);
+    expect(pendingCancelReason).toBe('cancelled-in-flight');
+
+    // Upstream non-limit rejection propagates without invoking onLimit.
+    const nonLimitCalls: BackendOutputLimitError[] = [];
+    const failingUpstream = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new Error('upstream network reset');
+      },
+    });
+    const boundedUpstreamErr = boundedBackendResponse(
+      new Response(failingUpstream, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+      (error) => nonLimitCalls.push(error),
+    );
+    let upstreamCaught: unknown;
+    try {
+      await boundedUpstreamErr.arrayBuffer();
+    } catch (error) {
+      upstreamCaught = error;
+    }
+    expect(upstreamCaught).toBeInstanceOf(AggregateError);
+    expect(((upstreamCaught as AggregateError).errors[0] as Error).message).toBe(
+      'upstream network reset',
+    );
+    expect(nonLimitCalls).toEqual([]);
 
     const failCancelStream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -739,8 +1090,16 @@ describe('src/core/limits.ts — boundedBackendResponse', () => {
 });
 
 describe('src/core/limits.ts — BackendCalls, releaseAfterCleanup, and ResourceAdmission', () => {
-  test('BackendCalls tracks per-owner reservations, blocks duplicates and overflow, and settles cleanly', () => {
+  test('BackendCalls enforces default limit (16), tracks per-owner reservations, blocks duplicates and overflow, and settles cleanly', () => {
     expect(MAX_BACKEND_CALLS).toBe(16);
+    const defaultCalls = new BackendCalls();
+    const defaultOwner = defaultCalls.owner();
+    for (let i = 1; i <= MAX_BACKEND_CALLS; i++) {
+      expect(defaultCalls.admit(defaultOwner, i)).toBe(true);
+    }
+    expect(defaultCalls.admit(defaultOwner, MAX_BACKEND_CALLS + 1)).toBe(false);
+    expect(defaultCalls.settleOwner(defaultOwner)).toBe(MAX_BACKEND_CALLS);
+
     const calls = new BackendCalls(3);
     const ownerA = calls.owner();
     const ownerB = calls.owner();
@@ -838,13 +1197,14 @@ describe('src/core/limits.ts — BackendCalls, releaseAfterCleanup, and Resource
 });
 
 describe('src/core/limits.ts — readRequestBody', () => {
-  test('rejects non-application/json or non-UTF-8 Content-Type with RequestBodyError(415)', async () => {
+  test('rejects non-application/json, malformed MIME, or non-UTF-8 Content-Type with RequestBodyError(415)', async () => {
     const signal = new AbortController().signal;
     const validPayload = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
 
     for (const contentType of [
       undefined,
       '',
+      'a/b/c',
       'text/plain',
       'text/event-stream',
       'application/json; charset=latin1',
@@ -855,7 +1215,7 @@ describe('src/core/limits.ts — readRequestBody', () => {
     }
   });
 
-  test('rejects payloads exceeding limit bytes with RequestBodyError(413)', async () => {
+  test('rejects single-chunk and multi-chunk payloads exceeding limit bytes with RequestBodyError(413)', async () => {
     const signal = new AbortController().signal;
     const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
     const byteLength = Buffer.byteLength(payload, 'utf8');
@@ -866,6 +1226,14 @@ describe('src/core/limits.ts — readRequestBody', () => {
 
     const oversizedReq = createMockRequest('application/json', [payload]);
     await expectRequestBodyErrorStatus(readRequestBody(oversizedReq, byteLength - 1, signal), 413);
+
+    // Multi-chunk overflow where each individual chunk is below the limit.
+    const half = Math.floor(byteLength / 2);
+    const multiChunkReq = createMockRequest('application/json', [
+      payload.slice(0, half),
+      payload.slice(half),
+    ]);
+    await expectRequestBodyErrorStatus(readRequestBody(multiChunkReq, byteLength - 1, signal), 413);
   });
 
   test('rejects invalid UTF-8, malformed JSON, empty array, and invalid JSON-RPC objects with RequestBodyError(400)', async () => {
@@ -889,13 +1257,24 @@ describe('src/core/limits.ts — readRequestBody', () => {
     await expectRequestBodyErrorStatus(readRequestBody(mixedBatch, 1024, signal), 400);
   });
 
-  test('rejects pre-aborted signal, mid-stream abort, premature stream close, and forwards stream errors', async () => {
+  test('rejects pre-aborted signal, already-destroyed request, mid-stream abort, premature stream close, and forwards stream errors', async () => {
     // Pre-aborted signal before entry
     const preAborted = new AbortController();
     preAborted.abort();
     const preAbortedReq = createMockRequest('application/json', ['{}']);
     await expectRequestBodyErrorStatus(
       readRequestBody(preAbortedReq, 1024, preAborted.signal),
+      400,
+    );
+
+    // Already-destroyed request before entry
+    const destroyedStream = new PassThrough();
+    destroyedStream.destroy();
+    const destroyedReq = Object.assign(destroyedStream, {
+      headers: { 'content-type': 'application/json' },
+    }) as unknown as IncomingMessage;
+    await expectRequestBodyErrorStatus(
+      readRequestBody(destroyedReq, 1024, new AbortController().signal),
       400,
     );
 

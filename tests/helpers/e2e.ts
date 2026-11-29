@@ -98,6 +98,9 @@ export interface BootFullStackOptions {
   confirmDeleteResult?: boolean;
   confirmDiscardResult?: boolean;
   existingInstall?: boolean;
+  whatsNew?: { version: string; existingInstall: boolean };
+  login?: LoginManager;
+  updates?: UpdateRuntime;
 }
 
 export interface FullStackAppHarness {
@@ -111,6 +114,10 @@ export interface FullStackAppHarness {
   keyStore: { store: KeyStore; entries: Map<string, string> } | undefined;
   clipboard: () => string | null;
   sleepAssertions: { active: number; total: number };
+  openedExternal: string[];
+  revealedPaths: string[];
+  openedPaths: string[];
+  pushSnapshot: () => void;
   setConfirmDelete: (value: boolean) => void;
   setConfirmDiscard: (value: boolean) => void;
   emitMenuCommand: (command: MenuCommand) => void;
@@ -153,9 +160,13 @@ export const bootFullStackApp = async (
   const keyReminder = await KeyReminderStore.open(dataDirectory, existingInstall);
   const language = await LanguageStore.open(dataDirectory, 'en_US', [...CATALOG_LOCALES]);
   const appearance = await AppearanceStore.open(dataDirectory);
-  // Pass `false` so WhatsNew never covers Overview when `existingInstall` is used
-  // to test the plaintext key reminder banner.
-  const whatsNew = await WhatsNewStore.open(dataDirectory, '0.9.0', false);
+  // Default `existingInstall: false` so WhatsNew never covers Overview unless explicitly requested.
+  const whatsNewConfig = options.whatsNew ?? { version: '0.9.0', existingInstall: false };
+  const whatsNew = await WhatsNewStore.open(
+    dataDirectory,
+    whatsNewConfig.version,
+    whatsNewConfig.existingInstall,
+  );
 
   let lastCopiedText: string | null = null;
   let confirmDeleteResult = options.confirmDeleteResult ?? true;
@@ -163,8 +174,11 @@ export const bootFullStackApp = async (
   let loginStatus: LoginStatus = { enabled: false, supported: true, error: null };
   const idleQuit: QuitStatus = { attempt: 0, phase: 'idle', error: null };
   let updateStatus = makeUpdateStatus();
+  const openedExternal: string[] = [];
+  const revealedPaths: string[] = [];
+  const openedPaths: string[] = [];
 
-  const login: LoginManager = {
+  const login: LoginManager = options.login ?? {
     status: () => ({ ...loginStatus }),
     setEnabled: (enabled) => {
       loginStatus = { ...loginStatus, enabled };
@@ -172,7 +186,7 @@ export const bootFullStackApp = async (
     },
   };
 
-  const updates: UpdateRuntime = {
+  const updates: UpdateRuntime = options.updates ?? {
     status: () => ({ ...updateStatus }),
     check: async () => ({ ...updateStatus }),
     download: async () => ({ ...updateStatus }),
@@ -195,9 +209,17 @@ export const bootFullStackApp = async (
     },
     {
       quitStatus: () => idleQuit,
-      openExternal: () => true,
-      showItemInFolder: () => undefined,
-      openPath: () => true,
+      openExternal: (url) => {
+        openedExternal.push(url);
+        return true;
+      },
+      showItemInFolder: (path) => {
+        revealedPaths.push(path);
+      },
+      openPath: (path) => {
+        openedPaths.push(path);
+        return true;
+      },
       confirmDiscard: async () => confirmDiscardResult,
       confirmDeleteServer: async () => confirmDeleteResult,
       whatsNew: () => whatsNew.pending,
@@ -218,6 +240,11 @@ export const bootFullStackApp = async (
     const next = service.currentSnapshot();
     for (const listener of snapshotListeners) listener(next);
   };
+  const unsubscribeUpdates = updates.subscribe(() => {
+    pushSnapshot();
+  });
+  activeCleanups.push(() => unsubscribeUpdates());
+
   const wrapHandler = <Args extends unknown[], Res>(handler: (...args: Args) => Promise<Res>) => {
     return async (...args: Args) => {
       const result = await handler(...args);
@@ -299,6 +326,10 @@ export const bootFullStackApp = async (
     keyStore,
     clipboard: () => lastCopiedText,
     sleepAssertions,
+    openedExternal,
+    revealedPaths,
+    openedPaths,
+    pushSnapshot,
     setConfirmDelete: (value) => {
       confirmDeleteResult = value;
     },

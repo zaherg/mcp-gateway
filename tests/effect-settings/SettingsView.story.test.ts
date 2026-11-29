@@ -112,7 +112,7 @@ describe('SettingsView Story tests', () => {
     assert.strictEqual(Redacted.value(story.model.tokenInput), 'c'.repeat(64));
   });
 
-  it('ignores invalid appearance/language preferences and locked mutations', () => {
+  it('ignores invalid appearance/language preferences and guards locked, busy, dirty, and null savedConfig actions', () => {
     const story = Story.start(SettingsView, defaultProps);
     story
       .send(SettingsMessage.ChangedAppearance({ value: 'sepia' }))
@@ -128,13 +128,44 @@ describe('SettingsView Story tests', () => {
     lockedStory
       .send(SettingsMessage.ToggledKeepAwake({ checked: true }))
       .expectNone()
+      .send(SettingsMessage.ClickedRetryLogin())
+      .expectNone()
       .send(SettingsMessage.ClickedGenerateToken())
+      .expectNone()
+      .send(SettingsMessage.ClickedOpenKeyMigration())
+      .expectNone()
+      .send(SettingsMessage.ClickedRevealConfig())
+      .expectNone()
+      .send(SettingsMessage.ClickedOpenConfigInEditor())
       .expectNone()
       .send(SettingsMessage.ClickedImportExternalServers())
       .expectNone();
+    assert.deepStrictEqual(lockedStory.current.emitted, []);
+
+    const busyStory = Story.start(SettingsView, { ...defaultProps, busy: true });
+    busyStory
+      .send(SettingsMessage.ClickedRevealConfig())
+      .expectNone()
+      .send(SettingsMessage.ClickedOpenConfigInEditor())
+      .expectNone()
+      .send(SettingsMessage.ClickedImportExternalServers())
+      .expectNone();
+    assert.deepStrictEqual(busyStory.current.emitted, []);
+
+    const dirtyStory = Story.start(SettingsView, { ...defaultProps, dirty: true });
+    dirtyStory.send(SettingsMessage.ClickedImportExternalServers()).expectNone();
+    assert.deepStrictEqual(dirtyStory.current.emitted, []);
+
+    const nullConfigStory = Story.start(SettingsView, { ...defaultProps, savedConfig: null });
+    nullConfigStory
+      .send(SettingsMessage.ClickedRetryLogin())
+      .expectNone()
+      .send(SettingsMessage.ClickedGenerateToken())
+      .expectNone();
+    assert.deepStrictEqual(nullConfigStory.current.emitted, []);
   });
 
-  it('dispatches GenerateSettingsToken command and emits ReplaceTokenWithLiteral deterministically', () => {
+  it('dispatches GenerateSettingsToken command, emits ReplaceTokenWithLiteral, and drops late arrivals when locked or savedConfig is null', () => {
     const story = Story.start(SettingsView, defaultProps);
     const deterministicToken = Redacted.make('f'.repeat(64));
     story
@@ -147,6 +178,32 @@ describe('SettingsView Story tests', () => {
         }),
       );
     assert.strictEqual(Redacted.value(story.model.tokenInput), 'f'.repeat(64));
+
+    // Late arrival when configuration becomes locked in flight is ignored.
+    const lockedInFlight = Story.start(SettingsView, defaultProps);
+    lockedInFlight
+      .send(SettingsMessage.ClickedGenerateToken())
+      .expectExact(GenerateSettingsToken.make());
+    lockedInFlight.props({ ...defaultProps, configurationLocked: true });
+    lockedInFlight.resolve(
+      GenerateSettingsToken,
+      SettingsMessage.GeneratedToken({ token: Redacted.make('1'.repeat(64)) }),
+    );
+    assert.strictEqual(Redacted.value(lockedInFlight.model.tokenInput), 'b'.repeat(64));
+    assert.deepStrictEqual(lockedInFlight.current.emitted, []);
+
+    // Late arrival when savedConfig becomes null in flight is ignored.
+    const nullInFlight = Story.start(SettingsView, defaultProps);
+    nullInFlight
+      .send(SettingsMessage.ClickedGenerateToken())
+      .expectExact(GenerateSettingsToken.make());
+    nullInFlight.props({ ...defaultProps, savedConfig: null });
+    nullInFlight.resolve(
+      GenerateSettingsToken,
+      SettingsMessage.GeneratedToken({ token: Redacted.make('2'.repeat(64)) }),
+    );
+    assert.strictEqual(Redacted.value(nullInFlight.model.tokenInput), 'b'.repeat(64));
+    assert.deepStrictEqual(nullInFlight.current.emitted, []);
   });
 
   it('redacts token values across Props, Model, Messages, Events, and GatewayMutation wire frames', () => {
