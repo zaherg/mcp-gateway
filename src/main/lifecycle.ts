@@ -125,10 +125,13 @@ export class InteractiveQuitGate {
     if (this.signalRequested()) return this.lifecycle.handle(veto, true);
     if (this.lifecycle.status().phase !== 'idle' || this.lifecycle.updateRestartActive())
       return this.lifecycle.handle(veto);
+    if (this.pending) {
+      veto();
+      return;
+    }
     const unsavedCheck = this.hasUnsavedRawConfig();
     if (unsavedCheck === undefined) return this.lifecycle.handle(veto);
     veto();
-    if (this.pending) return;
     this.pending = Promise.resolve()
       .then(async () => {
         if (!(await unsavedCheck.catch(() => false)) || (await this.confirmDiscardQuit())) {

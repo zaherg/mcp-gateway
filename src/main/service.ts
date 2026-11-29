@@ -20,6 +20,7 @@ import {
   editConfigDocument,
   isRecord,
   MAX_CONFIG_BYTES,
+  parseConfigDocument,
   SAFE_NAME,
 } from '@mcp-gateway/shared/config-document';
 import {
@@ -388,9 +389,13 @@ export class AppService {
             'StaleRevision',
             'Save or discard configuration changes before importing servers.',
           );
-        const currentConfig = parseConfig(snap.configText, process.env, snap.configFormat);
+        parseConfig(snap.configText, process.env, snap.configFormat);
+        const rawDoc = parseConfigDocument(snap.configText, snap.configFormat) as Record<
+          string,
+          unknown
+        > & { mcpServers: Record<string, unknown> };
         const home = homedir();
-        const nextServers = { ...currentConfig.mcpServers };
+        const nextServers: Record<string, unknown> = { ...rawDoc.mcpServers };
         let importedCount = 0;
         for (const candidatePath of [
           join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
@@ -417,7 +422,7 @@ export class AppService {
         if (importedCount > 0) {
           const nextText = editConfigDocument(
             snap.configText,
-            { ...currentConfig, mcpServers: nextServers },
+            { ...rawDoc, mcpServers: nextServers },
             snap.configFormat,
           );
           await this.controller.saveConfig(nextText, expectedRevision, operation);

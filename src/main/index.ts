@@ -35,7 +35,12 @@ import {
   WhatsNewStore,
 } from '@mcp-gateway/main/preferences-store';
 import { AppService } from '@mcp-gateway/main/service';
-import { editConfigDocument, isRecord, SAFE_NAME } from '@mcp-gateway/shared/config-document';
+import {
+  editConfigDocument,
+  isRecord,
+  parseConfigDocument,
+  SAFE_NAME,
+} from '@mcp-gateway/shared/config-document';
 import { CATALOG_LOCALES, resolveLocale } from '@mcp-gateway/shared/i18n';
 import { appNameFor, TEST_IDENTIFIER } from '@mcp-gateway/shared/identity';
 import { type AppRPC, MENU_COMMANDS, type MenuCommand } from '@mcp-gateway/shared/types';
@@ -504,11 +509,17 @@ const toggleServerFromTray = async (name: string) => {
   }
   const server = Object.hasOwn(parsed.mcpServers, name) ? parsed.mcpServers[name] : undefined;
   if (!server) return;
+  const rawDoc = parseConfigDocument(snapshot.configText, snapshot.configFormat) as Record<
+    string,
+    unknown
+  > & { mcpServers: Record<string, Record<string, unknown>> };
+  const rawServer = rawDoc.mcpServers[name];
+  if (!isRecord(rawServer)) return;
   const nextText = editConfigDocument(
     snapshot.configText,
     {
-      ...parsed,
-      mcpServers: { ...parsed.mcpServers, [name]: { ...server, disabled: !server.disabled } },
+      ...rawDoc,
+      mcpServers: { ...rawDoc.mcpServers, [name]: { ...rawServer, disabled: !server.disabled } },
     },
     snapshot.configFormat,
   );
