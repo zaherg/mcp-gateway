@@ -7,7 +7,6 @@ import {
   computePortPatch,
   computeTokenPatch,
   draftsFromSavedConfig,
-  formatImportStatus,
   formatPeersDraft,
   formatPortDraft,
   parsePeerList,
@@ -161,11 +160,5 @@ describe('effect-settings pure logic', () => {
     );
     assert.strictEqual(replaced.token, 'f'.repeat(64));
     assert.strictEqual(replaced.tokenRef, undefined);
-  });
-
-  it('formats import status messages for singular, plural, and empty results', () => {
-    assert.strictEqual(formatImportStatus(0), 'No new servers found in Claude Desktop or Cursor.');
-    assert.strictEqual(formatImportStatus(1), 'Imported 1 server from Claude Desktop / Cursor.');
-    assert.strictEqual(formatImportStatus(3), 'Imported 3 servers from Claude Desktop / Cursor.');
   });
 });

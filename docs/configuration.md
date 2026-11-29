@@ -9,8 +9,7 @@ Structured edits rewrite only the values you change; a removed value also takes 
 **Authoritative configuration**, a collapsible section in **Settings**, shows the file path and the full contents, including credentials, in a draft editor.
 A key stored in the macOS Keychain appears there only as its `tokenRef`.
 Use it to edit the file directly, or to repair one that structured editing cannot load.
-**Show in Finder** and **Open in External Editor** (in both **Settings → Advanced** and **Authoritative configuration**) let you locate or open the file in another editor; if the file is missing, **Show in Finder** opens the folder instead.
-**Settings → Advanced** and **Authoritative configuration** also provide an importer for local stdio server definitions from Claude Desktop and Cursor.
+**Show in Finder** and **Open in External Editor** in **Settings → Advanced** let you locate or open the file in another editor; if the file is missing, **Show in Finder** opens the folder instead.
 The section below describes the file itself.
 
 ## The configuration file

@@ -32,7 +32,6 @@ Submitting the server dialog saves the configuration right away and closes the d
 
 If the server list is empty, **Use macOS Bear preset** opens the same dialog already filled in for Bear.
 See [The Bear preset](servers.md#the-bear-preset) for what it fills in.
-You can also import existing local stdio servers from Claude Desktop or Cursor from **Settings → Advanced**.
 
 ## Choose who can connect
 

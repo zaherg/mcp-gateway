@@ -221,25 +221,10 @@ describe('RawConfig CodeMirror 6 DOM integration (AttachCodeMirror)', () => {
     expect(saveButton().disabled).toBe(false);
   });
 
-  test('Format, Reset, Save, Import from Claude / Cursor (0, 1, 2 notices), and Schema reference popover', async () => {
+  test('Format, Reset, Save, and Schema reference popover', async () => {
     const compactJson = `{"gateway":{"host":"127.0.0.1","port":3333,"token":"${'a'.repeat(32)}"},"mcpServers":{}}`;
-    let importedCount = 0;
     const mockBundle = createMockAppClient(
       makeSnapshot({ gateway: { configText: compactJson, revision: DEFAULT_REVISION } }),
-      {
-        importExternalServers: async (params) => {
-          mockBundle.calls.importExternalServers.push(params);
-          return {
-            ok: true,
-            value: {
-              snapshot: makeSnapshot({
-                gateway: { configText: compactJson, revision: SECOND_REVISION },
-              }),
-              importedCount,
-            },
-          };
-        },
-      },
     );
 
     const view = await mountApp(mockBundle.client);
@@ -271,24 +256,6 @@ describe('RawConfig CodeMirror 6 DOM integration (AttachCodeMirror)', () => {
     await flushDom();
     expect(schemaBtn.getAttribute('aria-expanded')).toBe('false');
     expect(view.container.querySelector('.schema-popover') === null).toBe(true);
-
-    // Import from Claude / Cursor displays 0, 1, and 2 imported server notices.
-    const rawPanel = must(
-      view.container.querySelector('.raw-panel') as HTMLElement | null,
-      '.raw-panel',
-    );
-    const importBtn = within(rawPanel).getByRole('button', { name: 'Import from Claude / Cursor' });
-    importedCount = 0;
-    fireEvent.click(importBtn);
-    await within(rawPanel).findByText('No new servers found in Claude Desktop or Cursor.');
-
-    importedCount = 1;
-    fireEvent.click(importBtn);
-    await within(rawPanel).findByText('Imported 1 server from Claude Desktop / Cursor.');
-
-    importedCount = 2;
-    fireEvent.click(importBtn);
-    await within(rawPanel).findByText('Imported 2 servers from Claude Desktop / Cursor.');
 
     // Format reformats compact JSON with 2-space indentation and enables Reset.
     fireEvent.click(view.getByRole('button', { name: t('raw.format') }));
@@ -1465,7 +1432,7 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
       ).toBe('text');
     });
 
-    // Settings: Reveal config, Open in External Editor, Import External Servers, Open Key Migration
+    // Settings: Reveal config, Open in External Editor, Open Key Migration
     const settingsSection = must(
       view.container.querySelector('main fieldset > section') as HTMLElement | null,
       'settings section',
@@ -1480,15 +1447,6 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
     );
     await waitFor(() => {
       expect(mockBundle.calls.openConfigInEditor).toBe(1);
-    });
-
-    fireEvent.click(
-      within(settingsSection).getByRole('button', {
-        name: 'Import Servers from Claude Desktop / Cursor',
-      }),
-    );
-    await waitFor(() => {
-      expect(mockBundle.calls.importExternalServers).toHaveLength(1);
     });
 
     // Settings: Appearance and Language selects (verifies live German translation too)

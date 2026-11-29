@@ -17,7 +17,6 @@ const defaultProps: typeof SettingsProps.Type = {
   locale: 'en_US',
   filename: 'mcp.json',
   hasSnapshot: true,
-  dirty: false,
   busy: false,
   configurationLocked: false,
   showToken: false,
@@ -44,7 +43,6 @@ const defaultProps: typeof SettingsProps.Type = {
     autoStart: false,
     keepAwake: false,
   },
-  lastImport: null,
 };
 
 describe('SettingsView Story tests', () => {
@@ -112,7 +110,7 @@ describe('SettingsView Story tests', () => {
     assert.strictEqual(Redacted.value(story.model.tokenInput), 'c'.repeat(64));
   });
 
-  it('ignores invalid appearance/language preferences and guards locked, busy, dirty, and null savedConfig actions', () => {
+  it('ignores invalid appearance/language preferences and guards locked, busy, and null savedConfig actions', () => {
     const story = Story.start(SettingsView, defaultProps);
     story
       .send(SettingsMessage.ChangedAppearance({ value: 'sepia' }))
@@ -137,8 +135,6 @@ describe('SettingsView Story tests', () => {
       .send(SettingsMessage.ClickedRevealConfig())
       .expectNone()
       .send(SettingsMessage.ClickedOpenConfigInEditor())
-      .expectNone()
-      .send(SettingsMessage.ClickedImportExternalServers())
       .expectNone();
     assert.deepStrictEqual(lockedStory.current.emitted, []);
 
@@ -147,14 +143,8 @@ describe('SettingsView Story tests', () => {
       .send(SettingsMessage.ClickedRevealConfig())
       .expectNone()
       .send(SettingsMessage.ClickedOpenConfigInEditor())
-      .expectNone()
-      .send(SettingsMessage.ClickedImportExternalServers())
       .expectNone();
     assert.deepStrictEqual(busyStory.current.emitted, []);
-
-    const dirtyStory = Story.start(SettingsView, { ...defaultProps, dirty: true });
-    dirtyStory.send(SettingsMessage.ClickedImportExternalServers()).expectNone();
-    assert.deepStrictEqual(dirtyStory.current.emitted, []);
 
     const nullConfigStory = Story.start(SettingsView, { ...defaultProps, savedConfig: null });
     nullConfigStory
@@ -232,7 +222,6 @@ describe('SettingsView Story tests', () => {
       portInput: '8787',
       peersText: '',
       tokenInput: redactedSecret,
-      initialImportSeq: null,
     });
     const encodedMessage = encodeRedacted(
       SettingsMessage,

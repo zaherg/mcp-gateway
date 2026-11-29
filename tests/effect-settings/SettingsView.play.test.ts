@@ -28,7 +28,6 @@ const baseProps: typeof SettingsProps.Type = {
   locale: 'en_US',
   filename: 'mcp.json',
   hasSnapshot: true,
-  dirty: false,
   busy: false,
   configurationLocked: false,
   showToken: false,
@@ -46,7 +45,6 @@ const baseProps: typeof SettingsProps.Type = {
   ],
   hasMovableKeys: true,
   savedConfig: baseSavedConfig,
-  lastImport: null,
 };
 
 const hasClass = (node: Locator.Node, token: string): boolean =>
@@ -92,21 +90,9 @@ describe('SettingsView Play tests', () => {
         yield* play.click(HtmlLocator.role('button', { name: t('settings.generateToken') }));
         yield* play.click(HtmlLocator.role('button', { name: t('keys.title') }));
 
-        // Advanced buttons and import status from updated lastImport prop.
+        // Advanced buttons.
         yield* play.click(HtmlLocator.role('button', { name: t('raw.showInFinder') }));
         yield* play.click(HtmlLocator.role('button', { name: 'Open in External Editor' }));
-        yield* play.click(
-          HtmlLocator.role('button', { name: 'Import Servers from Claude Desktop / Cursor' }),
-        );
-
-        play.root.setProps({
-          ...baseProps,
-          lastImport: { seq: 1, count: 2 },
-        });
-        yield* TestHost.settle;
-        yield* play
-          .expect(HtmlLocator.role('status'))
-          .toHaveText('Imported 2 servers from Claude Desktop / Cursor.');
 
         const tags = play.root.emitted.map((e) => e._tag);
         assert.deepStrictEqual(tags, [
@@ -124,7 +110,6 @@ describe('SettingsView Play tests', () => {
           'RequestedOpenKeyMigration',
           'RequestedRevealConfig',
           'RequestedOpenConfigInEditor',
-          'RequestedImportExternalServers',
         ]);
 
         // Operational error alert dismiss.
@@ -180,7 +165,7 @@ describe('SettingsView Play tests', () => {
   );
 
   it.effect(
-    'handles hasSnapshot: false, initialImportSeq suppression, live sync-saved-config resync, and token editing/visibility',
+    'handles hasSnapshot: false, live sync-saved-config resync, and token editing/visibility',
     () =>
       Effect.gen(function* () {
         // 1. hasSnapshot: false renders empty text and no section.
@@ -191,23 +176,7 @@ describe('SettingsView Play tests', () => {
         yield* emptyPlay.expect(Locator.tag('section')).toBeAbsent();
         assert.strictEqual(emptyPlay.root.text(), '');
 
-        // 2. Pre-existing lastImport is suppressed on mount until seq changes.
-        const importPlay = yield* HtmlPlay.make(SettingsView, {
-          ...baseProps,
-          lastImport: { seq: 1, count: 2 },
-        });
-        yield* importPlay.expect(HtmlLocator.role('status')).toBeAbsent();
-
-        importPlay.root.setProps({
-          ...baseProps,
-          lastImport: { seq: 2, count: 1 },
-        });
-        yield* TestHost.settle;
-        yield* importPlay
-          .expect(HtmlLocator.role('status'))
-          .toHaveText('Imported 1 server from Claude Desktop / Cursor.');
-
-        // 3. Live sync-saved-config subscription resyncs inputs when savedConfig/revision updates.
+        // 2. Live sync-saved-config subscription resyncs inputs when savedConfig/revision updates.
         const syncPlay = yield* HtmlPlay.make(SettingsView, baseProps);
         const hostInput = Locator.attr('id', 'settings-address');
         const portInput = Locator.attr('id', 'settings-port');
@@ -307,7 +276,6 @@ describe('SettingsView Play tests', () => {
           t('keys.title'),
           t('raw.showInFinder'),
           'Open in External Editor',
-          'Import Servers from Claude Desktop / Cursor',
         ]) {
           yield* lockedPlay
             .expect(HtmlLocator.role('button', { name: label }))

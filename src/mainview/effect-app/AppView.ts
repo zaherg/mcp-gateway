@@ -99,7 +99,6 @@ export const GatewayOpActionSchema = UiSchema.TaggedEnum({
   SaveConfig: { text: RedactedStr, expectedRevision: S.String, closeEditorOnSuccess: S.Boolean },
   RevealConfig: {},
   OpenConfigInEditor: {},
-  ImportExternalServers: { expectedRevision: S.String },
   DismissKeyReminder: {},
   MigrateKeys: { gateway: S.Boolean, servers: S.Array(S.String), expectedRevision: S.String },
   SetLanguage: { preference: S.String },
@@ -139,7 +138,6 @@ export const AppMessage = UiSchema.TaggedEnum({
     startedEditSeq: S.Number,
     submittedText: S.NullOr(RedactedStr),
     snapshot: OptSnap,
-    importedCount: S.NullOr(S.Number),
     closeEditorOnSuccess: S.Boolean,
     keyMigrationOp: S.Boolean,
     error: RpcFailureSchema,
@@ -184,7 +182,6 @@ export const AppMessage = UiSchema.TaggedEnum({
   ChangedAppearance: { preference: S.String },
   RequestedRevealConfig: {},
   RequestedOpenConfigInEditor: {},
-  RequestedImportExternalServers: {},
   RequestedDismissKeyReminder: {},
 });
 
@@ -234,37 +231,30 @@ export class RunGatewayOperation extends Command.Service<RunGatewayOperation>()(
         closeEditorOnSuccess: action._tag === 'SaveConfig' && action.closeEditorOnSuccess,
         keyMigrationOp: action._tag === 'MigrateKeys',
       };
-      const finish = (
-        snapshot: RedactedSnapshot | null,
-        importedCount: number | null,
-        error: RpcFailure,
-      ) => AppMessage.GatewayOpFinished({ ...base, snapshot, importedCount, error });
+      const finish = (snapshot: RedactedSnapshot | null, error: RpcFailure) =>
+        AppMessage.GatewayOpFinished({ ...base, snapshot, error });
       const map = <T>(
         effect: Effect.Effect<RpcOutcome<T>>,
-        onOk: (value: T) => { snapshot: RedactedSnapshot | null; importedCount?: number | null },
+        onOk: (value: T) => RedactedSnapshot | null,
       ) =>
-        Effect.map(effect, (o) => {
-          if (!o.ok) return finish(null, null, failureOf(o));
-          const { snapshot, importedCount = null } = onOk(o.value);
-          return finish(snapshot, importedCount, null);
-        });
+        Effect.map(effect, (o) =>
+          o.ok ? finish(onOk(o.value), null) : finish(null, failureOf(o)),
+        );
       const snap = (e: Effect.Effect<RpcOutcome<RedactedSnapshot>>) =>
-        map(e, (snapshot) => ({ snapshot }));
-      const unit = (e: Effect.Effect<RpcOutcome<unknown>>) => map(e, () => ({ snapshot: null }));
+        map(e, (snapshot) => snapshot);
+      const unit = (e: Effect.Effect<RpcOutcome<unknown>>) => map(e, () => null);
       switch (action._tag) {
         case 'SaveConfig': {
           const { text, expectedRevision } = action;
           return snap(rpc.saveConfig({ text, expectedRevision }));
         }
-        case 'ImportExternalServers':
-          return map(rpc.importExternalServers(omitTag(action)), (v) => v);
         case 'MigrateKeys':
           return snap(rpc.migrateKeys(omitTag(action)));
         case 'SetLanguage': {
           const pref = parseLanguagePreference(action.preference, CATALOG_LOCALES);
           return pref
             ? snap(rpc.setLanguage({ preference: pref }))
-            : Effect.succeed(finish(null, null, null));
+            : Effect.succeed(finish(null, null));
         }
         case 'SetAppearance':
           return snap(rpc.setAppearance(omitTag(action)));
@@ -662,10 +652,6 @@ export const AppView = Html.component({
             ? null
             : next.activeModal,
         keyMigrationStatus: msg.keyMigrationOp ? 'done' : next.keyMigrationStatus,
-        lastImport:
-          msg.importedCount !== null
-            ? { seq: (next.lastImport?.seq ?? 0) + 1, count: msg.importedCount }
-            : next.lastImport,
       });
     },
     UpdateOpFinished: ($, { update, error }) =>
@@ -824,15 +810,9 @@ export const AppView = Html.component({
       launchUnlockedOp($, GatewayOpActionSchema.OpenConfigInEditor()),
     RequestedDismissKeyReminder: ($) =>
       launchUnlockedOp($, GatewayOpActionSchema.DismissKeyReminder()),
-    RequestedImportExternalServers: ($) =>
-      cleanDocOp($, (d, doc) =>
-        GatewayOpActionSchema.ImportExternalServers({
-          expectedRevision: d.gateway?.revision ?? doc.revision,
-        }),
-      ),
   },
   view: (h, model) => {
-    const { locale, busy, error, doc, snapshot, tab, rawOpen, showToken, lastImport } = model;
+    const { locale, busy, error, doc, snapshot, tab, rawOpen, showToken } = model;
     const t = translator(locale);
     const d = computeDerivedState(model, changelog);
     const { gateway, config, dirty, configurationLocked, updateState, updateRestarting } = d;
@@ -846,11 +826,6 @@ export const AppView = Html.component({
       DismissedOperationalError: on(AppMessage.DismissedOperationalError),
       RequestedOpenKeyMigration: on(AppMessage.OpenedKeyMigration),
     };
-    const sharedConfigEmits = {
-      RequestedRevealConfig: on(AppMessage.RequestedRevealConfig),
-      RequestedOpenConfigInEditor: on(AppMessage.RequestedOpenConfigInEditor),
-    };
-
     const modal = model.activeModal;
     const activeDialog =
       modal?.kind === 'serverEditor'
@@ -985,7 +960,6 @@ export const AppView = Html.component({
                 locale,
                 filename: d.filename,
                 hasSnapshot: true,
-                dirty,
                 busy,
                 configurationLocked,
                 showToken,
@@ -1020,16 +994,15 @@ export const AppView = Html.component({
                       keepAwake: Boolean(gw.keepAwake),
                     }
                   : null,
-                lastImport,
               },
               onEmit: {
                 ...sharedAlertEmits,
-                ...sharedConfigEmits,
+                RequestedRevealConfig: on(AppMessage.RequestedRevealConfig),
+                RequestedOpenConfigInEditor: on(AppMessage.RequestedOpenConfigInEditor),
                 CommittedGatewayMutation: AppMessage.CommittedGatewayMutation,
                 ToggledShowToken: AppMessage.ToggledShowToken,
                 ChangedAppearance: AppMessage.ChangedAppearance,
                 ChangedLanguage: AppMessage.ChangedLanguage,
-                RequestedImportExternalServers: on(AppMessage.RequestedImportExternalServers),
               },
             });
 
@@ -1068,13 +1041,10 @@ export const AppView = Html.component({
                     savedConfigText: gateway.configText,
                     doc,
                     editSequence: model.editSequence,
-                    lastImport,
                   },
                   onEmit: {
-                    ...sharedConfigEmits,
                     ToggledRawOpen: AppMessage.ToggledRawOpen,
                     ChangedDoc: AppMessage.ChangedDoc,
-                    RequestedImportExternal: on(AppMessage.RequestedImportExternalServers),
                     RequestedDiscardRawConfig: on(AppMessage.RequestedDiscardRawConfig),
                     RequestedSaveRawConfig: on(AppMessage.RequestedSaveRawConfig),
                   },

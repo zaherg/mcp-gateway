@@ -3,7 +3,6 @@ import { Html } from '@effect/ui/html';
 import { Effect, Redacted, Schema, Stream } from 'effect';
 
 import {
-  ImportOutcomeSchema,
   InterfaceChoiceSchema,
   LocaleSchema,
   LoginStatusSchema,
@@ -15,7 +14,6 @@ import {
   computePortPatch,
   computeTokenPatch,
   draftsFromSavedConfig,
-  formatImportStatus,
   type SavedGatewaySnapshot,
 } from '@mcp-gateway/mainview/effect-settings/logic';
 import {
@@ -61,7 +59,6 @@ export const SettingsProps = S.Struct({
   locale: LocaleSchema,
   filename: S.String,
   hasSnapshot: S.Boolean,
-  dirty: S.Boolean,
   busy: S.Boolean,
   configurationLocked: S.Boolean,
   showToken: S.Boolean,
@@ -76,7 +73,6 @@ export const SettingsProps = S.Struct({
   interfaces: S.Array(InterfaceChoiceSchema),
   hasMovableKeys: S.Boolean,
   savedConfig: S.NullOr(SavedGatewayConfigSchema),
-  lastImport: S.NullOr(ImportOutcomeSchema),
 });
 
 export const SettingsModel = S.Struct({
@@ -84,7 +80,6 @@ export const SettingsModel = S.Struct({
   portInput: S.String,
   peersText: S.String,
   tokenInput: RedactedStr,
-  initialImportSeq: S.NullOr(S.Number),
 });
 
 export const SettingsMessage = UiSchema.TaggedEnum({
@@ -111,7 +106,6 @@ export const SettingsMessage = UiSchema.TaggedEnum({
   ClickedOpenKeyMigration: {},
   ClickedRevealConfig: {},
   ClickedOpenConfigInEditor: {},
-  ClickedImportExternalServers: {},
 });
 
 export const GenerateSettingsToken = Command.make(
@@ -131,7 +125,6 @@ export const SettingsEvent = UiSchema.TaggedEnum({
   ChangedLanguage: { preference: S.String },
   RequestedRevealConfig: {},
   RequestedOpenConfigInEditor: {},
-  RequestedImportExternalServers: {},
 });
 
 const NETWORK_LABELS: Record<NetworkKind, MessageKey> = {
@@ -163,8 +156,8 @@ const emitMutation = ($: SettingsStep, mutation: GatewayMutationValue | null) =>
     ? $.model
     : $.emit(SettingsEvent.CommittedGatewayMutation({ mutation }));
 
-const emitIfReady = ($: SettingsStep, event: typeof SettingsEvent.Type, blocked = false) =>
-  $.props.configurationLocked || $.props.busy || blocked ? $.model : $.emit(event);
+const emitIfReady = ($: SettingsStep, event: typeof SettingsEvent.Type) =>
+  $.props.configurationLocked || $.props.busy ? $.model : $.emit(event);
 
 const commitPatch = <T>(
   $: SettingsStep,
@@ -182,11 +175,7 @@ export const SettingsView = Html.component({
   message: SettingsMessage,
   events: SettingsEvent,
 }).make({
-  init: ($) =>
-    $.set({
-      ...draftFields($.props.savedConfig),
-      initialImportSeq: $.props.lastImport?.seq ?? null,
-    }),
+  init: ($) => $.set(draftFields($.props.savedConfig)),
   subscriptions: ({ props }) => {
     // Non-secret key only; never include plaintext token in subscription deps.
     const s = props.savedConfig;
@@ -277,18 +266,12 @@ export const SettingsView = Html.component({
       $.props.configurationLocked ? $.model : $.emit(SettingsEvent.RequestedOpenKeyMigration()),
     ClickedRevealConfig: ($) => emitIfReady($, SettingsEvent.RequestedRevealConfig()),
     ClickedOpenConfigInEditor: ($) => emitIfReady($, SettingsEvent.RequestedOpenConfigInEditor()),
-    ClickedImportExternalServers: ($) =>
-      emitIfReady($, SettingsEvent.RequestedImportExternalServers(), $.props.dirty),
   },
   view: (h, model) => {
     const props = h.props;
     if (!props.hasSnapshot) return h.text('');
     const t = translator(props.locale);
     const { savedConfig: saved, configurationLocked: locked, busy } = props;
-    const importStatus =
-      props.lastImport !== null && props.lastImport.seq !== model.initialImportSeq
-        ? formatImportStatus(props.lastImport.count)
-        : null;
 
     const group = (title: string, ...body: View.Input<typeof SettingsMessage.Type>[]) =>
       h.div
@@ -568,17 +551,7 @@ export const SettingsView = Html.component({
                 locked || busy,
                 SettingsMessage.ClickedOpenConfigInEditor(),
               ),
-              actionButton(
-                'Import Servers from Claude Desktop / Cursor',
-                locked || busy || props.dirty,
-                SettingsMessage.ClickedImportExternalServers(),
-              ),
             ),
-          importStatus !== null &&
-            h.p
-              .attr('role', 'status')
-              .class('m-0 mt-2 text-[12px] text-mac-label-secondary')
-              .children(importStatus),
         ),
       );
     };

@@ -17,11 +17,6 @@ export interface Rename {
   readonly to: string;
 }
 
-export const formatImportNotice = (count: number): string =>
-  count === 0
-    ? 'No new servers found in Claude Desktop or Cursor.'
-    : `Imported ${count} ${count === 1 ? 'server' : 'servers'} from Claude Desktop / Cursor.`;
-
 export const initialAppModel = (
   locale: Locale = 'en_US',
   title = 'MCP Gateway',
@@ -40,7 +35,6 @@ export const initialAppModel = (
   serverEditorOpenSeq: 0,
   editorError: null,
   keyMigrationStatus: 'idle',
-  lastImport: null,
   showToken: false,
   rawOpen: false,
   whatsNewClosed: false,

@@ -1,5 +1,3 @@
-export { formatImportNotice as formatImportStatus } from '@mcp-gateway/mainview/effect-app/logic';
-
 export interface SavedGatewaySnapshot {
   readonly host: string;
   readonly port: number;

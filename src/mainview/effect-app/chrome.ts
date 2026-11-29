@@ -317,7 +317,8 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
       ),
     h.main
       .class(
-        `mt-[var(--window-titlebar-height)] ml-[248px] h-[calc(100vh-var(--window-titlebar-height))] min-w-0 flex-1 overflow-y-auto px-8 pt-4 pb-6${tab === 'logs' ? ' flex flex-col' : ''}`,
+        'mt-[var(--window-titlebar-height)] ml-[248px] h-[calc(100vh-var(--window-titlebar-height))] min-w-0 flex-1 overflow-y-auto px-8 pt-4 pb-6',
+        tab === 'logs' && 'flex flex-col',
       )
       .attr('data-tab', tab)
       .children(

@@ -134,7 +134,6 @@ export interface MockClientBundle {
     validateConfig: Array<{ text: string }>;
     revealConfig: number;
     openConfigInEditor: number;
-    importExternalServers: Array<{ expectedRevision: string }>;
     dismissKeyReminder: number;
     dismissWhatsNew: number;
     setLanguage: Array<{ preference: string }>;
@@ -165,7 +164,6 @@ export const createMockAppClient = (
     validateConfig: [],
     revealConfig: 0,
     openConfigInEditor: 0,
-    importExternalServers: [],
     dismissKeyReminder: 0,
     dismissWhatsNew: 0,
     setLanguage: [],
@@ -271,10 +269,6 @@ export const createMockAppClient = (
     openConfigInEditor: async () => {
       calls.openConfigInEditor += 1;
       return { ok: true, value: null };
-    },
-    importExternalServers: async (params) => {
-      calls.importExternalServers.push(params);
-      return { ok: true, value: { snapshot: currentSnapshot, importedCount: 2 } };
     },
     dismissWhatsNew: async () => {
       calls.dismissWhatsNew += 1;

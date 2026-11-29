@@ -272,7 +272,6 @@ export const bootFullStackApp = async (
     openSocialLink: (params) => handlers.openSocialLink(params),
     revealConfig: () => handlers.revealConfig(),
     openConfigInEditor: () => handlers.openConfigInEditor(),
-    importExternalServers: wrapHandler((params) => handlers.importExternalServers(params)),
     dismissWhatsNew: wrapHandler(() => handlers.dismissWhatsNew()),
     updatesCheck: wrapHandler(() => handlers.updatesCheck()),
     updatesInstall: wrapHandler(() => handlers.updatesInstall()),

@@ -111,7 +111,6 @@ export type ActiveModal = typeof ActiveModalSchema.Type;
 
 export const KeyMigrationStatusSchema = S.Literals(['idle', 'moving', 'done', 'failed']);
 export type KeyMigrationStatus = typeof KeyMigrationStatusSchema.Type;
-export const ImportOutcomeSchema = S.Struct({ seq: S.Number, count: S.Number });
 
 export const AppModel = S.Struct({
   locale: LocaleSchema,
@@ -128,7 +127,6 @@ export const AppModel = S.Struct({
   serverEditorOpenSeq: S.Number,
   editorError: NullStr,
   keyMigrationStatus: KeyMigrationStatusSchema,
-  lastImport: S.NullOr(ImportOutcomeSchema),
   showToken: S.Boolean,
   rawOpen: S.Boolean,
   whatsNewClosed: S.Boolean,

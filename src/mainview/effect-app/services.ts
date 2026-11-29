@@ -32,11 +32,7 @@ export interface GatewayRpcBridge {
   readonly setUnsavedRawConfigChecker?: (checker: () => boolean) => void;
 }
 
-type RedactValue<T> = T extends AppSnapshot
-  ? AppSnapshotRedacted
-  : T extends { snapshot: AppSnapshot; importedCount: number }
-    ? { readonly snapshot: AppSnapshotRedacted; readonly importedCount: number }
-    : T;
+type RedactValue<T> = T extends AppSnapshot ? AppSnapshotRedacted : T;
 
 type RedactParams<P> = P extends { text: string }
   ? Omit<P, 'text'> & { readonly text: Redacted.Redacted<string> }
@@ -135,7 +131,6 @@ const TEST_UNAVAIL_KEYS = [
   'saveConfig',
   'migrateKeys',
   'dismissKeyReminder',
-  'importExternalServers',
   'updatesCheck',
   'updatesInstall',
   'updatesSetAutomatic',
@@ -177,14 +172,6 @@ export class GatewayRpc extends Context.Service<GatewayRpc, GatewayRpcShape>()(
         ),
       validateConfig: ({ text }) =>
         wrapCall(() => client.validateConfig({ text: Redacted.value(text) })),
-      importExternalServers: (params) =>
-        wrapCall(
-          () => client.importExternalServers(params),
-          ({ snapshot, importedCount }) => ({
-            snapshot: toRedactedSnapshot(snapshot),
-            importedCount,
-          }),
-        ),
       updatesRestart: () =>
         wrapCall(
           () => client.updatesRestart(),

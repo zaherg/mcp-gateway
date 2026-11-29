@@ -1,28 +1,14 @@
-import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { dirname } from 'node:path';
 
 import * as z from 'zod/v4';
 
-import {
-  ENV_KEY_PATTERN,
-  effectiveServerToken,
-  parseConfig,
-  previewConfig,
-} from '@mcp-gateway/core/config';
+import { effectiveServerToken, previewConfig } from '@mcp-gateway/core/config';
 import { failure, GatewayError, RequestError } from '@mcp-gateway/core/errors';
-import { isBlockedEnvironmentKey } from '@mcp-gateway/core/process';
 import { anyNumber } from '@mcp-gateway/core/schema';
 import { createSerialQueue } from '@mcp-gateway/core/serial-queue';
 import type { UpdateRuntime } from '@mcp-gateway/main/app-updater';
-import {
-  editConfigDocument,
-  isRecord,
-  MAX_CONFIG_BYTES,
-  parseConfigDocument,
-  SAFE_NAME,
-} from '@mcp-gateway/shared/config-document';
+import { MAX_CONFIG_BYTES, SAFE_NAME } from '@mcp-gateway/shared/config-document';
 import {
   type LanguagePreference,
   type LanguageState,
@@ -65,64 +51,6 @@ const serverName = (input: unknown) => {
   const { name } = decode(req({ name: str }), input);
   if (!SAFE_NAME.test(name)) throw new RequestError('Select a configured server.');
   return name;
-};
-
-const readSafeClientFile = async (filePath: string) => {
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return null;
-  }
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) return null;
-    const bytes = await handle.readFile();
-    return bytes.byteLength > MAX_CONFIG_BYTES
-      ? null
-      : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    return null;
-  } finally {
-    await handle.close();
-  }
-};
-
-const cleanStringMap = (value: unknown, allowKey: (key: string) => boolean) => {
-  if (value === undefined) return undefined;
-  if (!isRecord(value)) return null;
-  const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (typeof item !== 'string' || !allowKey(key)) return null;
-    out[key] = item;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-};
-
-const parseExternalServerEntry = (entry: unknown) => {
-  if (!isRecord(entry) || Object.hasOwn(entry, 'url') || !Object.hasOwn(entry, 'command'))
-    return null;
-  const disabled = typeof entry.disabled === 'boolean' ? { disabled: entry.disabled } : {};
-  if (typeof entry.command !== 'string' || !entry.command.trim()) return null;
-  if (
-    entry.args !== undefined &&
-    (!Array.isArray(entry.args) || !entry.args.every((item) => typeof item === 'string'))
-  )
-    return null;
-  const env = cleanStringMap(
-    entry.env,
-    (k) => ENV_KEY_PATTERN.test(k) && !isBlockedEnvironmentKey(k),
-  );
-  if (env === null) return null;
-  if (entry.cwd !== undefined && (typeof entry.cwd !== 'string' || !isAbsolute(entry.cwd)))
-    return null;
-  return {
-    command: entry.command,
-    ...(entry.args ? { args: [...entry.args] } : {}),
-    ...(env ? { env } : {}),
-    ...(entry.cwd ? { cwd: entry.cwd } : {}),
-    ...disabled,
-  };
 };
 
 // The fixed destinations are native-owned so the renderer cannot pass a URL.
@@ -377,58 +305,6 @@ export class AppService {
         throw new RequestError('The configuration file could not be opened.');
       return null;
     }),
-    importExternalServers: (input: unknown) =>
-      this.withOp(async (operation) => {
-        this.assertIdle('Servers were not imported.');
-        const { expectedRevision } = decode(req({ expectedRevision: str }), input);
-        if (!REVISION.test(expectedRevision))
-          throw new RequestError('The configuration request is invalid.');
-        const snap = this.controller.snapshot();
-        if (snap.revision !== expectedRevision)
-          throw failure(
-            'StaleRevision',
-            'Save or discard configuration changes before importing servers.',
-          );
-        parseConfig(snap.configText, process.env, snap.configFormat);
-        const rawDoc = parseConfigDocument(snap.configText, snap.configFormat) as Record<
-          string,
-          unknown
-        > & { mcpServers: Record<string, unknown> };
-        const home = homedir();
-        const nextServers: Record<string, unknown> = { ...rawDoc.mcpServers };
-        let importedCount = 0;
-        for (const candidatePath of [
-          join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
-          join(home, '.cursor', 'mcp.json'),
-        ]) {
-          const text = await readSafeClientFile(candidatePath);
-          if (!text) continue;
-          let parsedJson: unknown;
-          try {
-            parsedJson = JSON.parse(text);
-          } catch {
-            continue;
-          }
-          if (!isRecord(parsedJson) || !isRecord(parsedJson.mcpServers)) continue;
-          for (const [name, raw] of Object.entries(parsedJson.mcpServers)) {
-            if (!SAFE_NAME.test(name) || Object.hasOwn(nextServers, name)) continue;
-            if (Object.keys(nextServers).length >= 64) break;
-            const valid = parseExternalServerEntry(raw);
-            if (!valid) continue;
-            nextServers[name] = valid;
-            importedCount += 1;
-          }
-        }
-        if (importedCount > 0) {
-          const nextText = editConfigDocument(
-            snap.configText,
-            { ...rawDoc, mcpServers: nextServers },
-            snap.configFormat,
-          );
-          await this.controller.saveConfig(nextText, expectedRevision, operation);
-        }
-        return { snapshot: this.snapshot(), importedCount };
-      }),
     dismissWhatsNew: this.noArg(async () => {
       await this.desktop.dismissWhatsNew();
       return null;

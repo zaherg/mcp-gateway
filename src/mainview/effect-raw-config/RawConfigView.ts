@@ -4,12 +4,7 @@ import { Command, type Component, Mount, Subscription, UiSchema } from '@effect/
 import { Html } from '@effect/ui/html';
 import { Effect, Layer, Option, Queue, Redacted, Schema, Stream } from 'effect';
 
-import { formatImportNotice } from '@mcp-gateway/mainview/effect-app/logic';
-import {
-  ConfigFormatSchema,
-  ImportOutcomeSchema,
-  LocaleSchema,
-} from '@mcp-gateway/mainview/effect-app/schemas';
+import { ConfigFormatSchema, LocaleSchema } from '@mcp-gateway/mainview/effect-app/schemas';
 import { GatewayRpc } from '@mcp-gateway/mainview/effect-app/services';
 import { DocumentSchema } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
 import { button, icon, PANEL_CLASSES } from '@mcp-gateway/mainview/effect-ui';
@@ -263,13 +258,11 @@ export const RawConfigProps = S.Struct({
   savedConfigText: RedactedStr,
   doc: DocumentSchema,
   editSequence: S.Number,
-  lastImport: S.NullOr(ImportOutcomeSchema),
 });
 
 export const RawConfigModel = S.Struct({
   feedback: FeedbackSchema,
   schemaOpen: S.Boolean,
-  dismissedImportSeq: S.NullOr(S.Number),
   jumpSeq: S.Number,
   jumpLine: S.NullOr(S.Number),
 });
@@ -283,9 +276,6 @@ export const RawConfigMessage = UiSchema.TaggedEnum({
   ToggledSchemaOpen: {},
   ClickedJumpToLine: { line: S.Number },
   ClickedFormat: {},
-  ClickedRevealConfig: {},
-  ClickedOpenConfigInEditor: {},
-  ClickedImportExternal: {},
   ClickedReset: {},
   ClickedSave: {},
 });
@@ -293,9 +283,6 @@ export const RawConfigMessage = UiSchema.TaggedEnum({
 export const RawConfigEvent = UiSchema.TaggedEnum({
   ToggledRawOpen: { open: S.Boolean },
   ChangedDoc: { doc: DocumentSchema },
-  RequestedRevealConfig: {},
-  RequestedOpenConfigInEditor: {},
-  RequestedImportExternal: {},
   RequestedDiscardRawConfig: {},
   RequestedSaveRawConfig: {},
 });
@@ -363,10 +350,7 @@ type RawStep = Component.Step<
 > & { readonly props: typeof RawConfigProps.Type };
 
 const emitDocChange = ($: RawStep, text: Redacted.Redacted<string>) =>
-  $.evolve({
-    feedback: IDLE_FEEDBACK,
-    dismissedImportSeq: $.props.lastImport?.seq ?? $.model.dismissedImportSeq,
-  }).emit(
+  $.evolve({ feedback: IDLE_FEEDBACK }).emit(
     RawConfigEvent.ChangedDoc({ doc: { text, revision: $.props.doc.revision, dirty: true } }),
   );
 
@@ -387,7 +371,6 @@ export const RawConfigView = Html.component({
     $.set({
       feedback: IDLE_FEEDBACK,
       schemaOpen: false,
-      dismissedImportSeq: $.props.lastImport?.seq ?? null,
       jumpSeq: 0,
       jumpLine: null,
     }),
@@ -439,12 +422,6 @@ export const RawConfigView = Html.component({
       if (!result.ok) return $.evolve({ feedback: result.feedback });
       return result.changed ? emitDocChange($, result.text) : $.model;
     },
-    ClickedRevealConfig: ($) => $.emit(RawConfigEvent.RequestedRevealConfig()),
-    ClickedOpenConfigInEditor: ($) => $.emit(RawConfigEvent.RequestedOpenConfigInEditor()),
-    ClickedImportExternal: ($) =>
-      $.props.locked || $.props.doc.dirty
-        ? $.model
-        : $.emit(RawConfigEvent.RequestedImportExternal()),
     ClickedReset: ($) => $.emit(RawConfigEvent.RequestedDiscardRawConfig()),
     ClickedSave: ($) => $.emit(RawConfigEvent.RequestedSaveRawConfig()),
   },
@@ -459,10 +436,6 @@ export const RawConfigView = Html.component({
     // Native Save stays authoritative; this only blocks a flagged or not-yet-checked draft.
     const saveReady = current.kind === 'ok' || current.kind === 'unavailable';
     const invalid = current.kind === 'issue';
-    const importNotice =
-      props.lastImport !== null && props.lastImport.seq !== model.dismissedImportSeq
-        ? formatImportNotice(props.lastImport.count)
-        : null;
     const issueLine = current.kind === 'issue' ? (current.at?.line ?? null) : null;
     const secBtn = (label: string, disabled: boolean, msg: typeof RawConfigMessage.Type) =>
       button(h, 'secondary', 'xl').disabled(disabled).on('click', msg).children(label);
@@ -561,7 +534,7 @@ export const RawConfigView = Html.component({
                   .class(
                     `text-[12px] leading-[1.5] font-normal select-text ${invalid ? 'text-mac-red-ink' : 'text-mac-label-secondary'}`,
                   )
-                  .children(importNotice ?? feedbackText(current, t)),
+                  .children(feedbackText(current, t)),
                 issueLine !== null &&
                   button(h, 'link', 'xl')
                     .on('click', () => RawConfigMessage.ClickedJumpToLine({ line: issueLine }))
@@ -572,17 +545,6 @@ export const RawConfigView = Html.component({
             .key('raw-actions')
             .class('flex flex-wrap gap-2')
             .children(
-              secBtn(t('raw.showInFinder'), props.locked, RawConfigMessage.ClickedRevealConfig()),
-              secBtn(
-                'Open in External Editor',
-                props.locked,
-                RawConfigMessage.ClickedOpenConfigInEditor(),
-              ),
-              secBtn(
-                'Import from Claude / Cursor',
-                props.locked || props.doc.dirty,
-                RawConfigMessage.ClickedImportExternal(),
-              ),
               secBtn(t('raw.format'), props.locked, RawConfigMessage.ClickedFormat()),
               secBtn(
                 t('raw.reset'),

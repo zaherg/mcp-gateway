@@ -112,7 +112,7 @@ An unreadable Keychain key is the exception: **Start gateway** stays available s
 
 A configuration error pauses structured editing and shows a red blocker bar above the workspace with an **Authoritative configuration** button.
 Open **Authoritative configuration** in **Settings** (`Cmd+4`) to repair the file; your original text stays available there, and validation errors include a **Line N** button to jump to the problem line.
-To repair it in another editor, choose **Open in External Editor** or **Show in Finder** in **Settings → Advanced** (or **Authoritative configuration**), or **Help → Show Configuration in Finder**.
+To repair it in another editor, choose **Open in External Editor** or **Show in Finder** in **Settings → Advanced**, or **Help → Show Configuration in Finder**.
 
 Common causes:
 

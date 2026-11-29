@@ -225,10 +225,6 @@ export type AppRPC = {
       openSocialLink: Req<null, { target: SocialLinkTarget }>;
       revealConfig: Req<null>;
       openConfigInEditor: Req<null>;
-      importExternalServers: Req<
-        { snapshot: AppSnapshot; importedCount: number },
-        { expectedRevision: string }
-      >;
       dismissWhatsNew: Req<null>;
       updatesCheck: Req<UpdateStatus>;
       updatesInstall: Req<UpdateStatus>;

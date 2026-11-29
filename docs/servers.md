@@ -46,14 +46,6 @@ Two fixes work together:
 
 This describes standard macOS behavior for apps opened from Finder or at login; if your setup differs, check **Logs** for the exact error.
 
-## Importing servers from Claude Desktop or Cursor
-
-From **Settings → Advanced** (**Import Servers from Claude Desktop / Cursor**) or **Authoritative configuration** (**Import from Claude / Cursor**), the app can import local stdio server definitions from `~/Library/Application Support/Claude/claude_desktop_config.json` and `~/.cursor/mcp.json`.
-
-The importer ignores symlinks and oversized files, skips remote HTTP entries and servers whose names are already configured or invalid, rejects blocked environment keys, and respects the 64-server limit.
-Imported servers are saved immediately, and the UI reports how many new servers were added.
-Import is disabled while **Authoritative configuration** has unsaved edits.
-
 ## Keys for each server
 
 **Use global key** makes the server accept the global `gateway.token`.

@@ -46,7 +46,6 @@ const makeProps = (
     dirty: false,
   },
   editSequence: 0,
-  lastImport: null,
   ...overrides,
 });
 
@@ -63,7 +62,6 @@ describe('RawConfigView', () => {
           at: { line: 2, column: 3 },
         },
         schemaOpen: false,
-        dismissedImportSeq: null,
         jumpSeq: 0,
         jumpLine: null,
       }),
@@ -274,26 +272,13 @@ describe('RawConfigView', () => {
         yield* play.expect(Locator.text(t('raw.intro'))).toExist();
         yield* play.expect(Locator.text(t('raw.json'))).toExist();
 
-        // Import is enabled when clean.
-        yield* play
-          .expect(HtmlLocator.role('button', { name: 'Import from Claude / Cursor' }))
-          .toBeDisabled(false);
-
-        // Reveal & Open in External Editor & Import & Format emit expected events.
-        yield* play.click(HtmlLocator.role('button', { name: t('raw.showInFinder') }));
-        yield* play.click(HtmlLocator.role('button', { name: 'Open in External Editor' }));
-        yield* play.click(HtmlLocator.role('button', { name: 'Import from Claude / Cursor' }));
+        // Format emits ChangedDoc.
         yield* play.click(HtmlLocator.role('button', { name: t('raw.format') }));
         yield* TestHost.settle;
 
         assert.deepStrictEqual(
           play.root.emitted.map((e) => e._tag),
-          [
-            'RequestedRevealConfig',
-            'RequestedOpenConfigInEditor',
-            'RequestedImportExternal',
-            'ChangedDoc',
-          ],
+          ['ChangedDoc'],
         );
 
         // JSONC format shows raw.jsonc in schema popover and preserves comments when formatting.
@@ -472,89 +457,35 @@ describe('RawConfigView', () => {
     assert.strictEqual(staleStory.model.feedback.kind, 'idle');
   });
 
-  it('guards ClickedImportExternal when locked or dirty, and supports dismissedImportSeq', () => {
-    const dirtyStory = Story.start(
-      RawConfigView,
-      makeProps({ doc: { text: Redacted.make(sampleConfig), revision: 'rev-1', dirty: true } }),
+  it.effect('handles visible: false and locked toolbar buttons', () => {
+    const env = Layer.mergeAll(
+      TestHost.layer(),
+      RawConfigCommandLayers.pipe(Layer.provide(GatewayRpc.test())),
     );
-    dirtyStory.send(RawConfigMessage.ClickedImportExternal()).expectNone();
-    assert.deepStrictEqual(dirtyStory.current.emitted, []);
 
-    const lockedStory = Story.start(RawConfigView, makeProps({ locked: true }));
-    lockedStory.send(RawConfigMessage.ClickedImportExternal()).expectNone();
-    assert.deepStrictEqual(lockedStory.current.emitted, []);
-  });
+    return Effect.gen(function* () {
+      // 1. visible: false renders empty text and no section.
+      const hiddenPlay = yield* HtmlPlay.make(RawConfigView, makeProps({ visible: false }));
+      yield* hiddenPlay.expect(Locator.tag('section')).toBeAbsent();
+      assert.strictEqual(hiddenPlay.root.text(), '');
 
-  it.effect(
-    'handles visible: false, locked toolbar buttons, and dismissedImportSeq mount/edit suppression',
-    () => {
-      const env = Layer.mergeAll(
-        TestHost.layer(),
-        RawConfigCommandLayers.pipe(Layer.provide(GatewayRpc.test())),
+      // 2. locked: true disables all toolbar action buttons.
+      const lockedPlay = yield* HtmlPlay.make(
+        RawConfigView,
+        makeProps({
+          locked: true,
+          doc: { text: Redacted.make('{"changed":true}'), revision: 'rev-1', dirty: true },
+        }),
       );
-
-      return Effect.gen(function* () {
-        // 1. visible: false renders empty text and no section.
-        const hiddenPlay = yield* HtmlPlay.make(RawConfigView, makeProps({ visible: false }));
-        yield* hiddenPlay.expect(Locator.tag('section')).toBeAbsent();
-        assert.strictEqual(hiddenPlay.root.text(), '');
-
-        // 2. locked: true disables all toolbar action buttons.
-        const lockedPlay = yield* HtmlPlay.make(
-          RawConfigView,
-          makeProps({
-            locked: true,
-            doc: { text: Redacted.make('{"changed":true}'), revision: 'rev-1', dirty: true },
-          }),
-        );
-        for (const label of [
-          t('raw.showInFinder'),
-          'Open in External Editor',
-          'Import from Claude / Cursor',
-          t('raw.format'),
-          t('raw.reset'),
-          t('raw.save', { filename: 'mcp.json' }),
-        ]) {
-          yield* lockedPlay
-            .expect(HtmlLocator.role('button', { name: label }))
-            .toHaveAttribute('disabled');
-        }
-
-        // 3. Mounting with pre-existing lastImport suppresses notice; new seq displays it; editing dismisses it.
-        const importPlay = yield* HtmlPlay.make(
-          RawConfigView,
-          makeProps({
-            doc: {
-              text: Redacted.make('{"gateway":{"port":8765}}'),
-              revision: 'rev-1',
-              dirty: false,
-            },
-            savedConfigText: Redacted.make('{"gateway":{"port":8765}}'),
-            lastImport: { seq: 1, count: 2 },
-          }),
-        );
-        yield* importPlay.expect(Locator.attr('id', 'raw-config-editor-feedback')).toHaveText('');
-
-        importPlay.root.setProps(
-          makeProps({
-            doc: {
-              text: Redacted.make('{"gateway":{"port":8765}}'),
-              revision: 'rev-1',
-              dirty: false,
-            },
-            savedConfigText: Redacted.make('{"gateway":{"port":8765}}'),
-            lastImport: { seq: 2, count: 3 },
-          }),
-        );
-        yield* TestHost.settle;
-        yield* importPlay
-          .expect(Locator.attr('id', 'raw-config-editor-feedback'))
-          .toHaveText('Imported 3 servers from Claude Desktop / Cursor.');
-
-        // Formatting (editing draft via emitDocChange) dismisses the visible importNotice.
-        yield* importPlay.click(HtmlLocator.role('button', { name: t('raw.format') }));
-        yield* importPlay.expect(Locator.attr('id', 'raw-config-editor-feedback')).toHaveText('');
-      }).pipe(Effect.provide(env));
-    },
-  );
+      for (const label of [
+        t('raw.format'),
+        t('raw.reset'),
+        t('raw.save', { filename: 'mcp.json' }),
+      ]) {
+        yield* lockedPlay
+          .expect(HtmlLocator.role('button', { name: label }))
+          .toHaveAttribute('disabled');
+      }
+    }).pipe(Effect.provide(env));
+  });
 });

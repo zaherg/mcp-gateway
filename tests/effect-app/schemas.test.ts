@@ -5,7 +5,6 @@ import {
   ActiveModalSchema,
   AppSnapshotRedactedSchema,
   GatewaySnapshotRedactedSchema,
-  ImportOutcomeSchema,
   KeyMigrationStatusSchema,
   LoginStatusSchema,
   OperationalErrorSchema,
@@ -288,13 +287,10 @@ describe('effect-app schemas', () => {
     assert.isTrue(Exit.isFailure(S.decodeUnknownExit(ActiveModalSchema)({ kind: 'serverEditor' })));
   });
 
-  it('decodes valid and rejects invalid KeyMigrationStatusSchema and ImportOutcomeSchema', () => {
+  it('decodes valid and rejects invalid KeyMigrationStatusSchema', () => {
     for (const status of ['idle', 'moving', 'done', 'failed'] as const) {
       assert.isTrue(Exit.isSuccess(S.decodeUnknownExit(KeyMigrationStatusSchema)(status)));
     }
     assert.isTrue(Exit.isFailure(S.decodeUnknownExit(KeyMigrationStatusSchema)('pending')));
-
-    assert.isTrue(Exit.isSuccess(S.decodeUnknownExit(ImportOutcomeSchema)({ seq: 1, count: 3 })));
-    assert.isTrue(Exit.isFailure(S.decodeUnknownExit(ImportOutcomeSchema)({ seq: '1', count: 3 })));
   });
 });

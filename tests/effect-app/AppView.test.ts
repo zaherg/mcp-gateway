@@ -174,10 +174,6 @@ describe('AppView command service layers', () => {
           saveConfig: record('saveConfig', ok(snap)),
           revealConfig: record('revealConfig', ok(null)),
           openConfigInEditor: record('openConfigInEditor', ok(null)),
-          importExternalServers: record(
-            'importExternalServers',
-            ok({ snapshot: snap, importedCount: 2 }),
-          ),
           dismissKeyReminder: record('dismissKeyReminder', ok(snap)),
           migrateKeys: record('migrateKeys', ok(snap)),
           setLanguage: record('setLanguage', ok(snap)),
@@ -234,14 +230,6 @@ describe('AppView command service layers', () => {
           assert.strictEqual(saveMsg.snapshot, snap);
         }
 
-        const importMsg = yield* run(
-          GatewayOpActionSchema.ImportExternalServers({ expectedRevision: 'rev-1' }),
-        );
-        if (importMsg._tag === 'GatewayOpFinished') {
-          assert.strictEqual(importMsg.importedCount, 2);
-          assert.strictEqual(importMsg.snapshot, snap);
-        }
-
         const migrateMsg = yield* run(
           GatewayOpActionSchema.MigrateKeys({
             gateway: true,
@@ -265,7 +253,6 @@ describe('AppView command service layers', () => {
         assert.strictEqual(called.length, callsBeforeInvalidLang);
         if (langInvalid._tag === 'GatewayOpFinished') {
           assert.isNull(langInvalid.snapshot);
-          assert.isNull(langInvalid.importedCount);
           assert.isNull(langInvalid.error);
         }
 
@@ -287,7 +274,6 @@ describe('AppView command service layers', () => {
             'start',
             'stop',
             'saveConfig',
-            'importExternalServers',
             'migrateKeys',
             'setLanguage',
             'setLanguage',
@@ -822,7 +808,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: 0,
         submittedText: null,
         snapshot: null,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: { kind: 'rpc', message: 'Conflict' },
@@ -838,7 +823,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: 0,
         submittedText: null,
         snapshot: null,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: { kind: 'rpc', message: 'Port in use' },
@@ -855,7 +839,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: 0,
         submittedText: null,
         snapshot: null,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: true,
         error: { kind: 'bridge', message: 'IPC dead' },
@@ -873,7 +856,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: 0,
         submittedText: snap.gateway.configText,
         snapshot: makeSnapshot({ revision: 'rev-2' }),
-        importedCount: null,
         closeEditorOnSuccess: true,
         keyMigrationOp: true,
         error: null,
@@ -900,44 +882,12 @@ describe('AppView Story tests', () => {
         startedEditSeq: 0,
         submittedText: null,
         snapshot: makeSnapshot({ revision: 'rev-3' }),
-        importedCount: null,
         closeEditorOnSuccess: true,
         keyMigrationOp: false,
         error: null,
       }),
     );
     assert.isNull(story.model.activeModal);
-
-    // 6. Success with importedCount increments lastImport.seq
-    story.send(
-      AppMessage.GatewayOpFinished({
-        saved: true,
-        draft: false,
-        startedEditSeq: 0,
-        submittedText: null,
-        snapshot: makeSnapshot({ revision: 'rev-4' }),
-        importedCount: 3,
-        closeEditorOnSuccess: false,
-        keyMigrationOp: false,
-        error: null,
-      }),
-    );
-    assert.deepStrictEqual(story.model.lastImport, { seq: 1, count: 3 });
-
-    story.send(
-      AppMessage.GatewayOpFinished({
-        saved: true,
-        draft: false,
-        startedEditSeq: 0,
-        submittedText: null,
-        snapshot: makeSnapshot({ revision: 'rev-5' }),
-        importedCount: 0,
-        closeEditorOnSuccess: false,
-        keyMigrationOp: false,
-        error: null,
-      }),
-    );
-    assert.deepStrictEqual(story.model.lastImport, { seq: 2, count: 0 });
   });
 
   it('covers UpdateOpFinished branches, RequestedUpdateOp single-flight, and RequestedUpdateRestart clean/guard paths', () => {
@@ -1131,7 +1081,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: story.model.editSequence,
         submittedText: story.model.doc?.text ?? null,
         snapshot: snap,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: null,
@@ -1188,7 +1137,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: story.model.editSequence,
         submittedText: story.model.doc?.text ?? null,
         snapshot: snap,
-        importedCount: null,
         closeEditorOnSuccess: true,
         keyMigrationOp: false,
         error: null,
@@ -1218,7 +1166,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: story.model.editSequence,
         submittedText: story.model.doc?.text ?? null,
         snapshot: snap,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: null,
@@ -1240,7 +1187,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: story.model.editSequence,
         submittedText: story.model.doc?.text ?? null,
         snapshot: snap,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: null,
@@ -1268,7 +1214,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: story.model.editSequence,
         submittedText: story.model.doc?.text ?? null,
         snapshot: snap,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: true,
         error: null,
@@ -1293,14 +1238,13 @@ describe('AppView Story tests', () => {
         startedEditSeq: story.model.editSequence,
         submittedText: null,
         snapshot: snap,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: null,
       }),
     );
 
-    // Settings / config actions: ChangedLanguage, ChangedAppearance (valid & invalid), Reveal, OpenInEditor, DismissKeyReminder, ImportExternalServers
+    // Settings / config actions: ChangedLanguage, ChangedAppearance (valid & invalid), Reveal, OpenInEditor, DismissKeyReminder
     const launchAndFinish = (msg: typeof AppMessage.Type, expectedTag: string) => {
       story.send(msg);
       assert.isTrue(story.model.busy);
@@ -1316,7 +1260,6 @@ describe('AppView Story tests', () => {
           startedEditSeq: story.model.editSequence,
           submittedText: null,
           snapshot: null,
-          importedCount: null,
           closeEditorOnSuccess: false,
           keyMigrationOp: false,
           error: null,
@@ -1334,10 +1277,9 @@ describe('AppView Story tests', () => {
     launchAndFinish(AppMessage.RequestedRevealConfig(), 'RevealConfig');
     launchAndFinish(AppMessage.RequestedOpenConfigInEditor(), 'OpenConfigInEditor');
     launchAndFinish(AppMessage.RequestedDismissKeyReminder(), 'DismissKeyReminder');
-    launchAndFinish(AppMessage.RequestedImportExternalServers(), 'ImportExternalServers');
     launchAndFinish(AppMessage.RequestedStopGateway(), 'Stop');
 
-    // Dirty guards on ToggledServer, SubmittedKeyMigration, RequestedImportExternalServers
+    // Dirty guards on ToggledServer, SubmittedKeyMigration
     story.send(
       AppMessage.ChangedDoc({
         doc: {
@@ -1352,7 +1294,6 @@ describe('AppView Story tests', () => {
     story.resolve(SyncSideEffect, Component.noop);
     story.send(AppMessage.ToggledServer({ name: 'bear', disabled: true }));
     story.send(AppMessage.SubmittedKeyMigration({ slots: { gateway: true, servers: [] } }));
-    story.send(AppMessage.RequestedImportExternalServers());
     assert.isFalse(story.model.busy);
     assert.strictEqual(story.pending.length, 0);
   });
@@ -1374,7 +1315,6 @@ describe('AppView Story tests', () => {
     lockedStory.send(AppMessage.RequestedRevealConfig());
     lockedStory.send(AppMessage.RequestedOpenConfigInEditor());
     lockedStory.send(AppMessage.RequestedDismissKeyReminder());
-    lockedStory.send(AppMessage.RequestedImportExternalServers());
     lockedStory.send(AppMessage.SubmittedKeyMigration({ slots: { gateway: true, servers: [] } }));
     assert.isFalse(lockedStory.model.busy);
     assert.strictEqual(lockedStory.pending.length, 0);
@@ -1435,7 +1375,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: 0,
         submittedText: snap.gateway.configText,
         snapshot: makeSnapshot({ revision: 'rev-2' }),
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: null,
@@ -1626,7 +1565,6 @@ describe('AppView Story tests', () => {
         startedEditSeq: 1,
         submittedText: null,
         snapshot: null,
-        importedCount: null,
         closeEditorOnSuccess: false,
         keyMigrationOp: false,
         error: null,

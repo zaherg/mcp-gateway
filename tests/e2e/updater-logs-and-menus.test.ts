@@ -1,6 +1,5 @@
-import { describe, expect, spyOn, test } from 'bun:test';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import * as os from 'node:os';
+import { describe, expect, test } from 'bun:test';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { EditorView } from '@codemirror/view';
@@ -58,7 +57,7 @@ const STDERR_LOGGING_STDIO_SCRIPT = [
   '});',
 ].join(' ');
 
-describe("Full-stack E2E: updater, external import, rename/preset/cancel-delete, key keep, logs, What's New & menu commands", () => {
+describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, What's New & menu commands", () => {
   test("handles What's New dismissal, menu navigation, native action spies, and full updater flow with dirty-restart confirmDiscard gate", async () => {
     const port = await reserveLoopbackPort();
     const token = 'u'.repeat(64);
@@ -258,7 +257,7 @@ describe("Full-stack E2E: updater, external import, rename/preset/cancel-delete,
     }
   }, 20_000);
 
-  test('imports external Claude/Cursor servers live, creates Bear preset, renames running server, cancels delete, keeps keys in file, and filters/redacts/clears logs', async () => {
+  test('creates Bear preset, mounts servers live, renames running server, cancels delete, keeps keys in file, and filters/redacts/clears logs', async () => {
     const port = await reserveLoopbackPort();
     const secretToken = 'secret-gateway-token-9876543210-abcdefghijklmnopqrstuvwxyz-012345';
     const secretEnvValue = 'sk-super-secret-env-value-123456';
@@ -309,54 +308,39 @@ describe("Full-stack E2E: updater, external import, rename/preset/cancel-delete,
       expect(view.queryByRole('button', { name: 'Apply to draft' }) === null).toBe(true);
     });
 
-    // 3. External server import from Claude Desktop & Cursor JSON -> live mount after import
-    const fakeHome = await mkdtemp(join(os.tmpdir(), 'mcp-gateway-fake-home-'));
-    const homedirSpy = spyOn(os, 'homedir').mockReturnValue(fakeHome);
-    try {
-      const claudeDir = join(fakeHome, 'Library', 'Application Support', 'Claude');
-      const cursorDir = join(fakeHome, '.cursor');
-      await mkdir(claudeDir, { recursive: true });
-      await mkdir(cursorDir, { recursive: true });
-      await writeFile(
-        join(claudeDir, 'claude_desktop_config.json'),
-        JSON.stringify({
+    // 3. Save two stdio servers live -> both mount immediately
+    const saveRes = await app.client.saveConfig({
+      expectedRevision: app.controller.snapshot().revision,
+      text: JSON.stringify(
+        {
+          gateway: {
+            host: '127.0.0.1',
+            port,
+            token: secretToken,
+            autoStart: true,
+            launchAtLogin: false,
+          },
           mcpServers: {
-            'claude-tool': {
+            'primary-tool': {
               command: process.execPath,
               args: ['-e', STDIO_MCP_SERVER_SCRIPT],
             },
-          },
-        }),
-        { mode: 0o600 },
-      );
-      await writeFile(
-        join(cursorDir, 'mcp.json'),
-        JSON.stringify({
-          mcpServers: {
-            'cursor-tool': {
+            'logging-tool': {
               command: process.execPath,
               args: ['-e', STDERR_LOGGING_STDIO_SCRIPT],
               env: { SECRET_API_KEY: secretEnvValue },
             },
           },
-        }),
-        { mode: 0o600 },
-      );
+        },
+        null,
+        2,
+      ),
+    });
+    expect(saveRes.ok).toBe(true);
 
-      fireEvent.click(view.getByRole('button', { name: 'Settings' }));
-      const importBtn = await view.findByRole('button', {
-        name: 'Import Servers from Claude Desktop / Cursor',
-      });
-      fireEvent.click(importBtn);
-      await view.findByText(/Imported 2 servers/i);
-    } finally {
-      homedirSpy.mockRestore();
-      await rm(fakeHome, { recursive: true, force: true });
-    }
-
-    // Both imported servers are live and respond to real MCP traffic immediately
-    const claudeRes = await postModernJsonRpc(
-      `http://127.0.0.1:${port}/mcp/claude-tool`,
+    // Both saved servers are live and respond to real MCP traffic immediately
+    const primaryRes = await postModernJsonRpc(
+      `http://127.0.0.1:${port}/mcp/primary-tool`,
       secretToken,
       {
         jsonrpc: '2.0',
@@ -365,12 +349,12 @@ describe("Full-stack E2E: updater, external import, rename/preset/cancel-delete,
         params: { _meta: modernMeta() },
       },
     );
-    expect(claudeRes.status).toBe(200);
-    await claudeRes.text();
+    expect(primaryRes.status).toBe(200);
+    await primaryRes.text();
 
-    // Trigger a stderr + crash error log on cursor-tool AND record a local error containing secrets
-    const cursorFailRes = await postModernJsonRpc(
-      `http://127.0.0.1:${port}/mcp/cursor-tool`,
+    // Trigger a stderr + crash error log on logging-tool AND record a local error containing secrets
+    const loggingFailRes = await postModernJsonRpc(
+      `http://127.0.0.1:${port}/mcp/logging-tool`,
       secretToken,
       {
         jsonrpc: '2.0',
@@ -383,22 +367,21 @@ describe("Full-stack E2E: updater, external import, rename/preset/cancel-delete,
         },
       },
     );
-    await cursorFailRes.text();
+    await loggingFailRes.text();
     app.controller.recordLocalError(
       new Error(`LEAK_CHECK Authorization: Bearer ${secretToken} secret=${secretEnvValue}`),
     );
 
-    // 4. Server rename while running (/mcp/claude-tool -> 404, /mcp/renamed-tool -> 200) & cancelling delete
-    fireEvent.click(view.getByRole('button', { name: 'Overview' }));
-    await view.findByText('claude-tool');
+    // 4. Server rename while running (/mcp/primary-tool -> 404, /mcp/renamed-tool -> 200) & cancelling delete
+    await view.findByText('primary-tool');
 
-    // Click Edit server on the claude-tool row
-    const claudeArticle = view.getByText('claude-tool').closest('article');
-    if (!claudeArticle) throw new Error('Expected article row for claude-tool');
-    const editBtn = claudeArticle.querySelector<HTMLButtonElement>(
+    // Click Edit server on the primary-tool row
+    const primaryArticle = view.getByText('primary-tool').closest('article');
+    if (!primaryArticle) throw new Error('Expected article row for primary-tool');
+    const editBtn = primaryArticle.querySelector<HTMLButtonElement>(
       'button[aria-label="Edit server"]',
     );
-    if (!editBtn) throw new Error('Expected Edit server button in claude-tool row');
+    if (!editBtn) throw new Error('Expected Edit server button in primary-tool row');
     fireEvent.click(editBtn);
     await view.findByRole('button', { name: 'Apply to draft' });
 
@@ -407,7 +390,7 @@ describe("Full-stack E2E: updater, external import, rename/preset/cancel-delete,
     await view.findByText('renamed-tool');
 
     const oldNameRes = await postModernJsonRpc(
-      `http://127.0.0.1:${port}/mcp/claude-tool`,
+      `http://127.0.0.1:${port}/mcp/primary-tool`,
       secretToken,
       {
         jsonrpc: '2.0',
@@ -468,9 +451,9 @@ describe("Full-stack E2E: updater, external import, rename/preset/cancel-delete,
     expect(renderedLogs).not.toContain(secretToken);
     expect(renderedLogs).not.toContain(secretEnvValue);
 
-    // Filter by server (cursor-tool vs renamed-tool)
+    // Filter by server (logging-tool vs renamed-tool)
     const serverSelect = view.getByLabelText('Server') as HTMLSelectElement;
-    fireEvent.change(serverSelect, { target: { value: 'cursor-tool' } });
+    fireEvent.change(serverSelect, { target: { value: 'logging-tool' } });
     await waitFor(() => {
       const text = view.container.querySelector('.log-entries')?.textContent ?? '';
       expect(text).toContain('Child stdout closed');

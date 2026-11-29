@@ -6,7 +6,6 @@ import {
   applyOperationSuccess,
   buildCommitPayload,
   computeDerivedState,
-  formatImportNotice,
   initialAppModel,
   planServerApply,
   resolveUpdatesRequest,
@@ -90,13 +89,6 @@ const makeSnapshot = (
   } satisfies AppSnapshot);
 
 describe('effect-app logic', () => {
-  it('formats import notices for 0, 1, and multiple imported servers', () => {
-    assert.strictEqual(formatImportNotice(0), 'No new servers found in Claude Desktop or Cursor.');
-    assert.strictEqual(formatImportNotice(1), 'Imported 1 server from Claude Desktop / Cursor.');
-    assert.strictEqual(formatImportNotice(2), 'Imported 2 servers from Claude Desktop / Cursor.');
-    assert.strictEqual(formatImportNotice(5), 'Imported 5 servers from Claude Desktop / Cursor.');
-  });
-
   it('redacts configText, doc.text, and ServerEditor secrets during Schema.encodeSync', () => {
     const snap = makeSnapshot();
     const loaded = applyIncomingSnapshot(initialAppModel(), snap);

@@ -118,7 +118,6 @@ describe('effect-app services', () => {
           expectedRevision: 'rev-2',
         });
         const validated = yield* rpc.validateConfig({ text: Redacted.make('{}') });
-        const imported = yield* rpc.importExternalServers({ expectedRevision: 'rev-3' });
         const restarted = yield* rpc.updatesRestart();
 
         yield* rpc.setUnsavedRawConfigChecker(() => true);
@@ -146,7 +145,6 @@ describe('effect-app services', () => {
           saved,
           migrated,
           validated,
-          imported,
           restarted,
         };
       }).pipe(Effect.provide(layer)),
@@ -187,11 +185,6 @@ describe('effect-app services', () => {
     });
     assert.deepStrictEqual(results.validated, { ok: true, value: { issue: null } });
     assert.strictEqual(bundle.calls.validateConfig[0]?.text, '{}');
-    assert.isTrue(results.imported.ok);
-    if (results.imported.ok) {
-      assert.strictEqual(results.imported.value.importedCount, 2);
-      assert.isTrue(Redacted.isRedacted(results.imported.value.snapshot.gateway.configText));
-    }
     assert.deepStrictEqual(results.restarted, { ok: true, value: null });
 
     assert.strictEqual(receivedCheckers.length, 1);

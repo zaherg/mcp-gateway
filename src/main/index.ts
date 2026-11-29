@@ -59,7 +59,6 @@ const WRAPPED_HANDLERS = [
   'start',
   'stop',
   'saveConfig',
-  'importExternalServers',
   'migrateKeys',
   'dismissKeyReminder',
   'dismissWhatsNew',
