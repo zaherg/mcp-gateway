@@ -27,6 +27,7 @@
   --mac-fill-quaternary: rgb(0 0 0 / 0.03);
   /* Controls & Fields */
   --mac-control: rgb(0 0 0 / 0.08);
+  --mac-control-hover: rgb(0 0 0 / 0.12);
   --mac-control-pressed: rgb(0 0 0 / 0.16);
   --mac-control-disabled: rgb(0 0 0 / 0.04);
   --mac-field: #ffffff;
@@ -79,6 +80,7 @@
   --mac-fill-tertiary: rgb(255 255 255 / 0.05);
   --mac-fill-quaternary: rgb(255 255 255 / 0.03);
   --mac-control: rgb(255 255 255 / 0.08);
+  --mac-control-hover: rgb(255 255 255 / 0.12);
   --mac-control-pressed: rgb(255 255 255 / 0.16);
   --mac-control-disabled: rgb(255 255 255 / 0.04);
   --mac-field: #1e1e1e;
@@ -113,6 +115,7 @@
   --color-mac-fill-tertiary: var(--mac-fill-tertiary);
   --color-mac-fill-quaternary: var(--mac-fill-quaternary);
   --color-mac-control: var(--mac-control);
+  --color-mac-control-hover: var(--mac-control-hover);
   --color-mac-control-pressed: var(--mac-control-pressed);
   --color-mac-control-disabled: var(--mac-control-disabled);
   --color-mac-field: var(--mac-field);

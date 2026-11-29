@@ -301,7 +301,7 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
                   `${NAV_ITEM_BASE} ${
                     tab === item
                       ? 'bg-mac-sidebar-selection text-mac-label'
-                      : 'bg-transparent text-mac-label-secondary hover:bg-mac-fill-tertiary'
+                      : 'bg-transparent text-mac-label-secondary hover:bg-mac-fill-tertiary hover:text-mac-label'
                   }`,
                 )
                 .on('click', () => opts.onSelectTab(item))

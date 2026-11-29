@@ -49,7 +49,7 @@ The application menu bar includes:
 
 - **MCP Gateway**: **About MCP Gateway**, **Settings…** (`Cmd+,`), **Check for Updates…** (when supported), **Hide MCP Gateway** (`Cmd+H`), **Hide Others** (`Cmd+Option+H`), **Show All** and **Quit MCP Gateway** (`Cmd+Q`).
 - **Edit**: standard Undo, Redo, Cut, Copy, Paste and Select All.
-- **View**: **Servers** (`Cmd+1`), **Logs** (`Cmd+2`), **Settings** (`Cmd+3`), **Authoritative configuration** (`Cmd+4`) and **Reload Configuration** (`Cmd+R`).
+- **View**: **Overview** (`Cmd+1`), **Settings** (`Cmd+2`), **Logs** (`Cmd+3`), **Authoritative configuration** (`Cmd+4`) and **Reload Configuration** (`Cmd+R`).
 - **Server**: **Add server…** (`Cmd+N`).
 - **Window**: **Minimize** (`Cmd+M`) and **Close Window** (`Cmd+W`).
 - **Help**: **Documentation**, **Show Configuration in Finder** and **GitHub Repository**.

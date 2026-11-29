@@ -65,6 +65,7 @@ const setupAppRuntime = async (options: {
   minSizeReturn?: () => number;
   dragCalls?: Pointer[];
   minSizeCalls?: Array<[Pointer, number, number]>;
+  trayMenuStyleCalls?: number[];
   initialUpdateInfo?: ReturnType<typeof makeUpdateInfo>;
 }) => {
   const rootDir = await makeTempDir(`mcp-gateway-index-${options.caseId}-`);
@@ -128,6 +129,10 @@ const setupAppRuntime = async (options: {
     mcp_preferred_languages: (bufPtr: Pointer, bufLen: number) =>
       writePointerBytes(bufPtr, bufLen, Buffer.from('en-US\n', 'utf8')),
     mcp_tray_set_running: () => (options.trayReturn ? options.trayReturn() : 0),
+    mcp_tray_style_menu: () => {
+      options.trayMenuStyleCalls?.push(electrobunState.trays[0]?.menus.length ?? 0);
+      return 0;
+    },
     mcp_window_set_min_content_size: (winPtr: Pointer, w: number, h: number) => {
       options.minSizeCalls?.push([winPtr, w, h]);
       return options.minSizeReturn ? options.minSizeReturn() : 0;
@@ -214,6 +219,7 @@ describe('src/main/index.ts desktop entrypoint', () => {
     let trayIndicatorReturn = 0;
     const dragCalls: Pointer[] = [];
     const minSizeCalls: Array<[Pointer, number, number]> = [];
+    const trayMenuStyleCalls: number[] = [];
 
     const initialConfig = JSON.stringify(
       {
@@ -248,6 +254,7 @@ describe('src/main/index.ts desktop entrypoint', () => {
         trayReturn: () => trayIndicatorReturn,
         dragCalls,
         minSizeCalls,
+        trayMenuStyleCalls,
       });
 
       // 1. Bun.serve loopback wrapper: defaults hostname to 127.0.0.1, preserves explicit hostname and unix.
@@ -292,8 +299,22 @@ describe('src/main/index.ts desktop entrypoint', () => {
       expect(minSizeCalls).toEqual([[winPtr, 1120, 820]]);
 
       // Application menu should NOT include Developer menu in stable build, and SHOULD include Check for Updates.
-      const latestAppMenu = app.state.appMenus.at(-1) as Array<{ label: string }>;
+      const latestAppMenu = app.state.appMenus.at(-1) as Array<{
+        label: string;
+        submenu?: Array<{ label?: string; action?: string; accelerator?: string }>;
+      }>;
       expect(latestAppMenu.some((item) => item.label === 'Developer')).toBe(false);
+      const viewSubmenu = latestAppMenu.find((item) => item.label === 'View')?.submenu ?? [];
+      expect(viewSubmenu.slice(0, 4)).toEqual([
+        { label: 'Overview', action: 'menu:tab:overview', accelerator: 'Cmd+1' },
+        { label: 'Settings', action: 'menu:tab:settings', accelerator: 'Cmd+2' },
+        { label: 'Logs', action: 'menu:tab:logs', accelerator: 'Cmd+3' },
+        {
+          label: 'Authoritative configuration',
+          action: 'menu:tab:raw-config',
+          accelerator: 'Cmd+4',
+        },
+      ]);
 
       // 3. openWindow() dedupe before window is revealed: 'open' & 'reopen' do not create a second window or restore hidden window.
       app.tray.emit('tray-clicked', { data: { action: 'open' } });
@@ -435,6 +456,7 @@ describe('src/main/index.ts desktop entrypoint', () => {
         menuWhileRunning.some((i) => i.action === 'copy-gateway-endpoint' && i.enabled === true),
       ).toBe(true);
       expect(menuWhileRunning.some((i) => i.action === 'toggle-server:alpha')).toBe(true);
+      expect(trayMenuStyleCalls.at(-1)).toBe(app.tray.menus.length);
 
       // Trigger another menu update while tray indicator still fails (dedupe), then recover and stop.
       trayIndicatorReturn = 0;

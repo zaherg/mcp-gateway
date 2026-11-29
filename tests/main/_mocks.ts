@@ -44,6 +44,7 @@ export interface FakeNativeSymbols {
   mcp_window_set_min_content_size: (winPtr: ffiModule.Pointer, w: number, h: number) => number;
   mcp_window_start_drag: (winPtr: ffiModule.Pointer) => number;
   mcp_tray_set_running: (glyph: Buffer, size: number, running: number) => number;
+  mcp_tray_style_menu: () => number;
   mcp_preferred_languages: (bufferPtr: ffiModule.Pointer, bufferLen: number) => number;
   mcp_post_notification: (title: Buffer, body: Buffer) => number;
 }
@@ -60,6 +61,7 @@ export const defaultFakeNativeSymbols = (): FakeNativeSymbols => ({
   mcp_window_set_min_content_size: () => 0,
   mcp_window_start_drag: () => 0,
   mcp_tray_set_running: () => 0,
+  mcp_tray_style_menu: () => 0,
   mcp_preferred_languages: () => 0,
   mcp_post_notification: () => 0,
 });
@@ -137,6 +139,7 @@ const wrapFakeLibrary = (key: string) => {
       mcp_window_start_drag: (winPtr: ffiModule.Pointer) => getSym().mcp_window_start_drag(winPtr),
       mcp_tray_set_running: (glyph: Buffer, size: number, running: number) =>
         getSym().mcp_tray_set_running(glyph, size, running),
+      mcp_tray_style_menu: () => getSym().mcp_tray_style_menu(),
       mcp_preferred_languages: (bufferPtr: ffiModule.Pointer, bufferLen: number) =>
         getSym().mcp_preferred_languages(bufferPtr, bufferLen),
       mcp_post_notification: (title: Buffer, body: Buffer) => {

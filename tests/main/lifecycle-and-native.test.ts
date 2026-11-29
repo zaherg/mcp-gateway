@@ -964,6 +964,7 @@ describe('native helpers & FFI bindings', () => {
     const dragCalls: Pointer[] = [];
     let trayReturn = 0;
     const trayCalls: Array<{ glyph: string; size: number; running: number }> = [];
+    let trayMenuStyleCalls = 0;
     const languagesBytes: Uint8Array | null = Buffer.from('fr-FR\n\nde-DE\n', 'utf8');
     let languagesReturn: number | null = null;
 
@@ -994,6 +995,10 @@ describe('native helpers & FFI bindings', () => {
       mcp_tray_set_running: (glyph: Buffer, size: number, running: number) => {
         trayCalls.push({ glyph: readCStringArg(glyph), size, running });
         return trayReturn;
+      },
+      mcp_tray_style_menu: () => {
+        trayMenuStyleCalls++;
+        return 0;
       },
       mcp_preferred_languages: (bufPtr: Pointer, bufLen: number) => {
         if (languagesReturn !== null) return languagesReturn;
@@ -1047,6 +1052,10 @@ describe('native helpers & FFI bindings', () => {
     ]);
     trayReturn = -5;
     expect(() => setRunning(true)).toThrow('The tray indicator could not be updated (-5).');
+
+    // styleTrayMenu
+    desktop.styleTrayMenu();
+    expect(trayMenuStyleCalls).toBe(1);
 
     // readPreferredLanguages
     expect(desktop.readPreferredLanguages()).toEqual(['fr-FR', 'de-DE']);

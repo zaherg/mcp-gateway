@@ -167,6 +167,7 @@ describe('effect-ui primitives (src/mainview/effect-ui/index.ts)', () => {
         expect(el.getAttribute('data-variant')).toBe(variant);
         expect(el.getAttribute('data-size')).toBe(size);
         expect(el.className).toContain('custom-extra');
+        expect(el.className).toContain('hover:');
 
         if (variant === 'link') {
           expect(el.className).toContain('text-mac-link');

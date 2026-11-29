@@ -27,6 +27,7 @@ const NATIVE_SYMBOLS = {
   mcp_window_set_min_content_size: { args: [PTR, F64, F64], returns: I32 },
   mcp_window_start_drag: { args: [PTR], returns: I32 },
   mcp_tray_set_running: { args: [CSTR, F64, I32], returns: I32 },
+  mcp_tray_style_menu: { args: [], returns: I32 },
   mcp_preferred_languages: { args: [PTR, I32], returns: I32 },
   mcp_post_notification: { args: [CSTR, CSTR], returns: I32 },
 } as const;
@@ -179,6 +180,9 @@ export const openNativeDesktop = (path: string) => {
           symbols.mcp_tray_set_running(glyph, size, running ? 1 : 0),
           'The tray indicator could not be updated',
         );
+    },
+    styleTrayMenu: () => {
+      symbols.mcp_tray_style_menu();
     },
     readPreferredLanguages: () => {
       const buffer = Buffer.alloc(4096);

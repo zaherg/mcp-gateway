@@ -122,13 +122,14 @@ export const INPUT_CLASSES =
   'h-9 w-full min-w-0 rounded-[6px] bg-mac-field px-2 text-mac-body font-medium text-mac-label shadow-[0_0_0_1px_var(--mac-field-border)] transition-[box-shadow] outline-none selection:bg-mac-accent/30 file:inline-flex file:h-5 file:border-0 file:bg-transparent file:text-mac-body file:font-medium file:text-mac-label placeholder:font-normal placeholder:text-mac-label-tertiary disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 focus-visible:shadow-[0_0_0_1px_var(--mac-field-border),0_0_0_3.5px_color-mix(in_srgb,var(--mac-accent)_50%,transparent),inset_0_0_0_1px_color-mix(in_srgb,var(--mac-accent)_50%,transparent)] aria-invalid:shadow-[0_0_0_3.5px_color-mix(in_srgb,var(--mac-red)_50%,transparent)]';
 
 const BUTTON_BASE =
-  'inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 font-medium whitespace-nowrap select-none transition-[background-color,color,opacity] outline-none focus-visible:mac-focus-ring disabled:pointer-events-none data-disabled:pointer-events-none aria-invalid:mac-focus-ring [&_svg]:pointer-events-none [&_svg]:shrink-0';
+  'inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 font-medium whitespace-nowrap select-none transition-[background-color,color,opacity,filter] outline-none focus-visible:mac-focus-ring disabled:pointer-events-none data-disabled:pointer-events-none aria-invalid:mac-focus-ring [&_svg]:pointer-events-none [&_svg]:shrink-0';
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
-  default: 'bg-mac-accent text-mac-accent-foreground active:brightness-90 disabled:opacity-45',
+  default:
+    'bg-mac-accent text-mac-accent-foreground hover:brightness-110 active:brightness-90 disabled:opacity-45',
   secondary:
-    'bg-mac-control text-mac-label active:bg-mac-control-pressed disabled:bg-mac-control-disabled disabled:text-mac-label-tertiary',
+    'bg-mac-control text-mac-label hover:bg-mac-control-hover active:bg-mac-control-pressed disabled:bg-mac-control-disabled disabled:text-mac-label-tertiary',
   ghost:
-    'text-mac-label hover:bg-mac-fill-tertiary active:bg-mac-control-pressed disabled:text-mac-label-tertiary',
+    'text-mac-label hover:bg-mac-fill-secondary active:bg-mac-control-pressed disabled:text-mac-label-tertiary',
   link: 'h-auto px-0 text-mac-link underline-offset-2 hover:underline disabled:opacity-45',
 };
 const BUTTON_SIZES: Record<ButtonSize, string> = {

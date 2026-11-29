@@ -444,7 +444,7 @@ export const RawConfigView = Html.component({
       h.button
         .attrs({ type: 'button', 'aria-expanded': String(props.rawOpen) })
         .class(
-          'raw-heading group/raw flex w-full cursor-pointer items-center gap-3 rounded-mac-group border-0 bg-transparent px-5 py-4 text-left text-mac-label-secondary transition-[background-color,color] duration-120 select-none hover:bg-mac-fill-quaternary focus-visible:mac-focus-ring',
+          'raw-heading group/raw flex w-full cursor-pointer items-center gap-3 rounded-mac-group border-0 bg-transparent px-5 py-4 text-left text-mac-label-secondary transition-[background-color,color] duration-120 select-none hover:bg-mac-fill-tertiary focus-visible:mac-focus-ring',
         )
         .on('click', RawConfigMessage.ToggledRawOpen())
         .children(

@@ -180,6 +180,45 @@ static NSButton *resolveStatusButton(void) {
   return nil;
 }
 
+@protocol MCPStatusItemHolder <NSObject>
+@optional
+- (NSStatusItem *)statusItem;
+@end
+
+static NSStatusItem *resolveStatusItem(void) {
+  NSButton *button = resolveStatusButton();
+  if (!button) return nil;
+  id candidates[] = {button.target, button.window, button.cell};
+  for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+    id candidate = candidates[i];
+    if (candidate && [candidate respondsToSelector:@selector(statusItem)]) {
+      id item = [(id<MCPStatusItemHolder>)candidate statusItem];
+      if ([item isKindOfClass:[NSStatusItem class]]) return (NSStatusItem *)item;
+    }
+  }
+  return nil;
+}
+
+static NSColor *trayGreenColor(void) {
+  return [NSColor colorWithSRGBRed:0.18 green:0.8 blue:0.35 alpha:1];
+}
+
+static NSImage *trayDotImage(NSColor *color, BOOL hollow, BOOL isTemplate) {
+  NSImage *img = [NSImage imageWithSize:NSMakeSize(10, 10) flipped:NO drawingHandler:^BOOL(NSRect b) {
+    [color set];
+    if (hollow) {
+      NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(b, 1.75, 1.75)];
+      ring.lineWidth = 1.5;
+      [ring stroke];
+    } else {
+      [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(b, 1.0, 1.0)] fill];
+    }
+    return YES;
+  }];
+  img.template = isTemplate;
+  return img;
+}
+
 // Template image when stopped; non-template labelColor glyph + green dot when running.
 MCP_EXPORT int mcp_tray_set_running(const char *path, double size, int running) {
   if (!path || !(size > 0)) return -1;
@@ -205,7 +244,7 @@ MCP_EXPORT int mcp_tray_set_running(const char *path, double size, int running) 
         [[NSGraphicsContext currentContext] setCompositingOperation:NSCompositingOperationClear];
         [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(dot, -gap, -gap)] fill];
         [[NSGraphicsContext currentContext] restoreGraphicsState];
-        [[NSColor colorWithSRGBRed:0.18 green:0.8 blue:0.35 alpha:1] setFill];
+        [trayGreenColor() setFill];
         [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
         return YES;
       }];
@@ -219,6 +258,32 @@ MCP_EXPORT int mcp_tray_set_running(const char *path, double size, int running) 
     result = 0;
   });
   return result;
+}
+
+// Replaces server-status prefix glyphs in the tray NSMenu with native status dot images.
+MCP_EXPORT int mcp_tray_style_menu(void) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSMenu *menu = resolveStatusItem().menu;
+    if (!menu) return;
+    static NSImage *mountedDot = nil, *errorDot = nil, *inactiveDot = nil;
+    if (!mountedDot) {
+      mountedDot = trayDotImage(trayGreenColor(), NO, NO);
+      errorDot = trayDotImage([NSColor colorWithSRGBRed:1.0 green:0.26 blue:0.27 alpha:1], NO, NO);
+      inactiveDot = trayDotImage([NSColor colorWithWhite:0 alpha:0.55], YES, YES);
+    }
+    for (NSMenuItem *item in menu.itemArray) {
+      NSString *title = item.title;
+      NSImage *dot = nil;
+      if ([title hasPrefix:@"\u25CF "]) dot = mountedDot;
+      else if ([title hasPrefix:@"\u26A0 "]) dot = errorDot;
+      else if ([title hasPrefix:@"\u25CB "]) dot = inactiveDot;
+      if (dot) {
+        item.title = [title substringFromIndex:2];
+        item.image = dot;
+      }
+    }
+  });
+  return 0;
 }
 
 // --- Window ---

@@ -273,6 +273,7 @@ const updateMenu = () => {
     DIVIDER,
     trayItem(t('common.quitApp', { app: appName }), 'quit'),
   ]);
+  native.styleTrayMenu();
 };
 
 const showUpdatesSection = () => {
@@ -607,9 +608,9 @@ const setApplicationMenu = () => {
     {
       label: 'View',
       submenu: [
-        act(t('overview.servers'), 'menu:tab:overview', 'Cmd+1'),
-        act(t('shell.tab.logs'), 'menu:tab:logs', 'Cmd+2'),
-        act(t('shell.tab.settings'), 'menu:tab:settings', 'Cmd+3'),
+        act(t('shell.tab.overview'), 'menu:tab:overview', 'Cmd+1'),
+        act(t('shell.tab.settings'), 'menu:tab:settings', 'Cmd+2'),
+        act(t('shell.tab.logs'), 'menu:tab:logs', 'Cmd+3'),
         act(t('raw.title'), 'menu:tab:raw-config', 'Cmd+4'),
         DIVIDER,
         act('Reload Configuration', 'menu:gateway:reload', 'Cmd+R'),

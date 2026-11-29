@@ -492,10 +492,10 @@ export const OverviewView = Html.component({
                     .children(props.listenerAddress),
               ),
           ),
-          button(h, 'default', 'xl')
+          button(h, 'secondary', 'lg')
             .disabled(locked || !props.hasConfig)
             .on('click', OverviewMessage.ClickedAddServer())
-            .children(t('overview.addServer')),
+            .children(icon(h, 'plus', 'size-3.5'), t('overview.addServer')),
         ),
         props.hasConfig &&
           serverCount > 0 &&
