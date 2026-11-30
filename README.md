@@ -4,7 +4,7 @@ MCP Gateway is a macOS menu-bar app.
 It exposes local stdio MCP servers over Streamable HTTP for other devices on a trusted LAN.
 
 > [!NOTE]
-> There will be no more changes for the next few weeks/months as I have everything I need from the project. So unless there is something broken I don't think anything will change any soon.
+> I have everything I need from MCP Gateway, so I do not plan new features for the next few months. I will fix bugs if something breaks.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
@@ -14,52 +14,65 @@ It exposes local stdio MCP servers over Streamable HTTP for other devices on a t
 
 ## Platform support
 
-The app runs on Apple silicon Macs (arm64) with macOS 14.0 or newer.
-It has not been tested on macOS 14.0 itself.
-Linux and Windows are not supported.
+MCP Gateway runs on Apple silicon Macs with the arm64 architecture and macOS 14.0 or newer.
+I have not tested it on macOS 14.0.
+MCP Gateway does not support Linux or Windows.
 
 ## Install
 
-Download the signed, notarized DMG from [GitHub Releases](https://github.com/zaherg/mcp-gateway/releases).
-Copy the app to a writable location, then open it.
+Follow these steps to install MCP Gateway:
+
+1. Download the signed, notarized DMG from [GitHub Releases](https://github.com/zaherg/mcp-gateway/releases).
+2. Copy MCP Gateway to `/Applications` or another writable folder.
+3. Open MCP Gateway.
 
 ## Quick start
 
-1. Add a local stdio MCP server, or import existing local servers from Claude Desktop or Cursor in **Settings → Advanced**.
-2. In **Settings → Network**, choose a private IPv4 address and a port.
-   On a fresh install, the signed app has already generated the global bearer token and stored it in the macOS Keychain.
-3. Optionally, give a server its own key in the server dialog.
-4. Start the gateway, then copy its configuration into your MCP client.
+Complete these steps to serve your first local MCP server:
 
-If an existing configuration contains plaintext keys, **Settings → Security → Move keys to Keychain** moves them without changing the keys your clients use.
+1. In **Overview**, choose **Add server** to add a local stdio MCP server.
+   To import existing local servers from Claude Desktop or Cursor instead, open **Settings** and select **Advanced**.
+2. In **Settings**, select **Network** and choose a private IPv4 address and a port.
+3. If a server needs its own key, set **Server key** in the server dialog.
+   Otherwise, the server uses the **Global bearer token**.
+   On a fresh install, signed MCP Gateway builds generate this key and store it in the macOS Keychain.
+4. Choose **Start gateway**.
+5. On the server row, choose **Copy client configuration**.
+6. Paste the JSON into your MCP client.
 
 Each server gets its own Streamable HTTP endpoint, such as `http://192.168.1.120:8765/mcp/bear`.
-[Getting started](docs/getting-started.md) walks through the same steps with the fields to fill in.
+Read [Getting started](docs/getting-started.md) for the full steps and field descriptions.
+
+If an existing configuration file contains plaintext keys, open **Settings**, select **Security**, and choose **Move keys to Keychain**.
+The key values stay the same for your clients.
+Read [Keys in Keychain](docs/configuration.md#keys-in-keychain) for migration details.
 
 ## Screenshots
 
 | Settings | Diagnostic logs |
 | --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png"><img alt="MCP Gateway Settings showing General, Appearance, Language and Network preferences" src="docs/images/settings-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/logs-light.png"><img alt="MCP Gateway Diagnostic logs with filters, Follow Tail switch and Clear logs icon" src="docs/images/logs-dark.png"></picture> |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png"><img alt="MCP Gateway Settings showing General, Appearance, Language, and Network preferences" src="docs/images/settings-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/logs-light.png"><img alt="MCP Gateway Diagnostic logs with filters, Follow Tail switch, and Clear logs icon" src="docs/images/logs-dark.png"></picture> |
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md): install the app and serve your first server.
-- [Using the app](docs/using-the-app.md): the window, saving changes, appearance, language, menus, logs and updates.
-- [Servers](docs/servers.md): local commands, importing servers, keys and the Bear preset.
-- [Connect a client](docs/clients.md): setup for six clients, and protocol compatibility.
-- [Remote access](docs/remote-access.md): LAN, Tailscale and WireGuard addresses.
-- [Security](docs/security.md): what the gateway enforces and how to share safely.
-- [Configuration](docs/configuration.md): the configuration file, keys in the macOS Keychain and environment variables.
-- [Troubleshooting](docs/troubleshooting.md): status codes and common failures.
+Read the guides in order below, or start from the [user guide index](docs/README.md):
 
-The [user guide index](docs/README.md) lists the same pages in reading order.
+- [Getting started](docs/getting-started.md): installation and first-server setup.
+- [Using the app](docs/using-the-app.md): the window, drafts, appearance, language, menus, logs, and updates.
+- [Servers](docs/servers.md): local commands, server import, keys, and the Bear preset.
+- [Connect a client](docs/clients.md): client setup and protocol compatibility.
+- [Remote access](docs/remote-access.md): LAN, Tailscale, and WireGuard addresses.
+- [Security](docs/security.md): gateway enforcement and safe sharing rules.
+- [Configuration](docs/configuration.md): the configuration file, keys in the macOS Keychain, and environment variables.
+- [Troubleshooting](docs/troubleshooting.md): status codes and common failures.
 
 ## Release notes
 
-See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+Read [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 
-## Build from source
+## Build and release
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) to build, run and check the app from source.
-See [RELEASING.md](RELEASING.md) to make signed releases, test updates locally and publish releases.
+Use these guides to build or release MCP Gateway from source:
+
+- [DEVELOPMENT.md](DEVELOPMENT.md): build, run, and check MCP Gateway from source.
+- [RELEASING.md](RELEASING.md): create signed releases, test updates locally, and publish releases.
