@@ -31,7 +31,6 @@ Follow these steps to install MCP Gateway:
 Complete these steps to serve your first local MCP server:
 
 1. In **Overview**, choose **Add server** to add a local stdio MCP server.
-   To import existing local servers from Claude Desktop or Cursor instead, open **Settings** and select **Advanced**.
 2. In **Settings**, select **Network** and choose a private IPv4 address and a port.
 3. If a server needs its own key, set **Server key** in the server dialog.
    Otherwise, the server uses the **Global bearer token**.
@@ -59,7 +58,7 @@ Read the guides in order below, or start from the [user guide index](docs/README
 
 - [Getting started](docs/getting-started.md): installation and first-server setup.
 - [Using the app](docs/using-the-app.md): the window, drafts, appearance, language, menus, logs, and updates.
-- [Servers](docs/servers.md): local commands, server import, keys, and the Bear preset.
+- [Servers](docs/servers.md): local commands, keys, and the Bear preset.
 - [Connect a client](docs/clients.md): client setup and protocol compatibility.
 - [Remote access](docs/remote-access.md): LAN, Tailscale, and WireGuard addresses.
 - [Security](docs/security.md): gateway enforcement and safe sharing rules.
