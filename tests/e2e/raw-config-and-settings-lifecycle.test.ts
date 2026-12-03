@@ -7,7 +7,7 @@ import { EditorView } from '@codemirror/view';
 import { MODERN_VERSION } from '@mcp-gateway/core/adapter';
 import type { LoginManager } from '@mcp-gateway/main/service';
 import type { LoginStatus } from '@mcp-gateway/shared/types';
-import { fireEvent, flushDom, waitFor } from '../helpers/dom';
+import { fireEvent, flushDom, waitFor, within } from '../helpers/dom';
 import { bootFullStackApp, reserveLoopbackPort, STDIO_MCP_SERVER_SCRIPT } from '../helpers/e2e';
 import { modernMeta, parseSseMessages } from '../helpers/http-mount';
 import { setInputValue } from '../helpers/mainview';
@@ -64,6 +64,106 @@ const replaceCodeMirrorText = (container: HTMLElement, text: string) => {
 };
 
 describe('Full-stack E2E: Raw Config & external live reload', () => {
+  test('preserves dirty Config draft, amber dot, and Overview dirty lock across Config -> Overview -> Logs -> Config before Save persists to disk', async () => {
+    const port = await reserveLoopbackPort();
+    const token = 'd'.repeat(64);
+    const baseConfig = {
+      gateway: {
+        host: '127.0.0.1',
+        port,
+        token,
+        autoStart: false,
+        launchAtLogin: false,
+      },
+      mcpServers: {
+        'alpha-stdio': {
+          command: process.execPath,
+          args: ['-e', STDIO_MCP_SERVER_SCRIPT, '--', '--alpha'],
+        },
+      },
+    };
+
+    const app = await bootFullStackApp({
+      initialConfigText: JSON.stringify(baseConfig, null, 2),
+    });
+    const { view } = app;
+    await view.findByText('alpha-stdio');
+
+    const nav = view.getByRole('navigation', { name: 'Main navigation' });
+    expect(nav.querySelector('.bg-mac-orange')).toBeNull();
+
+    // Edit JSON in Config -> amber dirty dot appears on Config nav button.
+    fireEvent.click(within(nav).getByRole('button', { name: 'Config' }));
+    await waitFor(() => {
+      expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
+    });
+
+    const editedDraft = JSON.stringify(
+      {
+        ...baseConfig,
+        mcpServers: {
+          ...baseConfig.mcpServers,
+          'draft-stdio': {
+            command: process.execPath,
+            args: ['-e', STDIO_MCP_SERVER_SCRIPT, '--', '--draft'],
+          },
+        },
+      },
+      null,
+      2,
+    );
+    replaceCodeMirrorText(view.container, editedDraft);
+    await waitFor(() => {
+      expect(nav.querySelector('.bg-mac-orange') !== null).toBe(true);
+    });
+
+    // Switch to Overview -> amber dot stays visible and Start gateway / server toggle reflect dirty lock.
+    fireEvent.click(within(nav).getByRole('button', { name: 'Overview' }));
+    await view.findByRole('heading', { level: 1, name: 'MCP server connections' });
+    expect(nav.querySelector('.bg-mac-orange') !== null).toBe(true);
+
+    const startBtn = view.getByRole('button', { name: 'Start gateway' }) as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(true);
+    expect(startBtn.parentElement?.getAttribute('title')).toBe(
+      'Save or discard the unsaved changes first.',
+    );
+    const serverActions = view.getAllByRole('button', { name: 'Start' }) as HTMLButtonElement[];
+    expect(serverActions).toHaveLength(2);
+    for (const action of serverActions) {
+      expect(action.disabled).toBe(true);
+      expect(action.title).toBe('Save or discard the unsaved changes first.');
+    }
+
+    // Switch to Logs, then back to Config -> CodeMirror remounts with the unsaved draft, re-validates, and Save persists to disk.
+    fireEvent.click(within(nav).getByRole('button', { name: 'Logs' }));
+    await view.findByRole('heading', { level: 1, name: 'Diagnostic logs' });
+
+    fireEvent.click(within(nav).getByRole('button', { name: /Config/ }));
+    await waitFor(() => {
+      expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
+    });
+    expect(getRawCodeMirror(view.container).state.sliceDoc()).toBe(editedDraft);
+
+    await waitFor(
+      () => {
+        const feedback = view.container.querySelector('#raw-config-editor-feedback');
+        expect(feedback?.textContent).toBe('Configuration fields checked.');
+        const saveBtn = view.getByRole('button', { name: 'Save mcp.json' }) as HTMLButtonElement;
+        expect(saveBtn.disabled).toBe(false);
+      },
+      { timeout: 5_000 },
+    );
+
+    fireEvent.click(view.getByRole('button', { name: 'Save mcp.json' }));
+    await waitFor(
+      () => {
+        expect(nav.querySelector('.bg-mac-orange') === null).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+    expect(await readFile(app.configPath, 'utf8')).toBe(editedDraft);
+  }, 20_000);
+
   test('edits JSON in CodeMirror, validates, formats, saves live reconciliation, confirms dirty discard & Cmd+R reload, handles stale revision, and repairs corrupt external disk edits', async () => {
     const port = await reserveLoopbackPort();
     const token = 'r'.repeat(64);
@@ -93,10 +193,8 @@ describe('Full-stack E2E: Raw Config & external live reload', () => {
     fireEvent.click(view.getByRole('button', { name: 'Start gateway' }));
     await view.findByRole('button', { name: 'Stop gateway' });
 
-    // Open Settings -> expand Authoritative configuration (Raw Config)
-    fireEvent.click(view.getByRole('button', { name: 'Settings' }));
-    const rawHeading = await view.findByRole('button', { name: /Authoritative configuration/i });
-    fireEvent.click(rawHeading);
+    // Open the Config tab with the authoritative configuration editor
+    fireEvent.click(view.getByRole('button', { name: 'Config' }));
     await waitFor(() => {
       expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
     });
@@ -210,12 +308,34 @@ describe('Full-stack E2E: Raw Config & external live reload', () => {
       expect(getRawCodeMirror(view.container).state.sliceDoc()).toBe(savedBeforeDirty);
     });
 
-    // 5. Stale revision handling: dirty draft + external disk write -> stale banner -> Reset syncs disk
-    replaceCodeMirrorText(view.container, `${savedBeforeDirty}\n  `);
-    await waitFor(() => {
-      const resetBtn = view.getByRole('button', { name: 'Reset' }) as HTMLButtonElement;
-      expect(resetBtn.disabled).toBe(false);
-    });
+    // 5. Stale revision handling: dirty draft + external disk write -> stale blocker bar -> Save shows error directly on Config -> Dismiss -> Reset clears dirty dot
+    const staleDraft = JSON.stringify(
+      {
+        ...baseConfig,
+        gateway: { ...baseConfig.gateway, port },
+        mcpServers: {
+          ...baseConfig.mcpServers,
+          'draft-unsaved': {
+            command: process.execPath,
+            args: ['-e', STDIO_MCP_SERVER_SCRIPT, '--', '--stale-draft'],
+          },
+        },
+      },
+      null,
+      2,
+    );
+    replaceCodeMirrorText(view.container, staleDraft);
+    await waitFor(
+      () => {
+        expect(view.container.querySelector('#raw-config-editor-feedback')?.textContent).toBe(
+          'Configuration fields checked.',
+        );
+        const saveBtn = view.getByRole('button', { name: 'Save mcp.json' }) as HTMLButtonElement;
+        expect(saveBtn.disabled).toBe(false);
+      },
+      { timeout: 5_000 },
+    );
+    expect(view.container.querySelector('nav .bg-mac-orange')).not.toBeNull();
 
     const revBeforeExternal = app.controller.snapshot().revision;
     const externalConfig = {
@@ -238,19 +358,37 @@ describe('Full-stack E2E: Raw Config & external live reload', () => {
     );
     app.pushSnapshot();
 
-    // Stale banner appears in alert role
+    // Stale blocker bar appears referencing the Config tab.
     await waitFor(() => {
       const alert = view.queryByRole('alert');
       expect(alert?.textContent ?? '').toContain('changed outside this window');
+      expect(alert?.textContent ?? '').toContain('Config tab');
     });
 
-    // Clicking Reset in the stale banner reloads the external config cleanly
+    // Attempting Save renders error alert directly inside section.raw-panel and can be dismissed.
+    const rawPanel = view.container.querySelector<HTMLElement>('section.raw-panel');
+    if (!rawPanel) throw new Error('Expected section.raw-panel');
+    fireEvent.click(view.getByRole('button', { name: 'Save mcp.json' }));
+    await waitFor(() => {
+      const configErrorAlert = within(rawPanel).getByRole('alert');
+      expect(configErrorAlert.textContent ?? '').toContain('Your draft is preserved');
+    });
+
+    fireEvent.click(
+      within(within(rawPanel).getByRole('alert')).getByRole('button', { name: 'Dismiss error' }),
+    );
+    await waitFor(() => {
+      expect(within(rawPanel).queryByRole('alert') === null).toBe(true);
+    });
+
+    // Clicking Reset in the stale banner reloads external config and clears the dirty dot.
     const staleAlert = view.getByRole('alert');
     const reloadButton = staleAlert.querySelector('button');
     if (!reloadButton) throw new Error('Expected reload button in stale banner');
     fireEvent.click(reloadButton);
     await waitFor(() => {
       expect(view.queryByRole('alert') === null).toBe(true);
+      expect(view.container.querySelector('nav .bg-mac-orange') === null).toBe(true);
       expect(getRawCodeMirror(view.container).state.sliceDoc()).toContain('gamma-external');
     });
 
@@ -280,15 +418,16 @@ describe('Full-stack E2E: Raw Config & external live reload', () => {
 
     await waitFor(() => {
       const alert = view.queryByRole('alert');
-      expect(alert?.textContent ?? '').toMatch(/configuration/i);
+      expect(alert?.textContent ?? '').toContain('Config tab');
       expect(alert?.querySelector('button')?.textContent).toBe('Authoritative configuration');
     });
 
-    // Click blocker bar button to jump straight to Raw Config and repair
+    // Click blocker bar button to jump straight to Config with CodeMirror already mounted
     const openRawBtn = view.getByRole('alert').querySelector('button');
     if (!openRawBtn) throw new Error('Expected Authoritative configuration button in blocker bar');
     fireEvent.click(openRawBtn);
     await waitFor(() => {
+      expect(view.container.querySelector('main[data-tab="config"]') !== null).toBe(true);
       expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
     });
 
@@ -428,6 +567,8 @@ describe('Full-stack E2E: Settings & preferences lifecycle', () => {
     // Navigate to Settings
     fireEvent.click(view.getByRole('button', { name: 'Settings' }));
     await view.findByText('Gateway preferences');
+    fireEvent.click(view.getByRole('tab', { name: 'Network & Security' }));
+    await flushDom();
 
     // 2. Change port while running -> old port closed, new port serves MCP traffic
     const portInput = view.container.querySelector<HTMLInputElement>('#settings-port');
@@ -513,6 +654,8 @@ describe('Full-stack E2E: Settings & preferences lifecycle', () => {
     await newTokenRes.text();
 
     // 4. Toggle launchAtLogin -> first attempt fails -> Retry login registration appears -> retry succeeds
+    fireEvent.click(view.getByRole('tab', { name: 'Preferences' }));
+    await flushDom();
     const loginSwitch = view.container.querySelector<HTMLElement>(
       '#settings-switch-launch-at-login',
     );

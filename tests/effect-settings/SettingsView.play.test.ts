@@ -52,7 +52,7 @@ const hasClass = (node: Locator.Node, token: string): boolean =>
 
 describe('SettingsView Play tests', () => {
   it.effect(
-    'exercises @effect/ui-kit switches, inputs, selects, token generation, and advanced actions',
+    'exercises @effect/ui-kit switches, inputs, selects, token generation, and segmented sections',
     () =>
       Effect.gen(function* () {
         const play = yield* HtmlPlay.make(SettingsView, {
@@ -68,9 +68,22 @@ describe('SettingsView Play tests', () => {
         yield* play.click(Locator.attr('id', 'settings-switch-auto-start'));
         yield* play.click(Locator.attr('id', 'settings-switch-keep-awake'));
 
+        // Segmented switch exposes two tabs and starts on Preferences.
+        const tabs = play.root.all(Locator.attr('role', 'tab'));
+        assert.deepStrictEqual(
+          tabs.map((tab) => [Locator.textOf(tab), tab.attrs?.['aria-selected']]),
+          [
+            [t('settings.section.preferences'), 'true'],
+            [t('settings.section.networkSecurity'), 'false'],
+          ],
+        );
+
         // Appearance and language selects.
         yield* play.change(HtmlLocator.label(t('shell.appearanceLabel')), 'dark');
         yield* play.change(HtmlLocator.label(t('shell.languageLabel')), 'fr_FR');
+
+        // Network & Security section.
+        yield* play.click(HtmlLocator.role('tab', { name: t('settings.section.networkSecurity') }));
 
         // Host commits on blur, port commits on Enter, peers preserves ", ,".
         const hostInput = HtmlLocator.label(t('settings.address'));
@@ -90,10 +103,6 @@ describe('SettingsView Play tests', () => {
         yield* play.click(HtmlLocator.role('button', { name: t('settings.generateToken') }));
         yield* play.click(HtmlLocator.role('button', { name: t('keys.title') }));
 
-        // Advanced buttons.
-        yield* play.click(HtmlLocator.role('button', { name: t('raw.showInFinder') }));
-        yield* play.click(HtmlLocator.role('button', { name: 'Open in External Editor' }));
-
         const tags = play.root.emitted.map((e) => e._tag);
         assert.deepStrictEqual(tags, [
           'DismissedError',
@@ -108,8 +117,6 @@ describe('SettingsView Play tests', () => {
           'ToggledShowToken',
           'CommittedGatewayMutation',
           'RequestedOpenKeyMigration',
-          'RequestedRevealConfig',
-          'RequestedOpenConfigInEditor',
         ]);
 
         // Operational error alert dismiss.
@@ -145,8 +152,6 @@ describe('SettingsView Play tests', () => {
         });
 
         yield* play.expect(Locator.text('Approval required')).toExist();
-        yield* play.expect(Locator.text(t('keys.stored'))).toExist();
-        yield* play.expect(HtmlLocator.role('button', { name: t('keys.title') })).toBeAbsent();
 
         yield* play.click(HtmlLocator.role('button', { name: t('draft.retryLogin') }));
         assert.deepStrictEqual(play.root.emitted, [
@@ -155,12 +160,18 @@ describe('SettingsView Play tests', () => {
           }),
         ]);
 
-        // Paused config view.
+        yield* play.click(HtmlLocator.role('tab', { name: t('settings.section.networkSecurity') }));
+        yield* play.expect(Locator.text(t('keys.stored'))).toExist();
+        yield* play.expect(HtmlLocator.role('button', { name: t('keys.title') })).toBeAbsent();
+
+        // Paused config view hides section tablist.
         const pausedPlay = yield* HtmlPlay.make(SettingsView, {
           ...baseProps,
           savedConfig: null,
         });
         yield* pausedPlay.expect(Locator.text(t('settings.paused'))).toExist();
+        yield* pausedPlay.expect(HtmlLocator.role('tablist')).toBeAbsent();
+        yield* pausedPlay.expect(HtmlLocator.role('tab')).toBeAbsent();
       }).pipe(Effect.provide(TestHost.layer())),
   );
 
@@ -178,6 +189,9 @@ describe('SettingsView Play tests', () => {
 
         // 2. Live sync-saved-config subscription resyncs inputs when savedConfig/revision updates.
         const syncPlay = yield* HtmlPlay.make(SettingsView, baseProps);
+        yield* syncPlay.click(
+          HtmlLocator.role('tab', { name: t('settings.section.networkSecurity') }),
+        );
         const hostInput = Locator.attr('id', 'settings-address');
         const portInput = Locator.attr('id', 'settings-port');
         const peersInput = Locator.attr('id', 'settings-peers');
@@ -226,6 +240,9 @@ describe('SettingsView Play tests', () => {
           ...baseProps,
           showToken: true,
         });
+        yield* revealedPlay.click(
+          HtmlLocator.role('tab', { name: t('settings.section.networkSecurity') }),
+        );
         yield* revealedPlay
           .expect(Locator.attr('id', 'settings-token'))
           .toHaveAttribute('type', 'text');
@@ -248,14 +265,9 @@ describe('SettingsView Play tests', () => {
           configurationLocked: true,
           retryLogin: true,
         });
-        for (const id of [
-          'settings-address',
-          'settings-port',
-          'settings-peers',
-          'settings-token',
-        ]) {
-          yield* lockedPlay.expect(Locator.attr('id', id)).toHaveAttribute('readonly');
-        }
+        yield* lockedPlay
+          .expect(HtmlLocator.role('button', { name: t('draft.retryLogin') }))
+          .toHaveAttribute('disabled');
         for (const id of [
           'settings-switch-launch-at-login',
           'settings-switch-auto-start',
@@ -270,13 +282,18 @@ describe('SettingsView Play tests', () => {
         yield* lockedPlay
           .expect(Locator.attr('id', 'settings-language'))
           .toHaveAttribute('disabled');
-        for (const label of [
-          t('draft.retryLogin'),
-          t('settings.generateToken'),
-          t('keys.title'),
-          t('raw.showInFinder'),
-          'Open in External Editor',
+        yield* lockedPlay.click(
+          HtmlLocator.role('tab', { name: t('settings.section.networkSecurity') }),
+        );
+        for (const id of [
+          'settings-address',
+          'settings-port',
+          'settings-peers',
+          'settings-token',
         ]) {
+          yield* lockedPlay.expect(Locator.attr('id', id)).toHaveAttribute('readonly');
+        }
+        for (const label of [t('settings.generateToken'), t('keys.title')]) {
           yield* lockedPlay
             .expect(HtmlLocator.role('button', { name: label }))
             .toHaveAttribute('disabled');
@@ -317,6 +334,9 @@ describe('SettingsView Play tests', () => {
           assert.isTrue(hasClass(enabledLed, 'on'));
         }
 
+        yield* enabledPlay.click(
+          HtmlLocator.role('tab', { name: t('settings.section.networkSecurity') }),
+        );
         const datalist = enabledPlay.root.get(Locator.attr('id', 'interfaces'));
         assert.strictEqual(datalist.tag, 'datalist');
         const options = Locator.all(datalist, Locator.tag('option'));
@@ -329,6 +349,62 @@ describe('SettingsView Play tests', () => {
             ['10.8.0.2', `utun9 · ${t('settings.networkKind.tunnel')}`],
           ],
         );
+      }).pipe(Effect.provide(TestHost.layer())),
+  );
+
+  it.effect(
+    'preserves uncommitted drafts across section switches, blur-commits before switch, and enforces aria-selected & panel exclusivity',
+    () =>
+      Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(SettingsView, baseProps);
+        const prefTab = HtmlLocator.role('tab', { name: t('settings.section.preferences') });
+        const netTab = HtmlLocator.role('tab', { name: t('settings.section.networkSecurity') });
+
+        // Preferences panel exclusivity and aria-selected state.
+        yield* play.expect(prefTab).toHaveAttribute('aria-selected', 'true');
+        yield* play.expect(netTab).toHaveAttribute('aria-selected', 'false');
+        yield* play.expect(Locator.attr('id', 'settings-appearance')).toExist();
+        yield* play.expect(Locator.attr('id', 'settings-language')).toExist();
+        yield* play.expect(Locator.attr('id', 'settings-address')).toBeAbsent();
+        yield* play.expect(Locator.attr('id', 'settings-token')).toBeAbsent();
+
+        // Switch to Network & Security: aria-selected flips and Preferences panel controls unmount.
+        yield* play.click(netTab);
+        yield* play.expect(prefTab).toHaveAttribute('aria-selected', 'false');
+        yield* play.expect(netTab).toHaveAttribute('aria-selected', 'true');
+        yield* play.expect(Locator.attr('id', 'settings-appearance')).toBeAbsent();
+        yield* play.expect(Locator.attr('id', 'settings-language')).toBeAbsent();
+        yield* play.expect(Locator.attr('id', 'settings-address')).toExist();
+        yield* play.expect(Locator.attr('id', 'settings-token')).toExist();
+
+        // Type uncommitted values (without blurring), switch to Preferences, and switch back.
+        const address = Locator.attr('id', 'settings-address');
+        const port = Locator.attr('id', 'settings-port');
+        const peers = Locator.attr('id', 'settings-peers');
+        const token = Locator.attr('id', 'settings-token');
+
+        yield* play.type(address, '192.168.1.25');
+        yield* play.type(port, '9443');
+        yield* play.type(peers, '10.0.0.0/8');
+        yield* play.type(token, 'uncommitted-draft-token-1234567890');
+
+        yield* play.click(prefTab);
+        yield* play.click(netTab);
+
+        yield* play.expect(address).toHaveValue('192.168.1.25');
+        yield* play.expect(port).toHaveValue('9443');
+        yield* play.expect(peers).toHaveValue('10.0.0.0/8');
+        yield* play.expect(token).toHaveValue('uncommitted-draft-token-1234567890');
+        assert.deepStrictEqual(play.root.emitted, []);
+
+        // Blurring an edited #settings-port before clicking Preferences emits CommittedGatewayMutation once.
+        yield* play.blur(port);
+        yield* play.click(prefTab);
+        assert.deepStrictEqual(play.root.emitted, [
+          SettingsEvent.CommittedGatewayMutation({
+            mutation: GatewayMutation.SetPort({ port: 9443 }),
+          }),
+        ]);
       }).pipe(Effect.provide(TestHost.layer())),
   );
 });

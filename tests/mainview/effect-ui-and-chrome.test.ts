@@ -34,7 +34,7 @@ import {
   renderToggleRow,
 } from '@mcp-gateway/mainview/effect-ui';
 import { translator } from '@mcp-gateway/shared/i18n';
-import type { NetworkKind } from '@mcp-gateway/shared/types';
+import { type NetworkKind, UPDATE_PHASES } from '@mcp-gateway/shared/types';
 import {
   cleanupDom,
   fireEvent,
@@ -943,10 +943,10 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
 
       const spans = trigger.querySelectorAll('span');
       if (c.expectedDetail) {
-        expect(spans).toHaveLength(2);
-        expect(spans[1]?.textContent).toBe(c.expectedDetail);
+        expect(spans).toHaveLength(3);
+        expect(spans[2]?.textContent).toBe(c.expectedDetail);
       } else {
-        expect(spans).toHaveLength(1);
+        expect(spans).toHaveLength(2);
       }
 
       if (c.expectedClickEvent) {
@@ -1138,7 +1138,7 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     await b4.view.unmount();
   });
 
-  test('renderShell displays NETWORK_NOTICES for loading/unavailable/lan/tailscale/tunnel, .led.on state, flex-col on logs tab, tab selection, social links, and app version', async () => {
+  test('renderShell displays NETWORK_NOTICES for loading/unavailable/lan/tailscale/tunnel, .led.on state, flex-col on logs/config tabs, tab selection, social links, app version, and the unsaved dot', async () => {
     const Msg = UiSchema.TaggedEnum({
       SelectTab: { tab: S.String },
       OpenSocialLink: { target: S.String },
@@ -1148,6 +1148,7 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       tab: Tab,
       snapshot: AppSnapshotRedacted | null,
       socialLinksDisabled = false,
+      dirty = false,
     ) => {
       const selected: string[] = [];
       const socialLinks: string[] = [];
@@ -1155,6 +1156,7 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
         (h) =>
           renderShell(h, {
             tab,
+            dirty,
             title: 'MCP Gateway',
             snapshot,
             locale: 'en_US',
@@ -1276,6 +1278,161 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
         expect(main.className).not.toContain('flex flex-col');
       }
 
+      await view.unmount();
+    }
+
+    const configRes = await renderShellCase(
+      'config',
+      toRedactedSnapshot(makeSnapshot({ gateway: { running: true } })),
+      false,
+      true,
+    );
+    const configMain = must(configRes.view.container.querySelector('main'));
+    expect(configMain.getAttribute('data-tab')).toBe('config');
+    expect(configMain.className).toContain('flex flex-col');
+    const configNavBtn = configRes.view.getByRole('button', {
+      name: new RegExp(t('shell.tab.config')),
+    });
+    expect(must(configNavBtn.querySelector('.sr-only')).textContent).toBe(
+      t('shell.unsavedChanges'),
+    );
+    const dirtyDot = must(configNavBtn.querySelector('.bg-mac-orange'));
+    expect(dirtyDot.getAttribute('title')).toBe(t('shell.unsavedChanges'));
+    await configRes.view.unmount();
+
+    const cleanConfigRes = await renderShellCase(
+      'config',
+      toRedactedSnapshot(makeSnapshot()),
+      false,
+      false,
+    );
+    expect(
+      cleanConfigRes.view
+        .getByRole('button', { name: t('shell.tab.config') })
+        .querySelector('.bg-mac-orange'),
+    ).toBeNull();
+    await cleanConfigRes.view.unmount();
+  });
+
+  test('renderShell enforces full-height sidebar and titlebar drag boundaries, aria-hidden nav SVG icons, and isWindowDragTarget DOM rules', async () => {
+    const Msg = UiSchema.TaggedEnum({
+      SelectTab: { tab: S.String },
+      OpenSocialLink: { target: S.String },
+      OpenUpdates: {},
+    });
+
+    const view = await renderView<typeof Msg.Type>((h) =>
+      renderShell(h, {
+        tab: 'overview',
+        dirty: true,
+        title: 'MCP Gateway',
+        snapshot: toRedactedSnapshot(
+          makeSnapshot({
+            update: { supported: true, phase: 'idle', availableVersion: null },
+          }),
+        ),
+        locale: 'en_US',
+        socialLinksDisabled: false,
+        sidebarUpdates: renderSidebarUpdates(h, {
+          updateState: makeUpdateStatus({ supported: true, phase: 'idle' }),
+          disabled: false,
+          locale: 'en_US',
+          onOpen: Msg.OpenUpdates(),
+        }),
+        gatewayToggle: null,
+        children: h.div.children('Body'),
+        dialogs: null,
+        onSelectTab: (next) => Msg.SelectTab({ tab: next }),
+        onOpenSocialLink: (target) => Msg.OpenSocialLink({ target }),
+      }),
+    );
+
+    const titlebar = must(view.container.querySelector('.window-titlebar'), '.window-titlebar');
+    const titlebarTokens = titlebar.className.split(/\s+/);
+    expect(titlebarTokens).toContain('left-[248px]');
+    expect(titlebarTokens).toContain('right-0');
+    expect(titlebarTokens).toContain('top-0');
+    expect(titlebar.getAttribute('data-window-drag')).toBe('true');
+
+    const sidebar = must(view.container.querySelector('aside.sidebar'), 'aside.sidebar');
+    const sidebarTokens = sidebar.className.split(/\s+/);
+    expect(sidebarTokens).toContain('top-0');
+    expect(sidebarTokens).toContain('bottom-0');
+    expect(sidebarTokens).toContain('left-0');
+    expect(sidebar.getAttribute('data-window-drag')).toBe('true');
+
+    const brand = must(view.container.querySelector('.brand'), '.brand');
+    expect(isWindowDragTarget(titlebar)).toBe(true);
+    expect(isWindowDragTarget(sidebar)).toBe(true);
+    expect(isWindowDragTarget(brand)).toBe(true);
+
+    const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
+    const navButtons = Array.from(nav.querySelectorAll('button'));
+    expect(navButtons).toHaveLength(4);
+    for (const key of [
+      'shell.tab.overview',
+      'shell.tab.settings',
+      'shell.tab.config',
+      'shell.tab.logs',
+    ] as const) {
+      const btn = navButtons.find((b) => b.textContent?.includes(t(key)));
+      const resolvedBtn = must(btn, key);
+      const svg = must(resolvedBtn.querySelector('svg[aria-hidden="true"]'), `${key} svg`);
+      const firstPath = must(svg.querySelector('path'), `${key} svg path`);
+      const labelSpan = must(resolvedBtn.querySelector('span.truncate'), `${key} label span`);
+
+      expect(isWindowDragTarget(resolvedBtn)).toBe(false);
+      expect(isWindowDragTarget(svg)).toBe(false);
+      expect(isWindowDragTarget(firstPath)).toBe(false);
+      expect(isWindowDragTarget(labelSpan)).toBe(false);
+    }
+
+    const dirtyDot = must(nav.querySelector('.bg-mac-orange'), 'dirty dot');
+    expect(isWindowDragTarget(dirtyDot)).toBe(false);
+
+    const updatesTrigger = must(
+      view.container.querySelector('[data-sidebar-updates-trigger]'),
+      '[data-sidebar-updates-trigger]',
+    );
+    expect(isWindowDragTarget(updatesTrigger)).toBe(false);
+
+    const socialButtons = Array.from(
+      view.container.querySelectorAll('.sidebar-social-links button'),
+    );
+    expect(socialButtons).toHaveLength(3);
+    for (const btn of socialButtons) {
+      expect(isWindowDragTarget(btn)).toBe(false);
+    }
+
+    await view.unmount();
+  });
+
+  test('renderSidebarUpdates renders arrowDownCircle <svg> icon across all 7 UpdateStatusValue phases', async () => {
+    const Msg = UiSchema.TaggedEnum({ Open: {}, Restart: {} });
+    expect(UPDATE_PHASES).toHaveLength(7);
+
+    for (const phase of UPDATE_PHASES) {
+      const view = await renderView<typeof Msg.Type>((h) =>
+        h.div.children(
+          renderSidebarUpdates(h, {
+            updateState: makeUpdateStatus({
+              supported: true,
+              phase,
+              availableVersion: phase === 'available' || phase === 'ready' ? '1.2.3' : null,
+            }),
+            disabled: false,
+            locale: 'en_US',
+            onOpen: Msg.Open(),
+            onRestart: Msg.Restart(),
+          }),
+        ),
+      );
+      const trigger = must(
+        view.container.querySelector('[data-sidebar-updates-trigger]'),
+        `trigger for ${phase}`,
+      );
+      const svg = must(trigger.querySelector('svg[aria-hidden="true"]'), `svg for ${phase}`);
+      expect(svg.querySelectorAll('path')).toHaveLength(3);
       await view.unmount();
     }
   });

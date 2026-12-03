@@ -139,9 +139,12 @@ export const renderSidebarUpdates = <M>(
         .children(
           h.span
             .class(
-              'max-w-full text-[13px] leading-4 font-medium wrap-anywhere group-data-[phase=error]/upd:text-mac-red-ink',
+              'flex min-w-0 max-w-full items-center gap-1.5 text-[13px] leading-4 font-medium group-data-[phase=error]/upd:text-mac-red-ink',
             )
-            .children(title),
+            .children(
+              icon(h, 'arrowDownCircle', 'size-4 shrink-0'),
+              h.span.class('min-w-0 wrap-anywhere').children(title),
+            ),
           detail &&
             h.span
               .class(
@@ -229,7 +232,13 @@ export const renderConfigBlockerBar = <M>(
     );
 };
 
-const NAV_TABS: readonly Tab[] = ['overview', 'settings', 'logs'];
+const NAV_TABS: readonly Tab[] = ['overview', 'settings', 'config', 'logs'];
+const NAV_ICONS: Record<Tab, IconName> = {
+  overview: 'layoutGrid',
+  settings: 'slidersHorizontal',
+  config: 'fileCode',
+  logs: 'scrollText',
+};
 const SOCIAL_LINKS: readonly {
   readonly target: SocialLinkTarget;
   readonly icon: IconName;
@@ -246,6 +255,7 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
   h: Html.H<M>,
   opts: {
     readonly tab: Tab;
+    readonly dirty: boolean;
     readonly title: string;
     readonly snapshot: AppSnapshotRedacted | null;
     readonly locale: Locale;
@@ -270,12 +280,12 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
   return h.div.class('flex h-screen').children(
     h.div
       .class(
-        'window-titlebar fixed inset-x-0 top-0 z-[1] h-[var(--window-titlebar-height)] border-b border-mac-border bg-mac-titlebar select-none',
+        'window-titlebar fixed top-0 right-0 left-[248px] z-[1] h-[var(--window-titlebar-height)] border-b border-mac-border bg-mac-titlebar select-none',
       )
       .attrs({ 'data-window-drag': 'true', 'aria-hidden': 'true' }),
     h.aside
       .class(
-        'sidebar fixed top-[var(--window-titlebar-height)] bottom-0 flex w-[248px] shrink-0 flex-col border-r border-mac-border bg-mac-sidebar px-5 pt-4 pb-5 select-none',
+        'sidebar fixed top-0 bottom-0 left-0 flex w-[248px] shrink-0 flex-col border-r border-mac-border bg-mac-sidebar px-5 pt-[calc(var(--window-titlebar-height)+10px)] pb-5 select-none',
       )
       .attr('data-window-drag', 'true')
       .children(
@@ -305,7 +315,18 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
                   }`,
                 )
                 .on('click', () => opts.onSelectTab(item))
-                .children(t(`shell.tab.${item}`)),
+                .children(
+                  icon(h, NAV_ICONS[item], 'size-4 shrink-0'),
+                  h.span.class('truncate').children(t(`shell.tab.${item}`)),
+                  item === 'config' &&
+                    opts.dirty &&
+                    h.span.class('sr-only').children(t('shell.unsavedChanges')),
+                  item === 'config' &&
+                    opts.dirty &&
+                    h.span
+                      .class('ml-auto size-2 shrink-0 rounded-full bg-mac-orange')
+                      .attrs({ title: t('shell.unsavedChanges'), 'aria-hidden': 'true' }),
+                ),
             ),
           ),
         h.div.class('mt-auto pt-4').children(
@@ -351,7 +372,7 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
     h.main
       .class(
         'mt-[var(--window-titlebar-height)] ml-[248px] h-[calc(100vh-var(--window-titlebar-height))] min-w-0 flex-1 overflow-y-auto px-8 pt-4 pb-6',
-        tab === 'logs' && 'flex flex-col',
+        (tab === 'logs' || tab === 'config') && 'flex flex-col',
       )
       .attr('data-tab', tab)
       .children(

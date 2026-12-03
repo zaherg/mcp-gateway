@@ -20,7 +20,7 @@ const NullStr = S.NullOr(S.String);
 const OptNullNum = S.optional(S.NullOr(S.Number));
 
 export const LocaleSchema = S.Literals(CATALOG_LOCALES);
-export const TabSchema = S.Literals(['overview', 'settings', 'logs']);
+export const TabSchema = S.Literals(['overview', 'settings', 'config', 'logs']);
 export type Tab = typeof TabSchema.Type;
 export const ConfigFormatSchema = S.Literals(['json', 'jsonc']);
 export const AppearancePreferenceSchema = S.Literals(APPEARANCE_PREFERENCES);
@@ -130,7 +130,6 @@ export const AppModel = S.Struct({
   editorError: NullStr,
   keyMigrationStatus: KeyMigrationStatusSchema,
   showToken: S.Boolean,
-  rawOpen: S.Boolean,
   whatsNewClosed: S.Boolean,
   updatesRequested: S.Boolean,
   tab: TabSchema,

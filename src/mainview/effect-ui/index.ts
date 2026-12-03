@@ -26,6 +26,8 @@ const ICONS = {
   copy: 'M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2Z|M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2',
   check: 'M20 6 9 17l-5-5',
   loader: { d: 'M21 12a9 9 0 1 1-6.219-8.56', size: 'size-3.5 motion-safe:animate-spin' },
+  play: 'M6 4.8a1.2 1.2 0 0 1 1.82-1.03l11.4 6.84a1.2 1.2 0 0 1 0 2.06l-11.4 6.84A1.2 1.2 0 0 1 6 18.48Z',
+  square: 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z',
   plugZap:
     'M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z|m2 22 3-3|M7.5 13.5 10 11|M10.5 16.5 13 14|m18 3-4 4h6l-4 4',
   pencil:
@@ -65,6 +67,26 @@ const ICONS = {
   },
   bookOpen: {
     d: 'M12 7v14|M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z',
+    size: 'size-4',
+  },
+  layoutGrid: {
+    d: 'M3 3h7v7H3z|M14 3h7v7h-7z|M14 14h7v7h-7z|M3 14h7v7H3z',
+    size: 'size-4',
+  },
+  slidersHorizontal: {
+    d: 'M21 4h-7|M10 4H3|M21 12h-9|M8 12H3|M21 20h-5|M12 20H3|M14 2v4|M8 10v4|M16 18v4',
+    size: 'size-4',
+  },
+  fileCode: {
+    d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z|M14 2v6h6|m10 13-2 2 2 2|m14 17 2-2-2-2',
+    size: 'size-4',
+  },
+  scrollText: {
+    d: 'M15 12h-5|M15 8h-5|M19 17V5a2 2 0 0 0-2-2H4|M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3',
+    size: 'size-4',
+  },
+  arrowDownCircle: {
+    d: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z|M12 8v8|m8 12 4 4 4-4',
     size: 'size-4',
   },
   // Brand marks: Simple Icons (https://simpleicons.org), CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/).

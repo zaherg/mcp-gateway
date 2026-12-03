@@ -4,10 +4,14 @@ import { Command, type Component, Mount, Subscription, UiSchema } from '@effect/
 import { Html } from '@effect/ui/html';
 import { Effect, Layer, Option, Queue, Redacted, Schema, Stream } from 'effect';
 
-import { ConfigFormatSchema, LocaleSchema } from '@mcp-gateway/mainview/effect-app/schemas';
+import {
+  ConfigFormatSchema,
+  LocaleSchema,
+  OperationalErrorSchema,
+} from '@mcp-gateway/mainview/effect-app/schemas';
 import { GatewayRpc } from '@mcp-gateway/mainview/effect-app/services';
 import { DocumentSchema } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
-import { button, icon, PANEL_CLASSES } from '@mcp-gateway/mainview/effect-ui';
+import { button, icon, PANEL_CLASSES, renderAlert } from '@mcp-gateway/mainview/effect-ui';
 import { jsonEditing } from '@mcp-gateway/mainview/lib/json-editing';
 import {
   CONFIG_TOO_LARGE,
@@ -250,7 +254,6 @@ export const AttachCodeMirror = Mount.makeStream(
 export const RawConfigProps = S.Struct({
   locale: LocaleSchema,
   visible: S.Boolean,
-  rawOpen: S.Boolean,
   locked: S.Boolean,
   format: ConfigFormatSchema,
   filename: S.String,
@@ -258,6 +261,8 @@ export const RawConfigProps = S.Struct({
   savedConfigText: RedactedStr,
   doc: DocumentSchema,
   editSequence: S.Number,
+  error: S.NullOr(S.String),
+  operationalError: S.NullOr(OperationalErrorSchema),
 });
 
 export const RawConfigModel = S.Struct({
@@ -272,19 +277,25 @@ export const RawConfigMessage = UiSchema.TaggedEnum({
   ValidationDebounced: { text: RedactedStr, format: ConfigFormatSchema },
   ValidationCompleted: { feedback: FeedbackSchema },
   EditorTextChanged: { text: RedactedStr },
-  ToggledRawOpen: {},
   ToggledSchemaOpen: {},
   ClickedJumpToLine: { line: S.Number },
   ClickedFormat: {},
   ClickedReset: {},
   ClickedSave: {},
+  ClickedRevealConfig: {},
+  ClickedOpenConfigInEditor: {},
+  DismissedError: {},
+  DismissedOperationalError: {},
 });
 
 export const RawConfigEvent = UiSchema.TaggedEnum({
-  ToggledRawOpen: { open: S.Boolean },
   ChangedDoc: { doc: DocumentSchema },
   RequestedDiscardRawConfig: {},
   RequestedSaveRawConfig: {},
+  RequestedRevealConfig: {},
+  RequestedOpenConfigInEditor: {},
+  DismissedError: {},
+  DismissedOperationalError: {},
 });
 
 export const DebounceValidation = Command.make(
@@ -339,8 +350,7 @@ const SCHEMA_EXAMPLE = `{
   }
 }`;
 
-const isValidationActive = (props: typeof RawConfigProps.Type) =>
-  props.visible && props.rawOpen && !props.locked;
+const isValidationActive = (props: typeof RawConfigProps.Type) => props.visible && !props.locked;
 
 type RawStep = Component.Step<
   typeof RawConfigModel.Type,
@@ -410,10 +420,6 @@ export const RawConfigView = Html.component({
       return next.kind === 'idle' ? $.model : $.evolve({ feedback: next });
     },
     EditorTextChanged: ($, { text }) => emitDocChange($, text),
-    ToggledRawOpen: ($) =>
-      $.props.rawOpen
-        ? cancelValidation($).emit(RawConfigEvent.ToggledRawOpen({ open: false }))
-        : $.emit(RawConfigEvent.ToggledRawOpen({ open: true })),
     ToggledSchemaOpen: ($) => $.evolve({ schemaOpen: !$.model.schemaOpen }),
     ClickedJumpToLine: ($, { line }) => $.evolve({ jumpSeq: $.model.jumpSeq + 1, jumpLine: line }),
     ClickedFormat: ($) => {
@@ -424,6 +430,12 @@ export const RawConfigView = Html.component({
     },
     ClickedReset: ($) => $.emit(RawConfigEvent.RequestedDiscardRawConfig()),
     ClickedSave: ($) => $.emit(RawConfigEvent.RequestedSaveRawConfig()),
+    ClickedRevealConfig: ($) =>
+      $.props.locked ? $.model : $.emit(RawConfigEvent.RequestedRevealConfig()),
+    ClickedOpenConfigInEditor: ($) =>
+      $.props.locked ? $.model : $.emit(RawConfigEvent.RequestedOpenConfigInEditor()),
+    DismissedError: ($) => $.emit(RawConfigEvent.DismissedError()),
+    DismissedOperationalError: ($) => $.emit(RawConfigEvent.DismissedOperationalError()),
   },
   view: (h, model) => {
     const props = h.props;
@@ -439,112 +451,100 @@ export const RawConfigView = Html.component({
     const issueLine = current.kind === 'issue' ? (current.at?.line ?? null) : null;
     const secBtn = (label: string, disabled: boolean, msg: typeof RawConfigMessage.Type) =>
       button(h, 'secondary', 'xl').disabled(disabled).on('click', msg).children(label);
+    const errorAlert = (content: string | null, onDismiss: typeof RawConfigMessage.Type) =>
+      content !== null &&
+      renderAlert(h, { dismissLabel: t('common.dismissError'), onDismiss, content });
 
-    return h.section.class(`${PANEL_CLASSES} raw-panel`).children(
-      h.button
-        .attrs({ type: 'button', 'aria-expanded': String(props.rawOpen) })
-        .class(
-          'raw-heading group/raw flex w-full cursor-pointer items-center gap-3 rounded-mac-group border-0 bg-transparent px-5 py-4 text-left text-mac-label-secondary transition-[background-color,color] duration-120 select-none hover:bg-mac-fill-tertiary focus-visible:mac-focus-ring',
-        )
-        .on('click', RawConfigMessage.ToggledRawOpen())
-        .children(
-          h.span
-            .class('flex-1')
-            .children(
-              h.strong
-                .class('block text-[15px] font-semibold text-mac-label')
-                .children(t('raw.title')),
-              h.small
-                .class('mt-0.5 block text-[12px]')
-                .children(t('raw.subtitle', { filename: props.filename })),
-            ),
-          icon(
-            h,
-            'chevronRight',
-            'size-4 shrink-0 transition-transform duration-160 group-aria-expanded/raw:rotate-90',
-          ),
+    return h.section.class(`${PANEL_CLASSES} raw-panel flex min-h-0 flex-1 flex-col`).children(
+      h.div.class('flex min-h-0 flex-1 flex-col gap-3 px-5 pt-4 pb-4').children(
+        errorAlert(props.error, RawConfigMessage.DismissedError()),
+        errorAlert(
+          props.operationalError &&
+            `${props.operationalError.code}: ${props.operationalError.message}`,
+          RawConfigMessage.DismissedOperationalError(),
         ),
-      props.rawOpen &&
-        h.div.class('border-t border-mac-separator px-5 pb-5').children(
+        h.div
+          .key('raw-toolbar')
+          .class('flex items-center justify-between gap-2')
+          .children(
+            h.p
+              .class(
+                'm-0 font-mono text-[12px] wrap-anywhere text-mac-label-secondary tabular-nums select-text',
+              )
+              .children(props.configPath),
+            button(h, 'ghost', 'icon')
+              .attrs({
+                'aria-label': 'Schema reference',
+                'aria-expanded': String(model.schemaOpen),
+              })
+              .on('click', RawConfigMessage.ToggledSchemaOpen())
+              .children(icon(h, 'circleHelp', 'size-[15px]')),
+          ),
+        model.schemaOpen &&
           h.div
-            .key('raw-toolbar')
-            .class('mt-3 mb-2 flex items-center justify-between gap-2')
+            .key('raw-schema-popover')
+            .class(
+              'schema-popover rounded-mac-item border border-mac-border bg-mac-group px-3 py-2.5',
+            )
             .children(
               h.p
-                .class(
-                  'm-0 font-mono text-[12px] wrap-anywhere text-mac-label-secondary tabular-nums select-text',
-                )
-                .children(props.configPath),
-              button(h, 'ghost', 'icon')
-                .attrs({
-                  'aria-label': 'Schema reference',
-                  'aria-expanded': String(model.schemaOpen),
-                })
-                .on('click', RawConfigMessage.ToggledSchemaOpen())
-                .children(icon(h, 'circleHelp', 'size-[15px]')),
-            ),
-          model.schemaOpen &&
-            h.div
-              .key('raw-schema-popover')
-              .class(
-                'schema-popover mb-3 rounded-mac-item border border-mac-border bg-mac-group px-3 py-2.5',
-              )
-              .children(
-                h.p
-                  .class('m-0 mb-1.5 text-[12px] text-mac-label-secondary')
-                  .children(
-                    t('raw.intro'),
-                    ' ',
-                    t(props.format === 'jsonc' ? 'raw.jsonc' : 'raw.json'),
-                  ),
-                h.pre
-                  .class(
-                    'm-0 overflow-x-auto font-mono text-[11px] leading-[1.5] tabular-nums select-text',
-                  )
-                  .children(SCHEMA_EXAMPLE),
-              ),
-          h.div
-            .key('raw-editor-field')
-            .class('mb-3.5 flex min-w-0 flex-col gap-2 last:mb-0')
-            .children(
-              h.span
-                .attr('id', `${fieldId}-label`)
-                .class(
-                  'flex items-center text-mac-body leading-none font-semibold text-mac-label select-none',
-                )
-                .children(props.filename),
-              h.div
-                .key('raw-code-editor')
-                .class(invalid ? 'raw-code-editor raw-code-editor-error' : 'raw-code-editor')
-                .onMount(
-                  AttachCodeMirror({
-                    text: props.doc.text,
-                    revision: props.doc.revision,
-                    dirty: props.doc.dirty,
-                    locked: props.locked,
-                    invalid,
-                    fieldId,
-                    jumpSeq: model.jumpSeq,
-                    jumpLine: model.jumpLine,
-                  }).pipe(Mount.map((text) => RawConfigMessage.EditorTextChanged({ text }))),
+                .class('m-0 mb-1.5 text-[12px] text-mac-label-secondary')
+                .children(
+                  t('raw.intro'),
+                  ' ',
+                  t(props.format === 'jsonc' ? 'raw.jsonc' : 'raw.json'),
                 ),
-              h.div.class('flex flex-wrap items-center justify-between gap-2').children(
-                h.small
-                  .attrs({ id: `${fieldId}-feedback`, role: 'status' })
-                  .class(
-                    `text-[12px] leading-[1.5] font-normal select-text ${invalid ? 'text-mac-red-ink' : 'text-mac-label-secondary'}`,
-                  )
-                  .children(feedbackText(current, t)),
-                issueLine !== null &&
-                  button(h, 'link', 'xl')
-                    .on('click', () => RawConfigMessage.ClickedJumpToLine({ line: issueLine }))
-                    .children(`Line ${issueLine}`),
-              ),
+              h.pre
+                .class(
+                  'm-0 overflow-x-auto font-mono text-[11px] leading-[1.5] tabular-nums select-text',
+                )
+                .children(SCHEMA_EXAMPLE),
             ),
-          h.div
-            .key('raw-actions')
-            .class('flex flex-wrap gap-2')
-            .children(
+        h.div
+          .key('raw-editor-field')
+          .class('flex min-h-0 min-w-0 flex-1 flex-col gap-2')
+          .children(
+            h.span
+              .attr('id', `${fieldId}-label`)
+              .class(
+                'flex items-center text-mac-body leading-none font-semibold text-mac-label select-none',
+              )
+              .children(props.filename),
+            h.div
+              .key('raw-code-editor')
+              .class(invalid ? 'raw-code-editor raw-code-editor-error' : 'raw-code-editor')
+              .onMount(
+                AttachCodeMirror({
+                  text: props.doc.text,
+                  revision: props.doc.revision,
+                  dirty: props.doc.dirty,
+                  locked: props.locked,
+                  invalid,
+                  fieldId,
+                  jumpSeq: model.jumpSeq,
+                  jumpLine: model.jumpLine,
+                }).pipe(Mount.map((text) => RawConfigMessage.EditorTextChanged({ text }))),
+              ),
+            h.div.class('flex flex-wrap items-center justify-between gap-2').children(
+              h.small
+                .attrs({ id: `${fieldId}-feedback`, role: 'status' })
+                .class(
+                  `text-[12px] leading-[1.5] font-normal select-text ${invalid ? 'text-mac-red-ink' : 'text-mac-label-secondary'}`,
+                )
+                .children(feedbackText(current, t)),
+              issueLine !== null &&
+                button(h, 'link', 'xl')
+                  .on('click', () => RawConfigMessage.ClickedJumpToLine({ line: issueLine }))
+                  .children(`Line ${issueLine}`),
+            ),
+          ),
+        h.div
+          .key('raw-actions')
+          .class(
+            'flex flex-wrap items-center justify-between gap-2 border-t border-mac-separator pt-3',
+          )
+          .children(
+            h.div.class('flex flex-wrap gap-2').children(
               secBtn(t('raw.format'), props.locked, RawConfigMessage.ClickedFormat()),
               secBtn(
                 t('raw.reset'),
@@ -557,7 +557,18 @@ export const RawConfigView = Html.component({
                 .on('click', RawConfigMessage.ClickedSave())
                 .children(t('raw.save', { filename: props.filename })),
             ),
-        ),
+            h.div
+              .class('flex flex-wrap gap-2')
+              .children(
+                secBtn(t('raw.showInFinder'), props.locked, RawConfigMessage.ClickedRevealConfig()),
+                secBtn(
+                  t('raw.openInEditor'),
+                  props.locked,
+                  RawConfigMessage.ClickedOpenConfigInEditor(),
+                ),
+              ),
+          ),
+      ),
     );
   },
 });

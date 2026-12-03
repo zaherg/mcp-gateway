@@ -610,8 +610,8 @@ const setApplicationMenu = () => {
       submenu: [
         act(t('shell.tab.overview'), 'menu:tab:overview', 'Cmd+1'),
         act(t('shell.tab.settings'), 'menu:tab:settings', 'Cmd+2'),
-        act(t('shell.tab.logs'), 'menu:tab:logs', 'Cmd+3'),
-        act(t('raw.title'), 'menu:tab:raw-config', 'Cmd+4'),
+        act(t('shell.tab.config'), 'menu:tab:raw-config', 'Cmd+3'),
+        act(t('shell.tab.logs'), 'menu:tab:logs', 'Cmd+4'),
         DIVIDER,
         act('Reload Configuration', 'menu:gateway:reload', 'Cmd+R'),
       ],

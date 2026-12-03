@@ -21,7 +21,6 @@ import {
   icon,
   PANEL_CLASSES,
   renderAlert,
-  renderSwitch,
 } from '@mcp-gateway/mainview/effect-ui';
 import { type Locale, type MessageKey, translator } from '@mcp-gateway/shared/i18n';
 
@@ -249,7 +248,7 @@ export const OverviewView = Html.component({
       emitUnlocked(
         $,
         OverviewEvent.RequestedToggleServer({ name, disabled: !enabled }),
-        $.props.dirty || $.props.hasConfigError,
+        !$.props.running || $.props.dirty || $.props.hasConfigError,
       ),
     ClickedDeleteServer: ($, { name }) =>
       emitUnlocked($, OverviewEvent.RequestedDeleteServer({ name })),
@@ -335,6 +334,17 @@ export const OverviewView = Html.component({
     const renderRow = (server: OverviewServerItem) => {
       const state = SERVER_STATUS[server.status];
       const shown = visibleTestForServer(model.test, outdated, server.name, props.revision);
+      const isActive = props.running && !server.disabled;
+      const toggleBlockedKey: MessageKey | null = props.dirty
+        ? 'toggle.saveFirst'
+        : props.hasConfigError
+          ? 'toggle.repairFirst'
+          : !props.running
+            ? 'overview.testStartGateway'
+            : null;
+      const toggleBlocked = toggleBlockedKey ? t(toggleBlockedKey) : undefined;
+      const toggleReason = locked ? undefined : toggleBlocked;
+      const toggleLabel = t(isActive ? 'overview.stop' : 'overview.start');
       const blockedKey = resolveTestBlockedKey({
         dirty: props.dirty,
         hasConfigError: props.hasConfigError,
@@ -356,23 +366,36 @@ export const OverviewView = Html.component({
         )
         .children(
           h.div
-            .class(
-              'grid grid-cols-[minmax(150px,1.1fr)_minmax(200px,2fr)_auto_auto] items-center gap-3',
-            )
+            .class('grid grid-cols-[minmax(150px,1.1fr)_minmax(200px,2fr)_auto] items-center gap-3')
             .children(
               h.div
-                .class('flex min-w-0 items-center gap-2')
+                .class('flex min-w-0 flex-col gap-0.5')
                 .children(
-                  h.span.class('led', state.led).attr('title', t(state.label)),
-                  h.strong.class('truncate text-[13px] font-semibold').children(server.name),
-                  shown !== null &&
-                    h.span
-                      .attrs({ role: 'status', title: shown.message })
-                      .class('inline-flex shrink-0 items-center', TEST_BADGE[shown.state][0])
-                      .children(
-                        icon(h, TEST_BADGE[shown.state][1]),
-                        h.span.class('sr-only').children(shown.message),
-                      ),
+                  h.div
+                    .class('flex min-w-0 items-center gap-2')
+                    .children(
+                      h.span.class('led', state.led).attr('title', t(state.label)),
+                      h.strong
+                        .class(
+                          'truncate text-[13px] font-semibold',
+                          server.status === 'disabled' && 'text-mac-label-secondary',
+                        )
+                        .children(server.name),
+                      shown !== null &&
+                        h.span
+                          .attrs({ role: 'status', title: shown.message })
+                          .class('inline-flex shrink-0 items-center', TEST_BADGE[shown.state][0])
+                          .children(
+                            icon(h, TEST_BADGE[shown.state][1]),
+                            h.span.class('sr-only').children(shown.message),
+                          ),
+                    ),
+                  h.span
+                    .class(
+                      'pl-3.5 text-[11px]',
+                      server.status === 'error' ? 'text-mac-red-ink' : 'text-mac-label-secondary',
+                    )
+                    .children(t(state.label)),
                 ),
               h.div
                 .class('flex min-w-0 flex-col gap-0.5')
@@ -391,16 +414,16 @@ export const OverviewView = Html.component({
                     .attr('title', server.target)
                     .children(server.target),
                 ),
-              h.div.class('flex items-center').children(
-                renderSwitch(h, {
-                  checked: !server.disabled,
-                  disabled: locked || props.dirty || props.hasConfigError,
-                  ariaLabel: t(server.disabled ? 'overview.start' : 'overview.stop'),
-                  onToggle: (enabled) =>
-                    OverviewMessage.ToggledServer({ name: server.name, enabled }),
-                }),
-              ),
               h.div.class('flex flex-nowrap items-center justify-end gap-1').children(
+                iconAction(
+                  toggleLabel,
+                  isActive ? 'square' : 'play',
+                  OverviewMessage.ToggledServer({ name: server.name, enabled: !isActive }),
+                  {
+                    title: toggleReason ?? toggleLabel,
+                    disabled: locked || toggleBlocked !== undefined,
+                  },
+                ),
                 iconAction(
                   t('overview.testConnectionFor', { name: server.name }),
                   'plugZap',

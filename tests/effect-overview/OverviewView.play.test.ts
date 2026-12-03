@@ -45,7 +45,7 @@ const hasClass = (node: Locator.Node, token: string): boolean =>
 
 describe('OverviewView Play tests', () => {
   it.effect(
-    'exercises server switches, connection testing, timed copy badge expiry, and alerts',
+    'exercises server start/stop action, connection testing, timed copy badge expiry, and alerts',
     () => {
       const copied: string[] = [];
       const tested: Array<{ name: string; expectedRevision: string }> = [];
@@ -81,10 +81,10 @@ describe('OverviewView Play tests', () => {
         yield* play.click(HtmlLocator.role('button', { name: t('keys.review') }));
         yield* play.click(HtmlLocator.role('button', { name: t('keys.dismiss') }));
 
-        // Server table metadata & @effect/ui-kit Switch toggle.
+        // Server table metadata & Play/Stop icon action.
         yield* play.expect(Locator.text('/mcp/bear')).toExist();
         yield* play.expect(Locator.text('127.0.0.1:8787')).toExist();
-        yield* play.click(HtmlLocator.role('switch', { name: t('overview.stop') }));
+        yield* play.click(HtmlLocator.role('button', { name: t('overview.stop') }));
 
         // Test connection renders passed status.
         yield* play.click(
@@ -432,7 +432,7 @@ describe('OverviewView Play tests', () => {
           .expect(HtmlLocator.role('button', { name: t('overview.copyClientConfig') }))
           .toHaveAttribute('disabled');
 
-        // Blocked states: dirty (disables copy button & switch, test reason saveFirst).
+        // Blocked states: dirty (disables copy button & stop button, test reason saveFirst).
         const dirtyPlay = yield* HtmlPlay.make(OverviewView, {
           ...baseProps,
           dirty: true,
@@ -450,10 +450,16 @@ describe('OverviewView Play tests', () => {
           t('toggle.saveFirst'),
         );
         yield* dirtyPlay
+          .expect(HtmlLocator.role('button', { name: t('overview.stop') }))
+          .toHaveAttribute('disabled');
+        yield* dirtyPlay
+          .expect(HtmlLocator.role('button', { name: t('overview.stop') }))
+          .toHaveAttribute('title', t('toggle.saveFirst'));
+        yield* dirtyPlay
           .expect(HtmlLocator.role('button', { name: t('overview.copyClientConfig') }))
           .toHaveAttribute('disabled');
 
-        // Blocked state: hasConfigError (disables switch and sets test reason repairFirst).
+        // Blocked state: hasConfigError (disables stop button and sets test reason repairFirst).
         const cfgErrPlay = yield* HtmlPlay.make(OverviewView, {
           ...baseProps,
           hasConfigError: true,
@@ -470,19 +476,21 @@ describe('OverviewView Play tests', () => {
           Locator.textOf(cfgErrPlay.root.get(Locator.attr('id', 'test-reason-bear'))),
           t('toggle.repairFirst'),
         );
-        const cfgErrSwitch = cfgErrPlay.root.get(
-          HtmlLocator.role('switch', { name: t('overview.stop') }),
-        );
-        assert.isTrue(
-          cfgErrSwitch.attrs?.disabled !== undefined ||
-            cfgErrSwitch.attrs?.['aria-disabled'] === 'true',
-        );
+        const cfgErrStopBtn = HtmlLocator.role('button', { name: t('overview.stop') });
+        yield* cfgErrPlay.expect(cfgErrStopBtn).toHaveAttribute('disabled');
+        yield* cfgErrPlay.expect(cfgErrStopBtn).toHaveAttribute('title', t('toggle.repairFirst'));
 
-        // Blocked state: !running (test reason overview.testStartGateway).
+        // Blocked state: !running (disables play button & test button with overview.testStartGateway).
         const stoppedPlay = yield* HtmlPlay.make(OverviewView, {
           ...baseProps,
           running: false,
         });
+        const stoppedStartBtn = HtmlLocator.role('button', { name: t('overview.start') });
+        yield* stoppedPlay.expect(stoppedStartBtn).toHaveAttribute('disabled');
+        yield* stoppedPlay
+          .expect(stoppedStartBtn)
+          .toHaveAttribute('title', t('overview.testStartGateway'));
+
         const stoppedTestBtn = HtmlLocator.role('button', {
           name: t('overview.testConnectionFor', { name: 'bear' }),
         });
@@ -504,6 +512,11 @@ describe('OverviewView Play tests', () => {
           configurationLocked: true,
           running: false,
         });
+        const lockedStartBtn = lockedPlay.root.get(
+          HtmlLocator.role('button', { name: t('overview.start') }),
+        );
+        assert.isDefined(lockedStartBtn.attrs?.disabled);
+        assert.strictEqual(lockedStartBtn.attrs?.title, t('overview.start'));
         const lockedTestBtn = lockedPlay.root.get(
           HtmlLocator.role('button', {
             name: t('overview.testConnectionFor', { name: 'bear' }),
@@ -525,6 +538,84 @@ describe('OverviewView Play tests', () => {
         assert.strictEqual(Locator.textOf(heading).trim(), t('overview.servers'));
         assert.strictEqual(Locator.all(heading, Locator.tag('span')).length, 0);
         yield* headerPlay.expect(Locator.text('127.0.0.1:8787')).toBeAbsent();
+      }).pipe(Effect.provide(env));
+    },
+  );
+
+  it.effect(
+    'displays visible server runtime status labels and swaps Play/Stop icons across stopped, disabled, and mounted states',
+    () => {
+      const env = Layer.mergeAll(
+        TestHost.layer(),
+        OverviewCommandLayers.pipe(Layer.provide(GatewayRpc.test())),
+      );
+
+      return Effect.gen(function* () {
+        const stoppedPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: false,
+          servers: [
+            { ...bearServer, status: 'stopped', hasLive: false },
+            {
+              name: 'muted-srv',
+              target: '/usr/bin/env node',
+              disabled: true,
+              status: 'disabled',
+              hasLive: false,
+              liveError: null,
+            },
+          ],
+        });
+
+        yield* stoppedPlay.expect(Locator.text(t('overview.status.stopped'))).toExist();
+        yield* stoppedPlay.expect(Locator.text(t('overview.status.disabled'))).toExist();
+
+        const articles = stoppedPlay.root.all(Locator.tag('article'));
+        assert.strictEqual(articles.length, 2);
+        const stoppedArticle = articles[0];
+        const disabledArticle = articles[1];
+        if (!stoppedArticle || !disabledArticle) assert.fail('expected two server rows');
+
+        // Disabled server name is visually muted.
+        const disabledTitle = Locator.get(disabledArticle, Locator.tag('strong'));
+        assert.isTrue(hasClass(disabledTitle, 'text-mac-label-secondary'));
+
+        // Both rows show a disabled Play button while gateway is stopped.
+        const startButtons = stoppedPlay.root.all(
+          HtmlLocator.role('button', { name: t('overview.start') }),
+        );
+        assert.strictEqual(startButtons.length, 2);
+        for (const btn of startButtons) {
+          assert.isDefined(btn.attrs?.disabled);
+          assert.strictEqual(btn.attrs?.title, t('overview.testStartGateway'));
+        }
+
+        // Running gateway shows enabled Stop on mounted server and enabled Start on disabled server.
+        const runningPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          servers: [
+            bearServer,
+            {
+              name: 'muted-srv',
+              target: '/usr/bin/env node',
+              disabled: true,
+              status: 'disabled',
+              hasLive: false,
+              liveError: null,
+            },
+          ],
+        });
+        yield* runningPlay.expect(Locator.text(t('overview.status.mounted'))).toExist();
+        yield* runningPlay.expect(Locator.text(t('overview.status.disabled'))).toExist();
+
+        const stopBtn = HtmlLocator.role('button', { name: t('overview.stop') });
+        const playBtn = HtmlLocator.role('button', { name: t('overview.start') });
+        yield* runningPlay.click(stopBtn);
+        yield* runningPlay.click(playBtn);
+        assert.deepStrictEqual(runningPlay.root.emitted, [
+          OverviewEvent.RequestedToggleServer({ name: 'bear', disabled: true }),
+          OverviewEvent.RequestedToggleServer({ name: 'muted-srv', disabled: false }),
+        ]);
       }).pipe(Effect.provide(env));
     },
   );

@@ -358,9 +358,9 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
       argv: ['--initial'],
     });
 
-    // Toggle server off via row switch -> 404 while gateway stays running
-    fireEvent.click(view.getByRole('switch', { name: 'Stop' }));
-    await view.findByRole('switch', { name: 'Start' });
+    // Stop server via row Stop icon button -> 404 while gateway stays running
+    fireEvent.click(view.getByRole('button', { name: 'Stop' }));
+    await view.findByRole('button', { name: 'Start' });
     const disabledRes = await postModernJsonRpc(endpointUrl, serverHeaders, {
       jsonrpc: '2.0',
       id: 12,
@@ -370,9 +370,9 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
     expect(disabledRes.status).toBe(404);
     await disabledRes.text();
 
-    // Toggle server back on -> remounted and returns 200
-    fireEvent.click(view.getByRole('switch', { name: 'Start' }));
-    await view.findByRole('switch', { name: 'Stop' });
+    // Start server back up via row Play icon button -> remounted and returns 200
+    fireEvent.click(view.getByRole('button', { name: 'Start' }));
+    await view.findByRole('button', { name: 'Stop' });
     await waitFor(() => {
       expect(view.getByTitle('Mounted')).toBeTruthy();
     });

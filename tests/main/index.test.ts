@@ -59,6 +59,7 @@ const setupAppRuntime = async (options: {
   identifier?: typeof PRODUCTION_IDENTIFIER | typeof TEST_IDENTIFIER;
   devUrl?: string;
   configJson?: string;
+  preferredLanguages?: string;
   loginStatus?: number;
   backgroundArg?: boolean;
   trayReturn?: () => number;
@@ -127,7 +128,11 @@ const setupAppRuntime = async (options: {
     mcp_quit_signal_install: () => 0,
     mcp_quit_signal_requested: () => quitSignalCode,
     mcp_preferred_languages: (bufPtr: Pointer, bufLen: number) =>
-      writePointerBytes(bufPtr, bufLen, Buffer.from('en-US\n', 'utf8')),
+      writePointerBytes(
+        bufPtr,
+        bufLen,
+        Buffer.from(options.preferredLanguages ?? 'en-US\n', 'utf8'),
+      ),
     mcp_tray_set_running: () => (options.trayReturn ? options.trayReturn() : 0),
     mcp_tray_style_menu: () => {
       options.trayMenuStyleCalls?.push(electrobunState.trays[0]?.menus.length ?? 0);
@@ -308,12 +313,8 @@ describe('src/main/index.ts desktop entrypoint', () => {
       expect(viewSubmenu.slice(0, 4)).toEqual([
         { label: 'Overview', action: 'menu:tab:overview', accelerator: 'Cmd+1' },
         { label: 'Settings', action: 'menu:tab:settings', accelerator: 'Cmd+2' },
-        { label: 'Logs', action: 'menu:tab:logs', accelerator: 'Cmd+3' },
-        {
-          label: 'Authoritative configuration',
-          action: 'menu:tab:raw-config',
-          accelerator: 'Cmd+4',
-        },
+        { label: 'Config', action: 'menu:tab:raw-config', accelerator: 'Cmd+3' },
+        { label: 'Logs', action: 'menu:tab:logs', accelerator: 'Cmd+4' },
       ]);
 
       // 3. openWindow() dedupe before window is revealed: 'open' & 'reopen' do not create a second window or restore hidden window.
@@ -678,5 +679,41 @@ describe('src/main/index.ts desktop entrypoint', () => {
     }
 
     await readyApp.shutdown();
+  });
+
+  test('localizes native View submenu labels for non-English startup locale (de_DE) and live setLanguage updates', async () => {
+    const app = await setupAppRuntime({
+      caseId: 'de-view-menu',
+      channel: 'stable',
+      preferredLanguages: 'de-DE\n',
+    });
+
+    type MenuEntry = {
+      label: string;
+      submenu?: Array<{ label?: string; action?: string; accelerator?: string }>;
+    };
+    const viewItemsOf = (menu: unknown) =>
+      ((menu as MenuEntry[]).find((item) => item.label === 'View')?.submenu ?? []).slice(0, 4);
+
+    expect(viewItemsOf(app.state.appMenus.at(-1))).toEqual([
+      { label: 'Übersicht', action: 'menu:tab:overview', accelerator: 'Cmd+1' },
+      { label: 'Einstellungen', action: 'menu:tab:settings', accelerator: 'Cmd+2' },
+      { label: 'Konfiguration', action: 'menu:tab:raw-config', accelerator: 'Cmd+3' },
+      { label: 'Protokolle', action: 'menu:tab:logs', accelerator: 'Cmd+4' },
+    ]);
+
+    const rpc = requireValue(app.state.rpcs[0], 'rpc');
+    const enRes = (await rpc.handlers.requests.setLanguage?.({
+      preference: 'en_US',
+    })) as AppResult<AppSnapshot>;
+    expect(enRes.ok && enRes.value.language.locale).toBe('en_US');
+    expect(viewItemsOf(app.state.appMenus.at(-1))).toEqual([
+      { label: 'Overview', action: 'menu:tab:overview', accelerator: 'Cmd+1' },
+      { label: 'Settings', action: 'menu:tab:settings', accelerator: 'Cmd+2' },
+      { label: 'Config', action: 'menu:tab:raw-config', accelerator: 'Cmd+3' },
+      { label: 'Logs', action: 'menu:tab:logs', accelerator: 'Cmd+4' },
+    ]);
+
+    await app.shutdown();
   });
 });

@@ -34,7 +34,6 @@ const makeProps = (
 ): typeof RawConfigProps.Type => ({
   locale: 'en_US',
   visible: true,
-  rawOpen: true,
   locked: false,
   format: 'json',
   filename: 'mcp.json',
@@ -46,6 +45,8 @@ const makeProps = (
     dirty: false,
   },
   editSequence: 0,
+  error: null,
+  operationalError: null,
   ...overrides,
 });
 
@@ -88,6 +89,28 @@ describe('RawConfigView', () => {
       assert.notInclude(encoded, secret);
       assert.include(encoded, '<redacted>');
     }
+  });
+
+  it.effect('renders error and operational alerts and emits dismiss events', () => {
+    const env = Layer.mergeAll(
+      TestHost.layer(),
+      RawConfigCommandLayers.pipe(Layer.provide(GatewayRpc.test())),
+    );
+
+    return Effect.gen(function* () {
+      const errorPlay = yield* HtmlPlay.make(RawConfigView, makeProps({ error: 'Save failed' }));
+      yield* errorPlay.expect(HtmlLocator.role('alert')).toHaveText('Save failed');
+      yield* errorPlay.click(HtmlLocator.role('button', { name: t('common.dismissError') }));
+      assert.deepStrictEqual(errorPlay.root.emitted, [RawConfigEvent.DismissedError()]);
+
+      const opPlay = yield* HtmlPlay.make(
+        RawConfigView,
+        makeProps({ operationalError: { code: 'BridgeIO', message: 'Disk full' } }),
+      );
+      yield* opPlay.expect(HtmlLocator.role('alert')).toHaveText('BridgeIO: Disk full');
+      yield* opPlay.click(HtmlLocator.role('button', { name: t('common.dismissError') }));
+      assert.deepStrictEqual(opPlay.root.emitted, [RawConfigEvent.DismissedOperationalError()]);
+    }).pipe(Effect.provide(env));
   });
 
   it('mounts AttachCodeMirror and emits ChangedDoc when editor stream produces text', () => {
@@ -308,6 +331,14 @@ describe('RawConfigView', () => {
           assert.include(formattedText, '// gateway comment');
           assert.include(formattedText, '  "gateway"');
         }
+
+        // Finder and external editor actions emit their request events.
+        yield* play.click(HtmlLocator.role('button', { name: t('raw.showInFinder') }));
+        yield* play.click(HtmlLocator.role('button', { name: t('raw.openInEditor') }));
+        assert.deepStrictEqual(
+          play.root.emitted.map((e) => e._tag),
+          ['ChangedDoc', 'RequestedRevealConfig', 'RequestedOpenConfigInEditor'],
+        );
       }).pipe(Effect.provide(env));
     },
   );
@@ -381,9 +412,9 @@ describe('RawConfigView', () => {
     assert.strictEqual(lockedStory.model.feedback.kind, 'idle');
   });
 
-  it('cancels pending validation on ToggledRawOpen close and guards stale/inactive validation messages', () => {
-    // 1. ToggledRawOpen closing (true -> false) cancels pending validation, resets feedback, emits open: false.
-    const story = Story.start(RawConfigView, makeProps({ rawOpen: true }));
+  it('cancels pending validation when hidden and guards stale/inactive validation messages', () => {
+    // 1. Visible -> hidden cancels pending validation and resets feedback.
+    const story = Story.start(RawConfigView, makeProps());
     story
       .send(RawConfigMessage.ValidationNeeded())
       .expectExact(DebounceValidation.make({ text: Redacted.make(sampleConfig), format: 'json' }))
@@ -395,48 +426,29 @@ describe('RawConfigView', () => {
       .keepPending(RunRemoteValidation);
     assert.strictEqual(story.model.feedback.kind, 'checking');
 
-    story
-      .send(RawConfigMessage.ToggledRawOpen())
-      .expectNone()
-      .emitted(RawConfigEvent.ToggledRawOpen({ open: false }));
+    story.props(makeProps({ visible: false }));
+    story.send(RawConfigMessage.ValidationNeeded()).expectNone();
     assert.strictEqual(story.model.feedback.kind, 'idle');
 
-    // ToggledRawOpen opening (false -> true) emits open: true.
-    story.props(makeProps({ rawOpen: false }));
+    // 2. Inactive guards: ValidationDebounced & ValidationCompleted no-op.
     story
-      .send(RawConfigMessage.ToggledRawOpen())
-      .expectNone()
-      .emitted(RawConfigEvent.ToggledRawOpen({ open: true }));
-
-    // 2. Inactive guards: ValidationNeeded cancels; ValidationDebounced & ValidationCompleted no-op.
-    const inactiveStory = Story.start(RawConfigView, makeProps({ rawOpen: true }));
-    inactiveStory
-      .send(RawConfigMessage.ValidationNeeded())
-      .expectExact(DebounceValidation.make({ text: Redacted.make(sampleConfig), format: 'json' }))
-      .keepPending(DebounceValidation);
-
-    inactiveStory.props(makeProps({ rawOpen: false }));
-    inactiveStory.send(RawConfigMessage.ValidationNeeded()).expectNone();
-    assert.strictEqual(inactiveStory.model.feedback.kind, 'idle');
-
-    inactiveStory
       .send(
         RawConfigMessage.ValidationDebounced({ text: Redacted.make(sampleConfig), format: 'json' }),
       )
       .expectNone();
-    assert.strictEqual(inactiveStory.model.feedback.kind, 'idle');
+    assert.strictEqual(story.model.feedback.kind, 'idle');
 
-    inactiveStory
+    story
       .send(
         RawConfigMessage.ValidationCompleted({
           feedback: { kind: 'ok', text: Redacted.make(sampleConfig) },
         }),
       )
       .expectNone();
-    assert.strictEqual(inactiveStory.model.feedback.kind, 'idle');
+    assert.strictEqual(story.model.feedback.kind, 'idle');
 
     // 3. Stale text guards: ValidationDebounced and ValidationCompleted for outdated text are ignored.
-    const staleStory = Story.start(RawConfigView, makeProps({ rawOpen: true }));
+    const staleStory = Story.start(RawConfigView, makeProps());
     staleStory
       .send(
         RawConfigMessage.ValidationDebounced({
@@ -481,11 +493,126 @@ describe('RawConfigView', () => {
         t('raw.format'),
         t('raw.reset'),
         t('raw.save', { filename: 'mcp.json' }),
+        t('raw.showInFinder'),
+        t('raw.openInEditor'),
       ]) {
         yield* lockedPlay
           .expect(HtmlLocator.role('button', { name: label }))
           .toHaveAttribute('disabled');
       }
     }).pipe(Effect.provide(env));
+  });
+
+  it.effect(
+    'remounts with dirty valid and invalid drafts, handles simultaneous alerts, and guards locked file actions',
+    () => {
+      let validateCalls = 0;
+      const rpcLayer = GatewayRpc.test({
+        validateConfig: () => {
+          validateCalls++;
+          return Effect.succeed({ ok: true as const, value: { issue: null } });
+        },
+      });
+      const env = Layer.mergeAll(
+        TestHost.layer(),
+        RawConfigCommandLayers.pipe(Layer.provide(rpcLayer)),
+      );
+
+      const alertContaining = (needle: string): Locator.Locator => ({
+        description: `alert containing "${needle}"`,
+        all: (root) =>
+          HtmlLocator.role('alert')
+            .all(root)
+            .filter((node) => Locator.textOf(node).includes(needle)),
+      });
+
+      return Effect.gen(function* () {
+        // 1. Remount with dirty valid draft: Reset enabled immediately, Save disabled until 300ms remote check.
+        const editedValid =
+          '{\n  "gateway": {\n    "port": 9999,\n    "token": "secret-gateway-token-1234567890123456"\n  }\n}';
+        const saveBtn = HtmlLocator.role('button', {
+          name: t('raw.save', { filename: 'mcp.json' }),
+        });
+        const resetBtn = HtmlLocator.role('button', { name: t('raw.reset') });
+
+        const validPlay = yield* HtmlPlay.make(
+          RawConfigView,
+          makeProps({
+            doc: { text: Redacted.make(editedValid), revision: 'rev-1', dirty: true },
+          }),
+        );
+        yield* validPlay.expect(saveBtn).toBeDisabled();
+        yield* validPlay.expect(resetBtn).toBeDisabled(false);
+
+        yield* TestClock.adjust('300 millis');
+        assert.strictEqual(validateCalls, 1);
+        yield* validPlay.expect(Locator.text(t('raw.checked'))).toExist();
+        yield* validPlay.expect(saveBtn).toBeDisabled(false);
+
+        // 2. Remount with dirty invalid draft: shows error feedback + Line N jump button, Save stays disabled.
+        const invalidDraft = '{\n  "gateway": {\n    "port": \n  }\n}';
+        const invalidPlay = yield* HtmlPlay.make(
+          RawConfigView,
+          makeProps({
+            doc: { text: Redacted.make(invalidDraft), revision: 'rev-1', dirty: true },
+          }),
+        );
+        yield* TestClock.adjust('300 millis');
+        yield* invalidPlay
+          .expect(Locator.attr('id', 'raw-config-editor-feedback'))
+          .toHaveText(
+            t('raw.issueAt', { message: 'Configuration syntax is invalid.', line: 4, column: 3 }),
+          );
+        yield* invalidPlay.expect(HtmlLocator.role('button', { name: 'Line 4' })).toExist();
+        yield* invalidPlay.expect(saveBtn).toBeDisabled();
+
+        // 3. Simultaneous error and operationalError alerts render together and dismiss independently.
+        const bothProps = makeProps({
+          error: 'Save failed',
+          operationalError: { code: 'BridgeIO', message: 'Disk full' },
+        });
+        const bothPlay = yield* HtmlPlay.make(RawConfigView, bothProps);
+        assert.strictEqual(bothPlay.root.all(HtmlLocator.role('alert')).length, 2);
+        yield* bothPlay.expect(alertContaining('Save failed')).toExist();
+        yield* bothPlay.expect(alertContaining('BridgeIO: Disk full')).toExist();
+
+        yield* bothPlay.click(
+          Locator.inside(
+            alertContaining('Save failed'),
+            HtmlLocator.role('button', { name: t('common.dismissError') }),
+          ),
+        );
+        assert.deepStrictEqual(bothPlay.root.emitted, [RawConfigEvent.DismissedError()]);
+
+        yield* bothPlay.click(
+          Locator.inside(
+            alertContaining('BridgeIO: Disk full'),
+            HtmlLocator.role('button', { name: t('common.dismissError') }),
+          ),
+        );
+        assert.deepStrictEqual(bothPlay.root.emitted, [
+          RawConfigEvent.DismissedError(),
+          RawConfigEvent.DismissedOperationalError(),
+        ]);
+
+        // Schema.encodeSync(RawConfigProps) still redacts doc.text and savedConfigText when errors are populated.
+        const secret = 'secret-gateway-token-1234567890123456';
+        const encodedBoth = JSON.stringify(Schema.encodeSync(RawConfigProps)(bothProps));
+        assert.notInclude(encodedBoth, secret);
+        assert.include(encodedBoth, '<redacted>');
+        assert.include(encodedBoth, 'Save failed');
+        assert.include(encodedBoth, 'Disk full');
+      }).pipe(Effect.provide(env));
+    },
+  );
+
+  it('guards ClickedRevealConfig and ClickedOpenConfigInEditor when locked: true', () => {
+    const lockedStory = Story.start(RawConfigView, makeProps({ locked: true }));
+    lockedStory
+      .send(RawConfigMessage.ClickedRevealConfig())
+      .expectNone()
+      .send(RawConfigMessage.ClickedOpenConfigInEditor())
+      .expectNone();
+    assert.deepStrictEqual(lockedStory.current.emitted, []);
   });
 });

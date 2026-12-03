@@ -112,6 +112,12 @@ describe('SettingsView Story tests', () => {
 
   it('ignores invalid appearance/language preferences and guards locked, busy, and null savedConfig actions', () => {
     const story = Story.start(SettingsView, defaultProps);
+    assert.strictEqual(story.model.section, 'preferences');
+    story.send(SettingsMessage.SelectedSection({ section: 'networkSecurity' })).expectNone();
+    assert.strictEqual(story.model.section, 'networkSecurity');
+    story.send(SettingsMessage.SelectedSection({ section: 'preferences' })).expectNone();
+    assert.strictEqual(story.model.section, 'preferences');
+
     story
       .send(SettingsMessage.ChangedAppearance({ value: 'sepia' }))
       .expectNone()
@@ -131,20 +137,8 @@ describe('SettingsView Story tests', () => {
       .send(SettingsMessage.ClickedGenerateToken())
       .expectNone()
       .send(SettingsMessage.ClickedOpenKeyMigration())
-      .expectNone()
-      .send(SettingsMessage.ClickedRevealConfig())
-      .expectNone()
-      .send(SettingsMessage.ClickedOpenConfigInEditor())
       .expectNone();
     assert.deepStrictEqual(lockedStory.current.emitted, []);
-
-    const busyStory = Story.start(SettingsView, { ...defaultProps, busy: true });
-    busyStory
-      .send(SettingsMessage.ClickedRevealConfig())
-      .expectNone()
-      .send(SettingsMessage.ClickedOpenConfigInEditor())
-      .expectNone();
-    assert.deepStrictEqual(busyStory.current.emitted, []);
 
     const nullConfigStory = Story.start(SettingsView, { ...defaultProps, savedConfig: null });
     nullConfigStory
@@ -218,6 +212,7 @@ describe('SettingsView Story tests', () => {
       },
     });
     const encodedModel = encodeRedacted(SettingsModel, {
+      section: 'preferences',
       hostInput: '127.0.0.1',
       portInput: '8787',
       peersText: '',
@@ -279,6 +274,8 @@ describe('SettingsView Story tests', () => {
         SettingsMessage.ClickedGenerateToken(),
         SettingsMessage.ChangedAppearance({ value: 'dark' }),
         SettingsMessage.ChangedLanguage({ value: 'fr_FR' }),
+        SettingsMessage.SelectedSection({ section: 'networkSecurity' }),
+        SettingsMessage.SelectedSection({ section: 'preferences' }),
         SettingsMessage.SyncedSavedConfig(),
       ],
       commands: [
@@ -313,5 +310,40 @@ describe('SettingsView Story tests', () => {
       },
     });
     assert.isAbove(explored.states, 10);
+  });
+
+  it('preserves uncommitted drafts across section switches and commits port once on CommittedPort before switching', () => {
+    const story = Story.start(SettingsView, defaultProps);
+    story
+      .send(SettingsMessage.SelectedSection({ section: 'networkSecurity' }))
+      .expectNone()
+      .send(SettingsMessage.ChangedHost({ value: '192.168.1.25' }))
+      .expectNone()
+      .send(SettingsMessage.ChangedPort({ value: '9443' }))
+      .expectNone()
+      .send(SettingsMessage.ChangedPeers({ value: '10.0.0.0/8' }))
+      .expectNone()
+      .send(SettingsMessage.ChangedToken({ value: Redacted.make('draft-secret-token-value') }))
+      .expectNone()
+      .send(SettingsMessage.SelectedSection({ section: 'preferences' }))
+      .expectNone()
+      .send(SettingsMessage.SelectedSection({ section: 'networkSecurity' }))
+      .expectNone();
+
+    assert.strictEqual(story.model.hostInput, '192.168.1.25');
+    assert.strictEqual(story.model.portInput, '9443');
+    assert.strictEqual(story.model.peersText, '10.0.0.0/8');
+    assert.strictEqual(Redacted.value(story.model.tokenInput), 'draft-secret-token-value');
+    assert.deepStrictEqual(story.current.emitted, []);
+
+    story
+      .send(SettingsMessage.CommittedPort())
+      .emitted(
+        SettingsEvent.CommittedGatewayMutation({
+          mutation: GatewayMutation.SetPort({ port: 9443 }),
+        }),
+      )
+      .send(SettingsMessage.SelectedSection({ section: 'preferences' }))
+      .expectNone();
   });
 });
