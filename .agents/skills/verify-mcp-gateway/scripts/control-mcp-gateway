@@ -1,0 +1,966 @@
+#!/usr/bin/env bun
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, existsSync, openSync } from 'node:fs';
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+
+const SCRIPT_DIR = import.meta.dir;
+const REPO_ROOT = resolve(SCRIPT_DIR, '../../../..');
+const APP_PATH = resolve(REPO_ROOT, 'build/dev-macos-arm64/MCP Gateway-dev.app');
+const LAUNCHER_PATH = join(APP_PATH, 'Contents/MacOS/launcher');
+const AX_SWIFT_PATH = join(SCRIPT_DIR, 'ax-bridge.swift');
+const ECHO_SERVER_PATH = join(SCRIPT_DIR, 'echo-mcp-server.ts');
+
+const SCRATCH_BASE = '/tmp/mcp-gateway-verify';
+const PROOF_BASE = '/tmp/mcp-gateway-verify-proof';
+const BIN_BASE = '/tmp/mcp-gateway-verify-bin';
+const MODERN_VERSION = '2026-07-28';
+const LEGACY_VERSION = '2025-11-25';
+
+type RunState = {
+  runId: string;
+  launcherPid: number;
+  pgid: number;
+  bunPid: number;
+  homeDir: string;
+  configDir: string;
+  configPath: string;
+  proofDir: string;
+  port: number;
+  appPath: string;
+  buildMtimeMs: number;
+  gitRev: string;
+  mode: 'seed' | 'fresh';
+};
+
+const die = (message: string, details?: Record<string, unknown>): never => {
+  console.error(JSON.stringify({ ok: false, error: message, ...(details ?? {}) }, null, 2));
+  process.exit(1);
+};
+
+const out = (payload: Record<string, unknown>) => {
+  console.log(JSON.stringify(payload, null, 2));
+};
+
+const parseFlags = (argv: string[]) => {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token.startsWith('--')) {
+      const key = token.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = true;
+      }
+    } else {
+      positionals.push(token);
+    }
+  }
+  return { positionals, flags };
+};
+
+const strFlag = (flags: Record<string, string | boolean>, key: string): string | undefined => {
+  const v = flags[key];
+  return typeof v === 'string' ? v : undefined;
+};
+
+const runIdFromFlags = (flags: Record<string, string | boolean>) => {
+  const id = strFlag(flags, 'run-id') ?? process.env.MCP_GATEWAY_VERIFY_RUN_ID ?? 'default';
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) die(`Invalid run-id: ${id}`);
+  return id;
+};
+
+const statePathFor = (runId: string) => join(SCRATCH_BASE, runId, 'state.json');
+
+const loadState = async (runId: string): Promise<RunState> => {
+  const path = statePathFor(runId);
+  if (!existsSync(path)) {
+    die(`No active verification run found for run-id '${runId}'. Run launch first.`, { statePath: path });
+  }
+  return JSON.parse(await readFile(path, 'utf8')) as RunState;
+};
+
+const assertIsolatedPath = (targetPath: string) => {
+  const normalized = resolve(targetPath);
+  if (!normalized.startsWith(`${SCRATCH_BASE}/`)) {
+    die(`Refusing to touch path outside ${SCRATCH_BASE}: ${normalized}`);
+  }
+};
+
+const reserveLoopbackPort = (): Promise<number> =>
+  new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Could not reserve loopback port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolvePort(port));
+    });
+  });
+
+const ensureAxBridge = async (): Promise<string> => {
+  const source = await readFile(AX_SWIFT_PATH, 'utf8');
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 12);
+  await mkdir(BIN_BASE, { recursive: true, mode: 0o700 });
+  const binPath = join(BIN_BASE, `ax-bridge-${hash}`);
+  if (existsSync(binPath)) return binPath;
+  const tmpBin = `${binPath}.${process.pid}.tmp`;
+  const compile = spawnSync('/usr/bin/xcrun', ['swiftc', '-O', AX_SWIFT_PATH, '-o', tmpBin], {
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  if (compile.status !== 0) {
+    await rm(tmpBin, { force: true });
+    die('Failed to compile ax-bridge.swift', { stderr: compile.stderr, stdout: compile.stdout });
+  }
+  await chmod(tmpBin, 0o755);
+  await rename(tmpBin, binPath);
+  return binPath;
+};
+
+const runAx = async (args: string[]) => {
+  const bin = await ensureAxBridge();
+  const timeout = args[0] === 'ocr' ? 60_000 : 20_000;
+  const res = spawnSync(bin, args, { encoding: 'utf8', timeout });
+  const text = (res.stdout || '').trim();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = { raw: text };
+    }
+  }
+  return { exitCode: res.status ?? 1, parsed, stderr: (res.stderr || '').trim() };
+};
+
+const pidAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const findBunChildPid = (pgid: number): number | null => {
+  const ps = spawnSync('/bin/ps', ['-g', String(pgid), '-o', 'pid=,args='], { encoding: 'utf8' });
+  if (ps.status !== 0) return null;
+  for (const line of ps.stdout.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = /^(\d+)\s+(.+)$/.exec(trimmed);
+    if (match && match[2]!.includes('/Contents/MacOS/bun ')) {
+      return Number(match[1]);
+    }
+  }
+  return null;
+};
+
+const processCommandFor = (pid: number): string | null => {
+  const ps = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' });
+  if (ps.status !== 0) return null;
+  return ps.stdout.trim() || null;
+};
+
+const gitRevision = () => {
+  const res = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' });
+  return res.status === 0 ? res.stdout.trim() : 'unknown';
+};
+
+const readAppVersion = async () => {
+  const pkg = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string };
+  return pkg.version;
+};
+
+const writeAtomic0600 = async (targetPath: string, content: string) => {
+  assertIsolatedPath(targetPath);
+  const tmpPath = `${targetPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await writeFile(tmpPath, content, { mode: 0o600 });
+  await chmod(tmpPath, 0o600);
+  await rename(tmpPath, targetPath);
+};
+
+const readConfigJson = async (configPath: string) => {
+  const text = await readFile(configPath, 'utf8');
+  return JSON.parse(text) as {
+    gateway: { host: string; port: number; token?: string; [k: string]: unknown };
+    mcpServers: Record<string, { command: string; args?: string[]; env?: Record<string, string>; token?: string; legacyProtocol?: boolean; disabled?: boolean; [k: string]: unknown }>;
+  };
+};
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const parseSseMessages = (raw: string) => {
+  const messages: unknown[] = [];
+  for (const frame of raw.split(/\r?\n\r?\n/)) {
+    const data = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart())
+      .join('\n')
+      .trim();
+    if (!data) continue;
+    try {
+      messages.push(JSON.parse(data));
+    } catch {
+      messages.push(data);
+    }
+  }
+  return messages;
+};
+
+const parseHttpBody = async (res: Response) => {
+  const contentType = res.headers.get('content-type') ?? '';
+  const text = await res.text();
+  if (!text) return null;
+  if (contentType.includes('text/event-stream')) {
+    const msgs = parseSseMessages(text);
+    return msgs.find((m) => typeof m === 'object' && m !== null && ('result' in m || 'error' in m)) ?? msgs;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+};
+
+// --- Commands ---
+
+const cmdLaunch = async (flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const fresh = Boolean(flags.fresh);
+  const mode: 'seed' | 'fresh' = fresh ? 'fresh' : 'seed';
+  const existingStatePath = statePathFor(runId);
+
+  if (existsSync(existingStatePath)) {
+    const prev = JSON.parse(await readFile(existingStatePath, 'utf8')) as RunState;
+    if (pidAlive(prev.launcherPid) || pidAlive(prev.bunPid)) {
+      die(`Run '${runId}' is already running. Run cleanup --run-id ${runId} first.`, {
+        launcherPid: prev.launcherPid,
+        bunPid: prev.bunPid,
+      });
+    }
+  }
+
+  if (flags.build || !existsSync(LAUNCHER_PATH)) {
+    if (!flags.build) {
+      die(`Dev app not built at ${APP_PATH}. Run 'bun run build' first (or pass --build).`);
+    }
+    const build = spawnSync('bun', ['run', 'build'], { cwd: REPO_ROOT, stdio: 'inherit' });
+    if (build.status !== 0) die('bun run build failed');
+  }
+
+  const launcherStat = await stat(LAUNCHER_PATH);
+  const runDir = join(SCRATCH_BASE, runId);
+  const homeDir = join(runDir, 'home');
+  const appSupportDir = join(homeDir, 'Library/Application Support');
+  const configDir = join(appSupportDir, 'MCP Gateway');
+  const configPath = join(configDir, 'mcp.json');
+  const proofDir = join(PROOF_BASE, runId);
+
+  await rm(runDir, { recursive: true, force: true });
+  await mkdir(appSupportDir, { recursive: true, mode: 0o700 });
+  await mkdir(proofDir, { recursive: true, mode: 0o755 });
+
+  let port = 8765;
+  if (mode === 'seed') {
+    await mkdir(configDir, { recursive: true, mode: 0o700 });
+    await chmod(configDir, 0o700);
+    port = await reserveLoopbackPort();
+    const token = randomBytes(32).toString('hex');
+    const bunBin = Bun.which('bun') ?? process.execPath;
+    const version = await readAppVersion();
+
+    await writeAtomic0600(
+      join(configDir, 'seen-version.json'),
+      `${JSON.stringify({ version }, null, 2)}\n`,
+    );
+    await writeAtomic0600(
+      configPath,
+      `${JSON.stringify(
+        {
+          gateway: {
+            host: '127.0.0.1',
+            port,
+            token,
+            autoStart: false,
+            launchAtLogin: false,
+          },
+          mcpServers: {
+            echo: {
+              command: bunBin,
+              args: [ECHO_SERVER_PATH, '--seed-flag'],
+              env: { VERIFY_TAG: `run-${runId}` },
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  }
+
+  // Ensure ax-bridge is compiled before launching so startup waits are fast.
+  await ensureAxBridge();
+
+  const logPath = join(runDir, 'app.log');
+  const logFd = openSync(logPath, 'w', 0o600);
+  const child = spawn(LAUNCHER_PATH, [], {
+    cwd: dirname(LAUNCHER_PATH),
+    env: { ...process.env, HOME: homeDir },
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+  });
+  closeSync(logFd);
+  child.unref();
+
+  const launcherPid = child.pid;
+  if (!launcherPid) die('Failed to spawn MCP Gateway-dev launcher.');
+  const pgid = launcherPid;
+
+  const abortOnFailure = async (reason: string): Promise<never> => {
+    try {
+      process.kill(-pgid, 'SIGTERM');
+    } catch {}
+    await sleep(300);
+    try {
+      process.kill(-pgid, 'SIGKILL');
+    } catch {}
+    const logText = await readFile(logPath, 'utf8').catch(() => '');
+    die(reason, { logPath, output: logText.slice(0, 1000) });
+  };
+
+  // Wait for mcp.json and bun child process
+  let bunPid: number | null = null;
+  for (let i = 0; i < 60; i++) {
+    if (!pidAlive(launcherPid)) await abortOnFailure('Launcher exited unexpectedly during startup.');
+    bunPid ??= findBunChildPid(pgid);
+    if (bunPid && existsSync(configPath)) break;
+    await sleep(200);
+  }
+  if (!bunPid) await abortOnFailure('Timed out waiting for bun main process in launcher group.');
+  if (!existsSync(configPath)) await abortOnFailure(`Timed out waiting for ${configPath} to be initialized.`);
+
+  if (mode === 'fresh') {
+    const cfg = await readConfigJson(configPath);
+    port = cfg.gateway.port;
+  }
+
+  // Wait for tray item to appear on bunPid
+  let hasTray = false;
+  for (let i = 0; i < 30; i++) {
+    const st = await runAx(['status', String(bunPid)]);
+    if (st.exitCode === 0 && st.parsed.hasTray === true) {
+      hasTray = true;
+      break;
+    }
+    await sleep(250);
+  }
+  if (!hasTray) await abortOnFailure('Timed out waiting for tray icon on isolated MCP Gateway-dev.');
+
+  // Open window via tray if SMAppService / login item caused a background-only start
+  let windowId: number | null = null;
+  const checkWin = await runAx(['window-id', String(bunPid)]);
+  if (typeof checkWin.parsed.windowId === 'number') {
+    windowId = checkWin.parsed.windowId;
+  } else if (!flags.background) {
+    await runAx(['tray-click', String(bunPid), 'Open MCP Gateway']);
+    for (let i = 0; i < 30; i++) {
+      await sleep(200);
+      const w = await runAx(['window-id', String(bunPid)]);
+      if (typeof w.parsed.windowId === 'number') {
+        windowId = w.parsed.windowId;
+        break;
+      }
+    }
+  }
+
+  const state: RunState = {
+    runId,
+    launcherPid,
+    pgid,
+    bunPid,
+    homeDir,
+    configDir,
+    configPath,
+    proofDir,
+    port,
+    appPath: APP_PATH,
+    buildMtimeMs: launcherStat.mtimeMs,
+    gitRev: gitRevision(),
+    mode,
+  };
+  await writeFile(existingStatePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+
+  out({
+    ok: true,
+    runId,
+    mode,
+    launcherPid,
+    bunPid,
+    port,
+    windowId,
+    configPath,
+    proofDir,
+    gitRev: state.gitRev,
+  });
+};
+
+const cmdDoctor = async (flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const state = await loadState(runId);
+  const issues: string[] = [];
+
+  if (!state.homeDir.startsWith(`${SCRATCH_BASE}/`)) {
+    issues.push(`homeDir is not isolated: ${state.homeDir}`);
+  }
+  const launcherAlive = pidAlive(state.launcherPid);
+  const bunAlive = pidAlive(state.bunPid);
+  if (!launcherAlive) issues.push(`launcherPid ${state.launcherPid} is not running`);
+  if (!bunAlive) issues.push(`bunPid ${state.bunPid} is not running`);
+
+  const bunCmd = bunAlive ? processCommandFor(state.bunPid) : null;
+  if (bunCmd && !bunCmd.includes('build/dev-macos-arm64/MCP Gateway-dev.app')) {
+    issues.push(`bunPid ${state.bunPid} does not match dev build: ${bunCmd}`);
+  }
+
+  let configMode: string | null = null;
+  let configPort: number | null = null;
+  let configServers: string[] = [];
+  if (!existsSync(state.configPath)) {
+    issues.push(`Missing config file: ${state.configPath}`);
+  } else {
+    const st = await stat(state.configPath);
+    configMode = (st.mode & 0o777).toString(8).padStart(4, '0');
+    if ((st.mode & 0o777) !== 0o600) {
+      issues.push(`Config file permissions are ${configMode}, expected 0600`);
+    }
+    try {
+      const cfg = await readConfigJson(state.configPath);
+      configPort = cfg.gateway.port;
+      configServers = Object.keys(cfg.mcpServers ?? {});
+    } catch (e) {
+      // Invalid config can be intentional during negative tests; report it clearly without crashing.
+      configPort = state.port;
+      issues.push(`Config JSON parse failed: ${String(e)}`);
+    }
+  }
+
+  const ax = bunAlive ? await runAx(['status', String(state.bunPid)]) : null;
+  const axTrusted = ax?.parsed.axTrusted === true;
+  if (!axTrusted) issues.push('macOS Accessibility permission is not granted (AXIsProcessTrusted=false)');
+  const trayItems = Array.isArray(ax?.parsed.trayItems) ? (ax.parsed.trayItems as string[]) : [];
+  if (bunAlive && trayItems.length === 0) issues.push('Tray menu is unavailable on isolated bunPid');
+
+  const statusHeader = trayItems[0] ?? null;
+  const running = typeof statusHeader === 'string' && statusHeader.startsWith('Gateway running');
+
+  let listenerCheck: { checked: boolean; status?: number; ok: boolean; error?: string } = {
+    checked: false,
+    ok: true,
+  };
+  if (running && configPort) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${configPort}/mcp/__doctor_probe__`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(3_000),
+      });
+      await res.text();
+      listenerCheck = { checked: true, status: res.status, ok: res.status === 401 };
+      if (res.status !== 401) {
+        issues.push(`Expected HTTP 401 from unauthenticated probe on port ${configPort}, got ${res.status}`);
+      }
+    } catch (err) {
+      listenerCheck = { checked: true, ok: false, error: String(err) };
+      issues.push(`Gateway reports running, but port ${configPort} did not answer: ${String(err)}`);
+    }
+  }
+
+  const healthy = issues.length === 0;
+  const payload = {
+    ok: healthy,
+    runId,
+    gitRev: state.gitRev,
+    isolatedHome: state.homeDir,
+    configPath: state.configPath,
+    configMode,
+    port: configPort ?? state.port,
+    servers: configServers,
+    launcherPid: state.launcherPid,
+    bunPid: state.bunPid,
+    axTrusted,
+    screenLocked: ax?.parsed.screenLocked === true,
+    trayStatus: statusHeader,
+    windowId: ax?.parsed.windowId ?? null,
+    windowTitle: ax?.parsed.windowTitle ?? null,
+    listenerCheck,
+    proofDir: state.proofDir,
+    issues,
+  };
+  out(payload);
+  if (!healthy) process.exit(1);
+};
+
+const cmdTray = async (positionals: string[], flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const state = await loadState(runId);
+  const action = positionals[0];
+  if (action === 'list') {
+    const res = await runAx(['tray-list', String(state.bunPid)]);
+    out(res.parsed);
+    if (res.exitCode !== 0) process.exit(res.exitCode);
+    return;
+  }
+  if (action === 'click') {
+    const prefix = positionals[1];
+    if (!prefix) die('Usage: control-mcp-gateway tray click <label-prefix>');
+    const res = await runAx(['tray-click', String(state.bunPid), prefix]);
+    out(res.parsed);
+    if (res.exitCode !== 0) process.exit(res.exitCode);
+    return;
+  }
+  die('Usage: control-mcp-gateway tray <list|click> [label-prefix]');
+};
+
+const cmdMenu = async (positionals: string[], flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const state = await loadState(runId);
+  const action = positionals[0];
+  if (action === 'list') {
+    const menuTitle = positionals[1];
+    const res = await runAx(
+      menuTitle ? ['menu-list', String(state.bunPid), menuTitle] : ['menu-list', String(state.bunPid)],
+    );
+    out(res.parsed);
+    if (res.exitCode !== 0) process.exit(res.exitCode);
+    return;
+  }
+  if (action === 'click') {
+    const menuTitle = positionals[1];
+    const itemPrefix = positionals[2];
+    if (!menuTitle || !itemPrefix) {
+      die('Usage: control-mcp-gateway menu click <menu-title> <item-prefix>');
+    }
+    const res = await runAx(['menu-click', String(state.bunPid), menuTitle, itemPrefix]);
+    out(res.parsed);
+    if (res.exitCode !== 0) process.exit(res.exitCode);
+    return;
+  }
+  die('Usage: control-mcp-gateway menu <list|click> ...');
+};
+
+const cmdScreenshot = async (positionals: string[], flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const state = await loadState(runId);
+  const rawTarget = positionals[0];
+  if (!rawTarget) die('Usage: control-mcp-gateway screenshot <path-or-filename>');
+  const targetPath = rawTarget.startsWith('/') ? rawTarget : join(state.proofDir, rawTarget);
+  await mkdir(dirname(targetPath), { recursive: true });
+
+  const win = await runAx(['window-id', String(state.bunPid)]);
+  if (win.parsed.screenLocked === true) {
+    die('macOS screen is locked (CGSSessionScreenIsLocked=1); unlock the display before capturing screenshots.', {
+      windowId: win.parsed.windowId ?? null,
+    });
+  }
+  const wid = win.parsed.windowId;
+  if (typeof wid !== 'number') {
+    die('No on-screen MCP Gateway window found for isolated bunPid. Open it via `tray click "Open MCP Gateway"`.');
+  }
+  const sc = spawnSync('/usr/sbin/screencapture', ['-l', String(wid), '-x', targetPath], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  if (sc.status !== 0 || !existsSync(targetPath)) {
+    die('screencapture failed', { stderr: sc.stderr, windowId: wid });
+  }
+  const info = await stat(targetPath);
+  if (info.size === 0) die('screencapture produced an empty PNG', { targetPath });
+  out({ ok: true, path: targetPath, bytes: info.size, windowId: wid });
+};
+
+const cmdOcr = async (positionals: string[], flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const rawImage = positionals[0];
+  if (!rawImage) die('Usage: control-mcp-gateway ocr <image-path> [--out <txt-path>]');
+  const imagePath = rawImage.startsWith('/') ? rawImage : join(PROOF_BASE, runId, rawImage);
+  const res = await runAx(['ocr', imagePath]);
+  if (res.exitCode !== 0) {
+    out({
+      ok: false,
+      exitCode: res.exitCode,
+      ...(Object.keys(res.parsed).length > 0 ? res.parsed : { error: 'ax-bridge ocr failed', stderr: res.stderr }),
+    });
+    process.exit(res.exitCode);
+  }
+  const lines = Array.isArray(res.parsed.lines) ? (res.parsed.lines as string[]) : [];
+  const outFlag = strFlag(flags, 'out');
+  if (outFlag) {
+    const outPath = outFlag.startsWith('/') ? outFlag : join(PROOF_BASE, runId, outFlag);
+    await mkdir(dirname(outPath), { recursive: true });
+    await writeFile(outPath, `${lines.join('\n')}\n`, 'utf8');
+    out({ ok: true, imagePath, outPath, lineCount: lines.length, lines });
+    return;
+  }
+  out({ ok: true, imagePath, lineCount: lines.length, lines });
+};
+
+const cmdConfig = async (positionals: string[], flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const state = await loadState(runId);
+  assertIsolatedPath(state.configPath);
+  const action = positionals[0];
+
+  if (action === 'show') {
+    const text = await readFile(state.configPath, 'utf8');
+    const st = await stat(state.configPath);
+    const redact = !flags.unredacted;
+    let display = text;
+    if (redact) {
+      display = text.replace(/("token"\s*:\s*)"[^"]*"/g, '$1"[REDACTED]"');
+    }
+    out({
+      ok: true,
+      configPath: state.configPath,
+      mode: (st.mode & 0o777).toString(8).padStart(4, '0'),
+      bytes: st.size,
+      text: display,
+    });
+    return;
+  }
+
+  if (action === 'write') {
+    const rawJson = strFlag(flags, 'json');
+    const fromFile = strFlag(flags, 'file');
+    let content: string;
+    if (rawJson !== undefined) content = rawJson;
+    else if (fromFile) content = await readFile(fromFile, 'utf8');
+    else die('Usage: control-mcp-gateway config write --json <text> | --file <path>');
+    await writeAtomic0600(state.configPath, content.endsWith('\n') ? content : `${content}\n`);
+    out({ ok: true, configPath: state.configPath, bytes: Buffer.byteLength(content) });
+    return;
+  }
+
+  if (action === 'set-server') {
+    const name = positionals[1];
+    if (!name) die('Usage: control-mcp-gateway config set-server <name> [--legacy] [--custom-token] [--disabled] [--remove]');
+    const cfg = await readConfigJson(state.configPath);
+    if (flags.remove) {
+      delete cfg.mcpServers[name];
+    } else {
+      const bunBin = Bun.which('bun') ?? process.execPath;
+      const existing = cfg.mcpServers[name] ?? {
+        command: bunBin,
+        args: [ECHO_SERVER_PATH, `--server-${name}`],
+        env: { VERIFY_TAG: `server-${name}` },
+      };
+      if (flags.legacy === true) existing.legacyProtocol = true;
+      if (flags['no-legacy'] === true) delete existing.legacyProtocol;
+      if (flags.disabled === true) existing.disabled = true;
+      if (flags.enabled === true) delete existing.disabled;
+      if (flags['custom-token'] === true) existing.token = randomBytes(32).toString('hex');
+      if (flags['global-token'] === true) delete existing.token;
+      cfg.mcpServers[name] = existing;
+    }
+    await writeAtomic0600(state.configPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    out({
+      ok: true,
+      configPath: state.configPath,
+      servers: Object.keys(cfg.mcpServers),
+      hasCustomToken: Boolean(cfg.mcpServers[name]?.token),
+      legacyProtocol: Boolean(cfg.mcpServers[name]?.legacyProtocol),
+      disabled: Boolean(cfg.mcpServers[name]?.disabled),
+    });
+    return;
+  }
+
+  die('Usage: control-mcp-gateway config <show|write|set-server> ...');
+};
+
+const cmdMcp = async (positionals: string[], flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const state = await loadState(runId);
+  const method = positionals[0];
+  const serverName = strFlag(flags, 'server');
+  if (!method || !serverName) {
+    die('Usage: control-mcp-gateway mcp <tools/list|tools/call|ping|raw> --server <name> [--mode modern|legacy] [--no-auth|--token <t>|--use-global-token] [--tool <name>] [--args <json>] [--http-method GET|POST|DELETE] [--origin <url>] [--host-header <h>]');
+  }
+
+  const cfg = await readConfigJson(state.configPath);
+  const port = cfg.gateway.port;
+  const host = cfg.gateway.host;
+  const serverCfg = cfg.mcpServers[serverName];
+  const effectiveToken = flags['no-auth']
+    ? undefined
+    : strFlag(flags, 'token') ??
+      (flags['use-global-token'] ? cfg.gateway.token : serverCfg?.token ?? cfg.gateway.token);
+
+  const url = `http://${host}:${port}/mcp/${serverName}`;
+  const mode = strFlag(flags, 'mode') ?? 'modern';
+  const authHeader: Record<string, string> = effectiveToken
+    ? { Authorization: `Bearer ${effectiveToken}` }
+    : {};
+  const extraHeaders: Record<string, string> = {};
+  const origin = strFlag(flags, 'origin');
+  if (origin) extraHeaders.Origin = origin;
+  const hostHeader = strFlag(flags, 'host-header');
+  if (hostHeader) extraHeaders.Host = hostHeader;
+
+  if (method === 'raw') {
+    const httpMethod = (strFlag(flags, 'http-method') ?? 'GET').toUpperCase();
+    const res = await fetch(url, {
+      method: httpMethod,
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        accept: 'application/json, text/event-stream',
+        ...authHeader,
+        ...extraHeaders,
+      },
+    });
+    const body = await parseHttpBody(res);
+    out({
+      ok: true,
+      url,
+      httpMethod,
+      status: res.status,
+      allow: res.headers.get('allow'),
+      wwwAuthenticate: res.headers.get('www-authenticate'),
+      body,
+    });
+    return;
+  }
+
+  const toolName = strFlag(flags, 'tool') ?? 'echo';
+  const toolArgsRaw = strFlag(flags, 'args');
+  const toolArgs = toolArgsRaw ? (JSON.parse(toolArgsRaw) as Record<string, unknown>) : { text: 'hello-verify' };
+
+  const requestParams = (includeModernMeta: boolean): Record<string, unknown> => {
+    const base: Record<string, unknown> =
+      method === 'tools/call' ? { name: toolName, arguments: toolArgs } : {};
+    if (includeModernMeta) {
+      base._meta = {
+        'io.modelcontextprotocol/protocolVersion': MODERN_VERSION,
+        'io.modelcontextprotocol/clientInfo': { name: 'verify-mcp-gateway', version: '1.0.0' },
+        'io.modelcontextprotocol/clientCapabilities': {},
+      };
+    }
+    return base;
+  };
+
+  if (mode === 'modern') {
+    const body = {
+      jsonrpc: '2.0',
+      id: 1,
+      method,
+      params: requestParams(true),
+    };
+    const res = await fetch(url, {
+      method: 'POST',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': MODERN_VERSION,
+        'mcp-method': method,
+        ...(method === 'tools/call' ? { 'mcp-name': toolName } : {}),
+        ...authHeader,
+        ...extraHeaders,
+      },
+      body: JSON.stringify(body),
+    });
+    const payload = await parseHttpBody(res);
+    out({
+      ok: res.status === 200,
+      mode: 'modern',
+      url,
+      method,
+      status: res.status,
+      wwwAuthenticate: res.headers.get('www-authenticate'),
+      payload,
+    });
+    return;
+  }
+
+  if (mode === 'legacy') {
+    const initRes = await fetch(url, {
+      method: 'POST',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...authHeader,
+        ...extraHeaders,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: LEGACY_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'verify-mcp-gateway', version: '1.0.0' },
+        },
+      }),
+    });
+    const sessionId = initRes.headers.get('mcp-session-id');
+    const initPayload = await parseHttpBody(initRes);
+    if (initRes.status !== 200 || !sessionId) {
+      out({
+        ok: false,
+        mode: 'legacy',
+        step: 'initialize',
+        status: initRes.status,
+        sessionId,
+        payload: initPayload,
+      });
+      return;
+    }
+
+    const sessionHeaders = {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'mcp-session-id': sessionId,
+      'mcp-protocol-version': LEGACY_VERSION,
+      ...authHeader,
+      ...extraHeaders,
+    };
+
+    const notifyRes = await fetch(url, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+      headers: sessionHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    await notifyRes.text();
+
+    const callRes = await fetch(url, {
+      method: 'POST',
+      signal: AbortSignal.timeout(15_000),
+      headers: sessionHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method,
+        params: requestParams(false),
+      }),
+    });
+    const callPayload = await parseHttpBody(callRes);
+
+    const deleteRes = await fetch(url, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': LEGACY_VERSION,
+        ...authHeader,
+        ...extraHeaders,
+      },
+    });
+    await deleteRes.text();
+
+    out({
+      ok: callRes.status === 200,
+      mode: 'legacy',
+      url,
+      method,
+      initializeStatus: initRes.status,
+      sessionIdPresent: Boolean(sessionId),
+      notifyStatus: notifyRes.status,
+      callStatus: callRes.status,
+      deleteStatus: deleteRes.status,
+      payload: callPayload,
+    });
+    return;
+  }
+
+  die(`Unsupported --mode '${mode}'. Use 'modern' or 'legacy'.`);
+};
+
+const cmdCleanup = async (flags: Record<string, string | boolean>) => {
+  const runId = runIdFromFlags(flags);
+  const runDir = join(SCRATCH_BASE, runId);
+  const statePath = statePathFor(runId);
+  const proofDir = join(PROOF_BASE, runId);
+
+  let stoppedPids: number[] = [];
+  if (existsSync(statePath)) {
+    const state = JSON.parse(await readFile(statePath, 'utf8')) as RunState;
+    const targets = [state.launcherPid, state.bunPid];
+    try {
+      process.kill(-state.pgid, 'SIGTERM');
+    } catch {}
+    for (let i = 0; i < 25; i++) {
+      if (!pidAlive(state.launcherPid) && !pidAlive(state.bunPid)) break;
+      await sleep(200);
+    }
+    if (pidAlive(state.launcherPid) || pidAlive(state.bunPid)) {
+      try {
+        process.kill(-state.pgid, 'SIGKILL');
+      } catch {}
+      await sleep(200);
+    }
+    stoppedPids = targets.filter((p) => !pidAlive(p));
+    if (pidAlive(state.launcherPid) || pidAlive(state.bunPid)) {
+      die('Failed to stop verification processes cleanly', {
+        launcherAlive: pidAlive(state.launcherPid),
+        bunAlive: pidAlive(state.bunPid),
+      });
+    }
+  }
+
+  if (existsSync(runDir)) {
+    assertIsolatedPath(runDir);
+    await rm(runDir, { recursive: true, force: true });
+  }
+
+  out({
+    ok: true,
+    runId,
+    stoppedPids,
+    scratchRemoved: !existsSync(runDir),
+    proofDir,
+    proofPreserved: existsSync(proofDir),
+  });
+};
+
+const main = async () => {
+  const [command, ...rest] = process.argv.slice(2);
+  const { positionals, flags } = parseFlags(rest);
+  switch (command) {
+    case 'launch':
+      return cmdLaunch(flags);
+    case 'doctor':
+      return cmdDoctor(flags);
+    case 'tray':
+      return cmdTray(positionals, flags);
+    case 'menu':
+      return cmdMenu(positionals, flags);
+    case 'screenshot':
+      return cmdScreenshot(positionals, flags);
+    case 'ocr':
+      return cmdOcr(positionals, flags);
+    case 'config':
+      return cmdConfig(positionals, flags);
+    case 'mcp':
+      return cmdMcp(positionals, flags);
+    case 'cleanup':
+      return cmdCleanup(flags);
+    default:
+      die(
+        'Usage: control-mcp-gateway <launch|doctor|tray|menu|screenshot|ocr|config|mcp|cleanup> [args] [--run-id <id>]',
+      );
+  }
+};
+
+await main();
