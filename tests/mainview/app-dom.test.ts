@@ -117,10 +117,7 @@ describe('RawConfig CodeMirror 6 DOM integration (AttachCodeMirror)', () => {
     await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
-    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
-    await view.findByText(t('raw.title'));
-
-    fireEvent.click(must(view.container.querySelector('button.raw-heading'), 'raw-heading'));
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.config') }));
     await waitFor(() => {
       expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
     });
@@ -231,10 +228,7 @@ describe('RawConfig CodeMirror 6 DOM integration (AttachCodeMirror)', () => {
     await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
-    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
-    await view.findByText(t('raw.title'));
-
-    fireEvent.click(must(view.container.querySelector('button.raw-heading'), 'raw-heading'));
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.config') }));
     await waitFor(() => {
       expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
     });
@@ -307,9 +301,8 @@ describe('RawConfig CodeMirror 6 DOM integration (AttachCodeMirror)', () => {
     await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
-    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
-    await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
-    fireEvent.click(must(view.container.querySelector('button.raw-heading'), 'raw-heading'));
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.config') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
     await waitFor(() => {
       expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
     });
@@ -387,12 +380,13 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     expect(view.container.querySelector('main')?.getAttribute('data-tab')).toBe('overview');
     expect(document.documentElement.lang).toBe('en-US');
 
-    // Clicking Raw Configuration on ConfigBlockerBar switches to Settings and expands RawConfig.
+    // Clicking Raw Configuration on ConfigBlockerBar switches to the Config tab.
     fireEvent.click(view.getByRole('button', { name: t('raw.title') }));
-    await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
-    expect(view.container.querySelector('main')?.getAttribute('data-tab')).toBe('settings');
-    const rawHeadingBtn = view.container.querySelector('button.raw-heading');
-    expect(rawHeadingBtn?.getAttribute('aria-expanded')).toBe('true');
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
+    expect(view.container.querySelector('main')?.getAttribute('data-tab')).toBe('config');
+    await waitFor(() => {
+      expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
+    });
 
     // Navigate via sidebar buttons to Logs and back to Overview.
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
@@ -541,10 +535,8 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
-    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
-    await view.findByText(t('raw.title'));
-
-    fireEvent.click(must(view.container.querySelector('button.raw-heading'), 'raw-heading'));
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.config') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
     await waitFor(() => {
       expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
     });
@@ -553,7 +545,13 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
       changes: { from: 0, to: cmView.state.doc.length, insert: validDraft },
     });
 
+    // Wait for the draft to reach the model (Config nav shows the unsaved dot) before switching tabs.
+    await waitFor(() => {
+      expect(view.container.querySelector('nav .bg-mac-orange') !== null).toBe(true);
+    });
+
     // Wait for Settings switches to render from the valid unsaved draft
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
     const autoStartSwitch = (await view.findByRole('switch', {
       name: new RegExp(t('settings.autoStart')),
     })) as HTMLButtonElement;
@@ -637,9 +635,8 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
 
     // Edit raw config so doc becomes dirty
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
-    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
-    await view.findByText(t('raw.title'));
-    fireEvent.click(must(view.container.querySelector('button.raw-heading'), 'raw-heading'));
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.config') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
     await waitFor(() => {
       expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
     });
@@ -757,6 +754,14 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     const nav = plainView.getByRole('navigation', { name: t('shell.mainNavigation') });
     fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
     await plainView.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+    expect(
+      plainView.container.querySelector('#settings-appearance')?.getAttribute('aria-describedby'),
+    ).toBe('settings-appearance-help');
+    expect(
+      plainView.container.querySelector('#settings-language')?.getAttribute('aria-describedby'),
+    ).toBe('settings-language-help');
+    fireEvent.click(plainView.getByRole('tab', { name: t('settings.section.networkSecurity') }));
+    await flushDom();
     assertValidLabelsAndDescribedBy(plainView.container);
     expect(
       plainView.container.querySelector('#settings-port')?.getAttribute('aria-describedby'),
@@ -764,12 +769,6 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     expect(
       plainView.container.querySelector('#settings-address')?.getAttribute('aria-describedby'),
     ).toBe('settings-address-help');
-    expect(
-      plainView.container.querySelector('#settings-appearance')?.getAttribute('aria-describedby'),
-    ).toBe('settings-appearance-help');
-    expect(
-      plainView.container.querySelector('#settings-language')?.getAttribute('aria-describedby'),
-    ).toBe('settings-language-help');
 
     // ServerEditorView in stdio mode
     fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.overview') }));
@@ -806,6 +805,8 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     const kcNav = kcView.getByRole('navigation', { name: t('shell.mainNavigation') });
     fireEvent.click(within(kcNav).getByRole('button', { name: t('shell.tab.settings') }));
     await kcView.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+    fireEvent.click(kcView.getByRole('tab', { name: t('settings.section.networkSecurity') }));
+    await flushDom();
     expect(kcView.container.querySelector('label[for="settings-token"]') === null).toBe(true);
     assertValidLabelsAndDescribedBy(kcView.container);
 
@@ -1018,10 +1019,9 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
       await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
 
       mockBundle.emitMenuCommand('tab:raw-config');
+      await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
       await waitFor(() => {
-        expect(
-          view.container.querySelector('button.raw-heading')?.getAttribute('aria-expanded'),
-        ).toBe('true');
+        expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
       });
 
       mockBundle.emitMenuCommand('tab:overview');
@@ -1320,7 +1320,7 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
     });
   });
 
-  test('wires OverviewView and SettingsView child emits (toggle/delete/copy-error/key-reminder/start-stop/retryLogin/token-visibility/appearance/language/advanced)', async () => {
+  test('wires OverviewView and SettingsView child emits (toggle/delete/copy-error/key-reminder/start-stop/retryLogin/token-visibility/appearance/language/file-actions)', async () => {
     let stopCalls = 0;
     const initialText = makeConfigText(
       { bear: { command: '/usr/bin/bear' } },
@@ -1370,10 +1370,22 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
     const view = await mountApp(mockBundle.client);
     await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
-    // Overview: Stop gateway
+    // Overview: Stop server action while running -> saveConfig
+    const stopServerButton = view.getByRole('button', { name: t('overview.stop') });
+    fireEvent.click(stopServerButton);
+    await waitFor(() => {
+      expect(mockBundle.calls.saveConfig).toHaveLength(1);
+    });
+
+    // Overview: Stop gateway -> server Start button becomes disabled
     fireEvent.click(view.getByRole('button', { name: t('common.stopGateway') }));
     await waitFor(() => {
       expect(stopCalls).toBe(1);
+      const startServerButton = view.getByRole('button', {
+        name: t('overview.start'),
+      }) as HTMLButtonElement;
+      expect(startServerButton.disabled).toBe(true);
+      expect(startServerButton.title).toBe(t('overview.testStartGateway'));
     });
 
     // Overview: Dismiss key reminder
@@ -1394,13 +1406,6 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
       expect(view.queryByRole('alert') === null).toBe(true);
     });
 
-    // Overview: Toggle server switch -> saveConfig
-    const serverSwitch = view.getByRole('switch', { name: t('overview.stop') });
-    fireEvent.click(serverSwitch);
-    await waitFor(() => {
-      expect(mockBundle.calls.saveConfig).toHaveLength(1);
-    });
-
     // Overview: Delete server -> confirmDeleteServer -> saveConfig
     fireEvent.click(view.getByRole('button', { name: t('overview.delete', { name: 'bear' }) }));
     await waitFor(() => {
@@ -1419,7 +1424,9 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
       expect(mockBundle.calls.saveConfig).toHaveLength(3);
     });
 
-    // Settings: Show/Hide token toggle
+    // Settings: Show/Hide token toggle in the Network & Security section
+    fireEvent.click(view.getByRole('tab', { name: t('settings.section.networkSecurity') }));
+    await flushDom();
     const tokenInput = must(
       view.container.querySelector('#settings-token') as HTMLInputElement | null,
       '#settings-token',
@@ -1432,24 +1439,28 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
       ).toBe('text');
     });
 
-    // Settings: Reveal config, Open in External Editor, Open Key Migration
-    const settingsSection = must(
-      view.container.querySelector('main fieldset > section') as HTMLElement | null,
-      'settings section',
+    // Config: Reveal config and open in external editor
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.config') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
+    const rawSection = must(
+      view.container.querySelector('main fieldset > section.raw-panel') as HTMLElement | null,
+      'raw config section',
     );
-    fireEvent.click(within(settingsSection).getByRole('button', { name: t('raw.showInFinder') }));
+    fireEvent.click(within(rawSection).getByRole('button', { name: t('raw.showInFinder') }));
     await waitFor(() => {
       expect(mockBundle.calls.revealConfig).toBe(1);
     });
 
-    fireEvent.click(
-      within(settingsSection).getByRole('button', { name: 'Open in External Editor' }),
-    );
+    fireEvent.click(within(rawSection).getByRole('button', { name: t('raw.openInEditor') }));
     await waitFor(() => {
       expect(mockBundle.calls.openConfigInEditor).toBe(1);
     });
 
-    // Settings: Appearance and Language selects (verifies live German translation too)
+    // Back to Settings: Appearance and Language selects (verifies live German translation too)
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+    fireEvent.click(view.getByRole('tab', { name: t('settings.section.preferences') }));
+    await flushDom();
     const appearanceSelect = must(
       view.container.querySelector('#settings-appearance') as HTMLSelectElement | null,
       '#settings-appearance',
@@ -1471,7 +1482,206 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
 
     // hasMovableKeys button opens KeyMigration modal (now localized in de_DE)
     const tDe = translator('de_DE');
-    fireEvent.click(within(settingsSection).getByRole('button', { name: tDe('keys.title') }));
+    fireEvent.click(view.getByRole('tab', { name: tDe('settings.section.networkSecurity') }));
+    await flushDom();
+    fireEvent.click(view.getByRole('button', { name: tDe('keys.title') }));
     await view.findByRole('dialog', { name: tDe('keys.title') });
+  });
+
+  test('tracks Config dirty dot and Overview tooltip lock across tabs and clears cleanly on Save, Reset, and confirmed gateway:reload', async () => {
+    const initialText = makeConfigText({ bear: { command: '/usr/bin/bear' } }, { port: 8787 });
+    const mockBundle = createMockAppClient(
+      makeSnapshot({
+        gateway: { running: false, configText: initialText, revision: DEFAULT_REVISION },
+      }),
+    );
+
+    const view = await mountApp(mockBundle.client);
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+    const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
+    // Clean start: no amber dot and exact accessible name on Config button.
+    expect(nav.querySelector('.bg-mac-orange')).toBeNull();
+    expect(nav.querySelector('.sr-only')).toBeNull();
+    const cleanConfigTab = within(nav).getByRole('button', { name: t('shell.tab.config') });
+    expect(cleanConfigTab.textContent).toBe(t('shell.tab.config'));
+
+    // Edit in Config -> .bg-mac-orange + .sr-only unsavedChanges appear.
+    fireEvent.click(cleanConfigTab);
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
+    await waitFor(() => {
+      expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
+    });
+
+    const editedText = makeConfigText({ bear: { command: '/usr/bin/bear' } }, { port: 8899 });
+    const cm1 = getCodeMirrorView(view.container);
+    cm1.dispatch({ changes: { from: 0, to: cm1.state.doc.length, insert: editedText } });
+
+    await waitFor(() => {
+      expect(nav.querySelector('.bg-mac-orange') !== null).toBe(true);
+      expect(nav.querySelector('.sr-only')?.textContent).toBe(t('shell.unsavedChanges'));
+    });
+
+    // Switch to Overview -> dot stays visible and Start gateway wrapper carries toggle.saveFirst tooltip.
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.overview') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+    expect(nav.querySelector('.bg-mac-orange') !== null).toBe(true);
+    expect(nav.querySelector('.sr-only')?.textContent).toBe(t('shell.unsavedChanges'));
+    const startBtn = view.getByRole('button', {
+      name: t('common.startGateway'),
+    }) as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(true);
+    expect(startBtn.parentElement?.getAttribute('title')).toBe(t('toggle.saveFirst'));
+
+    // Return to Config, wait for debounced validation, and Save -> clears amber dot & sr-only.
+    fireEvent.click(within(nav).getByRole('button', { name: new RegExp(t('shell.tab.config')) }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
+    const saveBtn = (await view.findByRole('button', {
+      name: t('raw.save', { filename: 'mcp.json' }),
+    })) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(saveBtn.disabled).toBe(false);
+    });
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      expect(nav.querySelector('.bg-mac-orange') === null).toBe(true);
+      expect(nav.querySelector('.sr-only') === null).toBe(true);
+    });
+
+    // Edit again and Reset + confirmDiscard -> clears amber dot & sr-only.
+    const cm2 = getCodeMirrorView(view.container);
+    cm2.dispatch({
+      changes: {
+        from: 0,
+        to: cm2.state.doc.length,
+        insert: makeConfigText({ bear: { command: '/usr/bin/bear' } }, { port: 8900 }),
+      },
+    });
+    await waitFor(() => {
+      expect(nav.querySelector('.bg-mac-orange') !== null).toBe(true);
+    });
+    fireEvent.click(view.getByRole('button', { name: t('raw.reset') }));
+    await waitFor(() => {
+      expect(nav.querySelector('.bg-mac-orange') === null).toBe(true);
+      expect(nav.querySelector('.sr-only') === null).toBe(true);
+    });
+
+    // Edit again and emit gateway:reload with confirmDiscard -> clears amber dot & sr-only.
+    const cm3 = getCodeMirrorView(view.container);
+    cm3.dispatch({
+      changes: {
+        from: 0,
+        to: cm3.state.doc.length,
+        insert: makeConfigText({ bear: { command: '/usr/bin/bear' } }, { port: 8901 }),
+      },
+    });
+    await waitFor(() => {
+      expect(nav.querySelector('.bg-mac-orange') !== null).toBe(true);
+    });
+    mockBundle.emitMenuCommand('gateway:reload');
+    await waitFor(() => {
+      expect(nav.querySelector('.bg-mac-orange') === null).toBe(true);
+      expect(nav.querySelector('.sr-only') === null).toBe(true);
+    });
+  });
+
+  test('renders saveConfig error and operationalError alerts inside section.raw-panel on Config tab and preserves dismissal across tabs', async () => {
+    const initialText = makeConfigText({ bear: { command: '/usr/bin/bear' } }, { port: 8787 });
+    const mockBundle = createMockAppClient(
+      makeSnapshot({ gateway: { configText: initialText, revision: DEFAULT_REVISION } }),
+      {
+        saveConfig: async (params) => {
+          mockBundle.calls.saveConfig.push(params);
+          return {
+            ok: false,
+            error: { code: 'StaleRevision', message: 'Revision changed on disk' },
+          };
+        },
+      },
+    );
+
+    const view = await mountApp(mockBundle.client);
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+    const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.config') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
+    await waitFor(() => {
+      expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
+    });
+
+    const cmView = getCodeMirrorView(view.container);
+    cmView.dispatch({
+      changes: {
+        from: 0,
+        to: cmView.state.doc.length,
+        insert: makeConfigText({ bear: { command: '/usr/bin/bear' } }, { port: 9123 }),
+      },
+    });
+
+    const saveBtn = view.getByRole('button', {
+      name: t('raw.save', { filename: 'mcp.json' }),
+    }) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(saveBtn.disabled).toBe(false);
+    });
+    fireEvent.click(saveBtn);
+
+    const rawSection = must(
+      view.container.querySelector('section.raw-panel') as HTMLElement | null,
+      'section.raw-panel',
+    );
+    await waitFor(() => {
+      const alert = within(rawSection).getByRole('alert');
+      expect(alert.textContent).toBe(
+        t('operations.saveFailed', { error: 'StaleRevision: Revision changed on disk' }),
+      );
+    });
+
+    fireEvent.click(
+      within(within(rawSection).getByRole('alert')).getByRole('button', {
+        name: t('common.dismissError'),
+      }),
+    );
+    await waitFor(() => {
+      expect(within(rawSection).queryByRole('alert') === null).toBe(true);
+    });
+
+    // Push operationalError snapshot while on Config tab -> renders inside section.raw-panel, dismisses and stays hidden across Settings & Overview.
+    mockBundle.emitSnapshot(
+      makeSnapshot({
+        gateway: {
+          configText: initialText,
+          revision: DEFAULT_REVISION,
+          operationalError: {
+            occurrenceId: 'op-cfg-1',
+            code: 'ListenerFailure',
+            message: 'Port 8787 already in use',
+          },
+        },
+      }),
+    );
+
+    await waitFor(() => {
+      const opAlert = within(rawSection).getByRole('alert');
+      expect(opAlert.textContent).toContain('Port 8787 already in use');
+    });
+
+    fireEvent.click(
+      within(within(rawSection).getByRole('alert')).getByRole('button', {
+        name: t('common.dismissError'),
+      }),
+    );
+    await waitFor(() => {
+      expect(within(rawSection).queryByRole('alert') === null).toBe(true);
+    });
+
+    fireEvent.click(within(nav).getByRole('button', { name: new RegExp(t('shell.tab.settings')) }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+    expect(view.queryByRole('alert')).toBeNull();
+
+    fireEvent.click(within(nav).getByRole('button', { name: new RegExp(t('shell.tab.overview')) }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+    expect(view.queryByRole('alert')).toBeNull();
   });
 });

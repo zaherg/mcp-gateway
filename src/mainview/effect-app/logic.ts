@@ -36,7 +36,6 @@ export const initialAppModel = (
   editorError: null,
   keyMigrationStatus: 'idle',
   showToken: false,
-  rawOpen: false,
   whatsNewClosed: false,
   updatesRequested: false,
   tab: 'overview',

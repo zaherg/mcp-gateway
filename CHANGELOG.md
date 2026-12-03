@@ -7,7 +7,66 @@ Release dates are the dates each section was stamped for release.
 
 ## [Unreleased]
 
-Changes after `1.0.1`.
+Changes after `1.1.0`.
+
+## [1.1.0] - 2026-12-03
+
+### Added
+
+- Test a server's connection from its card
+- Keep the Mac awake while the gateway runs
+- Move gateway keys to the macOS Keychain
+- Rename Keychain services and the signed development app
+- Store the initial gateway key in Keychain on fresh signed installs
+- Polish UI/UX, add manual appearance setting, and remove server restart
+- Restore sidebar social links, show app version, and tidy core helpers
+- Refine tray status dots, button states, and view shortcuts
+- Add Config tab, polish sidebar and settings, and use Play/Stop server actions
+
+### Changed
+
+- Update libraries
+- Update changelog
+- Add the pause note
+- Update libraries
+- Update libraries
+- Complete audit remediation plans 047-053 (security, direct SDK transports, native macOS UX)
+- Remove inferrable TypeScript type annotations
+- PR-1 pin Effect UI snapshot deps and verify build gate
+- PR-2 build pure log buffer, Effect UI LogsView, and Story/Scene/Play tests
+- PR-3 mount Effect UI LogsView inside React Logs adapter
+- PR-4 wire dev-only Effect UI DevTools and write SPIKE-REPORT.md
+- Record live macOS Electrobun verification in SPIKE-REPORT.md
+- Migrate Settings view to Effect UI and @effect/ui-kit Switch
+- Record live Settings and Logs inspection findings
+- Migrate Overview view to Effect UI and @effect/ui-kit Switch
+- Record live Overview CRUD and 3-tab handoff inspection
+- Remove React and migrate full renderer to Effect UI
+- Update changelog
+- Update gitignore
+- Simplify codebase and reduce size by 25% without losing functionality
+- Remove remote HTTP upstream MCP servers and keep stdio only
+- Replace nested ternaries with early returns and if statements
+- Remove external server import and simplify raw config actions
+- Prepare for 1.0.1
+- Adding verification skill
+
+### Fixed
+
+- Name the Dev app in its labels and clarify first-run Keychain failures
+- Apply review fixes for discovery, shutdown, Stop and validation
+- Refuse queued controller work at dequeue after Stop
+- Clean up helpers left by a backend that exits by itself
+- Keep one server's stuck cleanup from blocking other changes
+- Report a written configuration as saved when applying it fails
+- Keep an enabled server's pending cleanup off unrelated saves
+- Redact bearer token fields with Schema.Redacted
+- Defer window reveal until snapshot ready and match native background
+- Remediate Effect UI migration audit findings
+- Use native window drag, block prod context menu, and refine logs toolbar
+- Resolve nested app bundle inside Electrobun staging dir
+- Address review findings from simplification refactor
+- Preserve env placeholders on disk edits, guard concurrent quit checks, and handle CRLF changelogs
 
 ## [1.0.1] - 2026-11-29
 
@@ -328,7 +387,8 @@ The first release.
 - In-memory logs, launch at login, and an optional gateway start when the app opens.
 - Experimental Linux and Windows packaging.
 
-[Unreleased]: https://github.com/zaherg/mcp-gateway/compare/1.0.1...HEAD
+[Unreleased]: https://github.com/zaherg/mcp-gateway/compare/1.1.0...HEAD
+[1.1.0]: https://github.com/zaherg/mcp-gateway/compare/1.0.1...1.1.0
 [1.0.1]: https://github.com/zaherg/mcp-gateway/compare/1.0.0...1.0.1
 [1.0.0]: https://github.com/zaherg/mcp-gateway/compare/0.9.0...1.0.0
 [0.9.0]: https://github.com/zaherg/mcp-gateway/compare/0.8.3...0.9.0

@@ -209,7 +209,7 @@ describe('OverviewView Story tests', () => {
       .expectNone();
   });
 
-  it('enforces configurationLocked, dirty, hasConfigError, revision, and hasConfig guards and emits events', () => {
+  it('enforces configurationLocked, stopped, dirty, hasConfigError, revision, and hasConfig guards and emits events', () => {
     const lockedStory = Story.start(OverviewView, {
       ...defaultProps,
       configurationLocked: true,
@@ -229,6 +229,10 @@ describe('OverviewView Story tests', () => {
       .expectNone()
       .send(OverviewMessage.ClickedTestServer({ name: 'bear' }))
       .expectNone();
+
+    const stoppedStory = Story.start(OverviewView, { ...defaultProps, running: false });
+    stoppedStory.send(OverviewMessage.ToggledServer({ name: 'bear', enabled: true })).expectNone();
+    assert.deepStrictEqual(stoppedStory.current.emitted, []);
 
     const dirtyStory = Story.start(OverviewView, { ...defaultProps, dirty: true });
     dirtyStory

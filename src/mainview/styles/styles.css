@@ -171,7 +171,7 @@ pre {
   background: var(--led-off);
 }
 .led.on {
-  background: var(--mac-accent);
+  background: var(--mac-green);
 }
 .led.error {
   background: var(--mac-red);
@@ -192,9 +192,8 @@ pre {
 .raw-code-editor {
   width: 100%;
   min-width: 0;
-  height: 350px;
-  min-height: 350px;
-  resize: vertical;
+  flex: 1 1 0%;
+  min-height: 260px;
   overflow: hidden;
   contain: inline-size;
   background: var(--mac-field);

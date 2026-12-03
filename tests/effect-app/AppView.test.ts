@@ -15,6 +15,7 @@ import {
   SyncSideEffect,
   UpdateOpActionSchema,
 } from '@mcp-gateway/mainview/effect-app/AppView';
+import { computeDerivedState } from '@mcp-gateway/mainview/effect-app/logic';
 import {
   type AppSnapshotRedacted,
   toRedactedSnapshot,
@@ -589,10 +590,9 @@ describe('AppView Story tests', () => {
     assert.strictEqual(story.model.doc?.revision, 'rev-1');
     assert.isFalse(story.model.doc?.dirty);
 
-    // Menu command tab:raw-config switches to settings and opens raw panel
+    // Menu command tab:raw-config switches to the Config tab
     story.send(AppMessage.MenuCommandReceived({ command: 'tab:raw-config' }));
-    assert.strictEqual(story.model.tab, 'settings');
-    assert.isTrue(story.model.rawOpen);
+    assert.strictEqual(story.model.tab, 'config');
     assert.deepStrictEqual(pendingByName(story, 'mcp-gateway/app/SyncSideEffect')[0]?.args, {
       unsavedDirty: null,
       langTag: null,
@@ -1000,14 +1000,11 @@ describe('AppView Story tests', () => {
     });
     story.resolve(SyncSideEffect, Component.noop);
 
-    // OpenedRawConfigFromBlocker, ToggledRawOpen, ToggledShowToken
+    // OpenedRawConfigFromBlocker and ToggledShowToken
     story.send(AppMessage.OpenedRawConfigFromBlocker());
-    assert.strictEqual(story.model.tab, 'settings');
-    assert.isTrue(story.model.rawOpen);
+    assert.strictEqual(story.model.tab, 'config');
     story.resolve(SyncSideEffect, Component.noop);
 
-    story.send(AppMessage.ToggledRawOpen({ open: false }));
-    assert.isFalse(story.model.rawOpen);
     story.send(AppMessage.ToggledShowToken({ show: true }));
     assert.isTrue(story.model.showToken);
 
@@ -1581,5 +1578,113 @@ describe('AppView Story tests', () => {
       }),
     );
     assert.isFalse(story.model.busy);
+  });
+
+  it('handles all 4 menu tab commands, OpenedRawConfigFromBlocker from every non-config tab, and SaveConfig/operationalError dismissal on config', () => {
+    const story = startLoadedStory(makeSnapshot({ revision: 'rev-1' }));
+
+    // 1. All 4 menu tab commands update model.tab and emit SyncSideEffect with scrollTop: true
+    const menuTabCases = [
+      { command: 'tab:settings', expectedTab: 'settings' },
+      { command: 'tab:raw-config', expectedTab: 'config' },
+      { command: 'tab:logs', expectedTab: 'logs' },
+      { command: 'tab:overview', expectedTab: 'overview' },
+    ] as const;
+
+    for (const { command, expectedTab } of menuTabCases) {
+      story.send(AppMessage.MenuCommandReceived({ command }));
+      assert.strictEqual(story.model.tab, expectedTab);
+      assert.deepStrictEqual(pendingByName(story, 'mcp-gateway/app/SyncSideEffect')[0]?.args, {
+        unsavedDirty: null,
+        langTag: null,
+        appearance: null,
+        scrollTop: true,
+        dismissWhatsNew: false,
+      });
+      story.resolve(SyncSideEffect, Component.noop);
+    }
+
+    // 2. OpenedRawConfigFromBlocker from every non-config tab (overview, settings, logs) -> 'config'
+    for (const startTab of ['overview', 'settings', 'logs'] as const) {
+      if (story.model.tab !== startTab) {
+        story.send(AppMessage.SelectedTab({ tab: startTab }));
+        story.resolve(SyncSideEffect, Component.noop);
+      }
+      assert.strictEqual(story.model.tab, startTab);
+      story.send(AppMessage.OpenedRawConfigFromBlocker());
+      assert.strictEqual(story.model.tab, 'config');
+      assert.deepStrictEqual(pendingByName(story, 'mcp-gateway/app/SyncSideEffect')[0]?.args, {
+        unsavedDirty: null,
+        langTag: null,
+        appearance: null,
+        scrollTop: true,
+        dismissWhatsNew: false,
+      });
+      story.resolve(SyncSideEffect, Component.noop);
+    }
+
+    // 3. On config: SaveConfig failure populates model.error, DismissedError clears it,
+    //    and DismissedOperationalError keeps operationalError suppressed across config -> overview -> settings.
+    story.send(
+      AppMessage.ChangedDoc({
+        doc: { text: Redacted.make('{"gateway":{"port":9090}}'), revision: 'rev-1', dirty: true },
+      }),
+    );
+    story.resolve(SyncSideEffect, Component.noop);
+
+    story.send(AppMessage.RequestedSaveRawConfig());
+    assert.isTrue(story.model.busy);
+    story.resolve(
+      RunGatewayOperation,
+      AppMessage.GatewayOpFinished({
+        saved: true,
+        draft: true,
+        startedEditSeq: story.model.editSequence,
+        submittedText: story.model.doc?.text ?? null,
+        snapshot: null,
+        closeEditorOnSuccess: false,
+        keyMigrationOp: false,
+        error: { kind: 'rpc', message: 'Revision conflict' },
+      }),
+    );
+    assert.isFalse(story.model.busy);
+    assert.strictEqual(
+      story.model.error,
+      t('operations.saveFailed', { error: 'Revision conflict' }),
+    );
+
+    story.send(AppMessage.DismissedError());
+    assert.isNull(story.model.error);
+
+    story.send(
+      AppMessage.SnapshotReceived({
+        snapshot: makeSnapshot({
+          revision: 'rev-2',
+          operationalError: {
+            occurrenceId: 'op-config-1',
+            code: 'ListenerFailure',
+            message: 'Bind failed',
+          },
+        }),
+      }),
+    );
+    assert.strictEqual(
+      computeDerivedState(story.model, '').operationalError?.occurrenceId,
+      'op-config-1',
+    );
+
+    story.send(AppMessage.DismissedOperationalError());
+    assert.strictEqual(story.model.dismissedOpErrorId, 'op-config-1');
+    assert.isNull(computeDerivedState(story.model, '').operationalError);
+
+    story.send(AppMessage.SelectedTab({ tab: 'overview' }));
+    story.resolve(SyncSideEffect, Component.noop);
+    assert.strictEqual(story.model.dismissedOpErrorId, 'op-config-1');
+    assert.isNull(computeDerivedState(story.model, '').operationalError);
+
+    story.send(AppMessage.SelectedTab({ tab: 'settings' }));
+    story.resolve(SyncSideEffect, Component.noop);
+    assert.strictEqual(story.model.dismissedOpErrorId, 'op-config-1');
+    assert.isNull(computeDerivedState(story.model, '').operationalError);
   });
 });

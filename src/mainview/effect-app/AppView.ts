@@ -154,7 +154,6 @@ export const AppMessage = UiSchema.TaggedEnum({
   DeleteServerConfirmed: { name: S.String, confirmed: S.Boolean },
   SelectedTab: { tab: TabSchema },
   OpenedRawConfigFromBlocker: {},
-  ToggledRawOpen: { open: S.Boolean },
   ToggledShowToken: { show: S.Boolean },
   ChangedDoc: { doc: DocumentSchema },
   ReloadedFromDisk: {},
@@ -559,13 +558,11 @@ const subFrom = <A, R>(
   toMsg: (value: A) => typeof AppMessage.Type,
 ) => Subscription.make(id, Stream.unwrap(Effect.map(streamEffect, Stream.map(toMsg))));
 
-const MENU_TAB_MAP: Partial<
-  Record<typeof MenuCommandSchema.Type, { tab: Tab; rawOpen?: boolean }>
-> = {
+const MENU_TAB_MAP: Partial<Record<typeof MenuCommandSchema.Type, { tab: Tab }>> = {
   'tab:overview': { tab: 'overview' },
   'tab:logs': { tab: 'logs' },
   'tab:settings': { tab: 'settings' },
-  'tab:raw-config': { tab: 'settings', rawOpen: true },
+  'tab:raw-config': { tab: 'config' },
 };
 
 export const AppProps = S.Struct({});
@@ -687,8 +684,7 @@ export const AppView = Html.component({
             return commitConfigEdit($, { ...config, mcpServers });
           }),
     SelectedTab: ($, { tab }) => switchTab($, tab),
-    OpenedRawConfigFromBlocker: ($) => switchTab($, 'settings', { rawOpen: true }),
-    ToggledRawOpen: ($, { open }) => $.evolve({ rawOpen: open }),
+    OpenedRawConfigFromBlocker: ($) => switchTab($, 'config'),
     ToggledShowToken: ($, { show }) => $.evolve({ showToken: show }),
     ChangedDoc: ($, { doc }) =>
       commit($, { ...$.model, editSequence: $.model.editSequence + 1, doc }),
@@ -819,7 +815,7 @@ export const AppView = Html.component({
       launchUnlockedOp($, GatewayOpActionSchema.DismissKeyReminder()),
   },
   view: (h, model) => {
-    const { locale, busy, error, doc, snapshot, tab, rawOpen, showToken } = model;
+    const { locale, busy, error, doc, snapshot, tab, showToken } = model;
     const t = translator(locale);
     const d = computeDerivedState(model, changelog);
     const { gateway, config, dirty, configurationLocked, updateState, updateRestarting } = d;
@@ -960,58 +956,84 @@ export const AppView = Html.component({
                 ReportedError: AppMessage.ReportedError,
               },
             })
-          : snapshot &&
-            SettingsView(h, {
-              key: 'settings',
-              props: {
-                locale,
-                filename: d.filename,
-                hasSnapshot: true,
-                busy,
-                configurationLocked,
-                showToken,
-                error,
-                operationalError: opErrorProp,
-                revision: gateway?.revision ?? null,
-                appearance: snapshot.appearance,
-                languagePreference: snapshot.language.preference,
-                availableLanguages: [...snapshot.language.available],
-                login: snapshot.login,
-                retryLogin: Boolean(
-                  gw &&
-                    !gateway?.configError &&
-                    needsLoginRetry(snapshot.login, gw.launchAtLogin ?? false),
-                ),
-                interfaces: gateway
-                  ? gateway.interfaces.map(({ name, address, kind }) => ({ name, address, kind }))
-                  : [],
-                hasMovableKeys: Boolean(
-                  gateway?.keyMigration &&
-                    (gateway.keyMigration.gateway || gateway.keyMigration.servers.length > 0),
-                ),
-                savedConfig: gw
-                  ? {
-                      host: gw.host,
-                      port: gw.port,
-                      allowedPeers: gw.allowedPeers ? [...gw.allowedPeers] : null,
-                      token: gw.token !== undefined ? Redacted.make(gw.token) : null,
-                      tokenRef: gw.tokenRef ?? null,
-                      launchAtLogin: Boolean(gw.launchAtLogin),
-                      autoStart: Boolean(gw.autoStart),
-                      keepAwake: Boolean(gw.keepAwake),
-                    }
-                  : null,
-              },
-              onEmit: {
-                ...sharedAlertEmits,
-                RequestedRevealConfig: on(AppMessage.RequestedRevealConfig),
-                RequestedOpenConfigInEditor: on(AppMessage.RequestedOpenConfigInEditor),
-                CommittedGatewayMutation: AppMessage.CommittedGatewayMutation,
-                ToggledShowToken: AppMessage.ToggledShowToken,
-                ChangedAppearance: AppMessage.ChangedAppearance,
-                ChangedLanguage: AppMessage.ChangedLanguage,
-              },
-            });
+          : tab === 'config'
+            ? gateway &&
+              doc &&
+              RawConfigView(h, {
+                key: 'raw-config',
+                props: {
+                  locale,
+                  visible: true,
+                  locked: configurationLocked || busy,
+                  format: gateway.configFormat,
+                  filename: d.filename,
+                  configPath: gateway.configPath,
+                  savedConfigText: gateway.configText,
+                  doc,
+                  editSequence: model.editSequence,
+                  error,
+                  operationalError: opErrorProp,
+                },
+                onEmit: {
+                  ChangedDoc: AppMessage.ChangedDoc,
+                  RequestedDiscardRawConfig: on(AppMessage.RequestedDiscardRawConfig),
+                  RequestedSaveRawConfig: on(AppMessage.RequestedSaveRawConfig),
+                  RequestedRevealConfig: on(AppMessage.RequestedRevealConfig),
+                  RequestedOpenConfigInEditor: on(AppMessage.RequestedOpenConfigInEditor),
+                  DismissedError: on(AppMessage.DismissedError),
+                  DismissedOperationalError: on(AppMessage.DismissedOperationalError),
+                },
+              })
+            : snapshot &&
+              SettingsView(h, {
+                key: 'settings',
+                props: {
+                  locale,
+                  filename: d.filename,
+                  hasSnapshot: true,
+                  busy,
+                  configurationLocked,
+                  showToken,
+                  error,
+                  operationalError: opErrorProp,
+                  revision: gateway?.revision ?? null,
+                  appearance: snapshot.appearance,
+                  languagePreference: snapshot.language.preference,
+                  availableLanguages: [...snapshot.language.available],
+                  login: snapshot.login,
+                  retryLogin: Boolean(
+                    gw &&
+                      !gateway?.configError &&
+                      needsLoginRetry(snapshot.login, gw.launchAtLogin ?? false),
+                  ),
+                  interfaces: gateway
+                    ? gateway.interfaces.map(({ name, address, kind }) => ({ name, address, kind }))
+                    : [],
+                  hasMovableKeys: Boolean(
+                    gateway?.keyMigration &&
+                      (gateway.keyMigration.gateway || gateway.keyMigration.servers.length > 0),
+                  ),
+                  savedConfig: gw
+                    ? {
+                        host: gw.host,
+                        port: gw.port,
+                        allowedPeers: gw.allowedPeers ? [...gw.allowedPeers] : null,
+                        token: gw.token !== undefined ? Redacted.make(gw.token) : null,
+                        tokenRef: gw.tokenRef ?? null,
+                        launchAtLogin: Boolean(gw.launchAtLogin),
+                        autoStart: Boolean(gw.autoStart),
+                        keepAwake: Boolean(gw.keepAwake),
+                      }
+                    : null,
+                },
+                onEmit: {
+                  ...sharedAlertEmits,
+                  CommittedGatewayMutation: AppMessage.CommittedGatewayMutation,
+                  ToggledShowToken: AppMessage.ToggledShowToken,
+                  ChangedAppearance: AppMessage.ChangedAppearance,
+                  ChangedLanguage: AppMessage.ChangedLanguage,
+                },
+              });
 
     const mainBody =
       !snapshot || !doc
@@ -1027,39 +1049,16 @@ export const AppView = Html.component({
               )
         : h.fieldset
             .class(
-              tab === 'logs'
+              tab === 'logs' || tab === 'config'
                 ? 'flex min-w-0 flex-1 flex-col gap-5 border-0 p-0 [&>[data-slot=alert]]:mb-0'
                 : 'grid min-w-0 gap-5 border-0 p-0 [&>[data-slot=alert]]:mb-0',
             )
             .disabled(busy)
-            .children(
-              activeTab,
-              gateway &&
-                RawConfigView(h, {
-                  key: 'raw-config',
-                  props: {
-                    locale,
-                    visible: tab === 'settings',
-                    rawOpen,
-                    locked: configurationLocked || busy,
-                    format: gateway.configFormat,
-                    filename: d.filename,
-                    configPath: gateway.configPath,
-                    savedConfigText: gateway.configText,
-                    doc,
-                    editSequence: model.editSequence,
-                  },
-                  onEmit: {
-                    ToggledRawOpen: AppMessage.ToggledRawOpen,
-                    ChangedDoc: AppMessage.ChangedDoc,
-                    RequestedDiscardRawConfig: on(AppMessage.RequestedDiscardRawConfig),
-                    RequestedSaveRawConfig: on(AppMessage.RequestedSaveRawConfig),
-                  },
-                }),
-            );
+            .children(activeTab);
 
     return renderShell(h, {
       tab,
+      dirty,
       title: model.title,
       snapshot,
       locale,

@@ -163,7 +163,7 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
       ) as { schema_version: number; version: string };
       expect(seenVersion).toEqual({ schema_version: 1, version: '1.0.0' });
 
-      // 2. Menu commands navigate tabs, expand raw config, and open ServerEditorView
+      // 2. Menu commands navigate tabs, open Config, and open ServerEditorView
       app.emitMenuCommand('tab:logs');
       await waitFor(() => {
         expect(view.container.querySelector('main[data-tab="logs"]') !== null).toBe(true);
@@ -174,7 +174,13 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
         expect(view.container.querySelector('main[data-tab="settings"]') !== null).toBe(true);
       });
 
-      // Native action spies in Settings: Show in Finder & Open in External Editor
+      app.emitMenuCommand('tab:raw-config');
+      await waitFor(() => {
+        expect(view.container.querySelector('main[data-tab="config"]') !== null).toBe(true);
+        expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
+      });
+
+      // Native action spies in Config: Show in Finder & Open in External Editor
       fireEvent.click(view.getByRole('button', { name: 'Show in Finder' }));
       await waitFor(() => {
         expect(app.revealedPaths).toEqual([app.configPath]);
@@ -186,11 +192,6 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
       fireEvent.click(view.getByRole('button', { name: 'Open in External Editor' }));
       await waitFor(() => {
         expect(app.openedPaths).toEqual([app.configPath]);
-      });
-
-      app.emitMenuCommand('tab:raw-config');
-      await waitFor(() => {
-        expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
       });
 
       app.emitMenuCommand('server:add');
