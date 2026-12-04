@@ -1,6 +1,6 @@
 {
     "name": "mcp-gateway",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "type": "module",
     "description": "A macOS menu-bar app for independently exposing local stdio MCP servers on a trusted LAN.",
     "repository": {
