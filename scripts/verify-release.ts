@@ -211,11 +211,12 @@ try {
     hash: manifest.hash,
     baseUrl: FEED_URL,
   });
-  const payloadSigningMeta = await check('payload signing metadata', '/usr/bin/codesign', [
+  await check('payload signing metadata', '/usr/bin/codesign', [
     '--display',
     '--verbose=4',
     payload,
   ]);
+  const payloadSigningMeta = checks.at(-1)?.output ?? '';
   if (!/flags=0x[0-9a-f]+\([^)]*\bruntime\b[^)]*\)/i.test(payloadSigningMeta))
     throw new Error('Payload binary is missing macOS Hardened Runtime flag.');
   const payloadEntitlements = await check('payload entitlements', '/usr/bin/codesign', [
@@ -225,6 +226,8 @@ try {
     '--xml',
     payload,
   ]);
+  if (!payloadEntitlements.includes('<plist'))
+    throw new Error('Could not read payload entitlements XML.');
   const allowedEntitlements = new Map<string, 'true' | 'false'>([
     ['com.apple.security.cs.allow-jit', 'true'],
     ['com.apple.security.cs.allow-unsigned-executable-memory', 'true'],

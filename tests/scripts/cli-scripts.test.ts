@@ -1053,7 +1053,7 @@ describe('CLI script: scripts/verify-release.ts', () => {
       await writeFile(join(wrapperPath, `Contents/Resources/${hash}.tar.zst`), compressed);
     };
 
-    // Fake macOS signing/notarization/DMG stubs
+    // Fake macOS signing/notarization/DMG stubs (matches real codesign: --verbose=4 writes to stderr, --entitlements XML to stdout)
     await writeExecutable(
       join(binDir, 'codesign'),
       `#!/bin/sh
@@ -1067,10 +1067,10 @@ for arg in "$@"; do
     exit 0
   fi
 done
-echo "CodeDirectory v=20500 flags=0x10000(runtime)"
-echo "Authority=Developer ID Application: Test Signer (${secretTeam})"
-echo "TeamIdentifier=${secretTeam}"
-echo "valid on disk"
+echo "CodeDirectory v=20500 flags=0x10000(runtime)" >&2
+echo "Authority=Developer ID Application: Test Signer (${secretTeam})" >&2
+echo "TeamIdentifier=${secretTeam}" >&2
+echo "valid on disk" >&2
 exit 0
 `,
     );
