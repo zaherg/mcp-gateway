@@ -355,6 +355,11 @@ describe('src/core/logs', () => {
     ).toBe(
       'prefix=[REDACTED] short=tiny123 exact=[REDACTED] repeat=[REDACTED] meta=[REDACTED] again=[REDACTED]',
     );
+
+    const start = performance.now();
+    expect(redactText('a'.repeat(32_768))).toBe('a'.repeat(32_768));
+    expect(redactText('a-'.repeat(16_384))).toBe('a-'.repeat(16_384));
+    expect(performance.now() - start).toBeLessThan(250);
   });
 
   test('LogBuffer formats primitives, symbol keys, circular refs, shared DAGs, Errors, deep objects, >100 keys, getters, and proxies safely', () => {

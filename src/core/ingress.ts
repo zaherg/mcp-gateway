@@ -37,8 +37,12 @@ import type {
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS = 32;
+const MAX_DELETE_CONCURRENCY_HEADROOM = 4;
 const REQUEST_DEADLINE_MS = 30_000;
 const MAX_REQUESTS_PER_MINUTE = 240;
+const MAX_DELETE_RATE_HEADROOM = 16;
+const MAX_AUTH_FAILURES_PER_MINUTE = 60;
+const MAX_SOCKETS_PER_PEER = 36;
 
 type Endpoint = {
   mount: GatewayMount;
@@ -63,6 +67,7 @@ const rawHttpReply = (status: string) =>
 export class GatewayIngress {
   private readonly server: Server;
   private readonly sockets = new Set<Socket>();
+  private readonly socketsByPeer = new Map<string, number>();
   private readonly endpoints = new Map<string, Endpoint>();
   private readonly backendErrors = new Map<string, VisibleError>();
   private readonly closingMounts = new Map<string, GatewayMount>();
@@ -74,6 +79,8 @@ export class GatewayIngress {
   private active = 0;
   private rateStart = Date.now();
   private rateCount = 0;
+  private authFailStart = Date.now();
+  private authFailCount = 0;
   private closed = false;
   private closePromise: Promise<void> | undefined;
   private listenerStopped: Promise<void> | undefined;
@@ -102,8 +109,24 @@ export class GatewayIngress {
     });
     this.server
       .on('connection', (socket) => {
+        const peer = socket.remoteAddress ?? '';
+        if (!peerAllowed(peer, this.selected, this.allowedPeerRanges)) {
+          socket.destroy();
+          return;
+        }
+        const peerCount = this.socketsByPeer.get(peer) ?? 0;
+        if (peerCount >= MAX_SOCKETS_PER_PEER) {
+          socket.destroy();
+          return;
+        }
+        this.socketsByPeer.set(peer, peerCount + 1);
         this.sockets.add(socket);
-        socket.once('close', () => this.sockets.delete(socket));
+        socket.once('close', () => {
+          this.sockets.delete(socket);
+          const remaining = (this.socketsByPeer.get(peer) ?? 1) - 1;
+          if (remaining <= 0) this.socketsByPeer.delete(peer);
+          else this.socketsByPeer.set(peer, remaining);
+        });
       })
       .on('upgrade', (req, socket) => {
         const { host, port } = this.config.gateway;
@@ -340,14 +363,6 @@ export class GatewayIngress {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.removeHeader('Access-Control-Allow-Origin');
-    const auth = req.headers.authorization;
-    const presented = typeof auth === 'string' && /^Bearer /i.test(auth) ? auth.slice(7) : '';
-    const name = req.url?.startsWith('/mcp/') ? req.url.slice(5) : '';
-    const target = SAFE_NAME.test(name) ? serverEntry(this.config.mcpServers, name) : undefined;
-    const expected = target
-      ? effectiveServerToken(this.config.gateway, target)
-      : this.config.gateway.token;
-    if (!tokenMatches(presented, expected)) return this.rejectRequest(res, 401);
     if (this.closed) return this.rejectRequest(res, 503);
     try {
       this.selected = selectInterface(this.config.gateway.host);
@@ -363,6 +378,24 @@ export class GatewayIngress {
       !validateOriginHeader(req.headers.origin, host, port)
     )
       return this.rejectRequest(res, 403);
+    const now = Date.now();
+    if (now - this.authFailStart >= 60_000) {
+      this.authFailStart = now;
+      this.authFailCount = 0;
+    }
+    if (this.authFailCount >= MAX_AUTH_FAILURES_PER_MINUTE) return this.rejectRequest(res, 429);
+    const auth = req.headers.authorization;
+    const presented = typeof auth === 'string' && /^Bearer /i.test(auth) ? auth.slice(7) : '';
+    const name = req.url?.startsWith('/mcp/') ? req.url.slice(5) : '';
+    const target = SAFE_NAME.test(name) ? serverEntry(this.config.mcpServers, name) : undefined;
+    const activeTarget = target && !target.disabled ? target : undefined;
+    const expected = activeTarget
+      ? effectiveServerToken(this.config.gateway, activeTarget)
+      : this.config.gateway.token;
+    if (!tokenMatches(presented, expected)) {
+      this.authFailCount++;
+      return this.rejectRequest(res, 401);
+    }
     const endpoint = SAFE_NAME.test(name) ? this.endpoints.get(name) : undefined;
     if (!endpoint || !this.serves(name, endpoint)) return this.rejectRequest(res, 404);
     const methods = endpoint.sessions ? ['POST', 'GET', 'DELETE'] : ['POST'];
@@ -378,11 +411,18 @@ export class GatewayIngress {
       return this.rejectRequest(res, 400);
     if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity')
       return this.rejectRequest(res, 415);
-    if (Date.now() - this.rateStart >= 60_000) {
-      this.rateStart = Date.now();
+    if (now - this.rateStart >= 60_000) {
+      this.rateStart = now;
       this.rateCount = 0;
     }
-    if (this.active >= MAX_CONCURRENT_REQUESTS || this.rateCount >= MAX_REQUESTS_PER_MINUTE)
+    const isControl = req.method === 'DELETE';
+    const concurrencyCap = isControl
+      ? MAX_CONCURRENT_REQUESTS + MAX_DELETE_CONCURRENCY_HEADROOM
+      : MAX_CONCURRENT_REQUESTS;
+    const rateCap = isControl
+      ? MAX_REQUESTS_PER_MINUTE + MAX_DELETE_RATE_HEADROOM
+      : MAX_REQUESTS_PER_MINUTE;
+    if (this.active >= concurrencyCap || this.rateCount >= rateCap)
       return this.rejectRequest(res, 429);
     this.rateCount++;
     this.active++;

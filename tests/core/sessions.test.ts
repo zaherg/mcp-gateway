@@ -1593,11 +1593,15 @@ describe('src/core/sessions.ts — Step 3: helpers, liveness probe, routing, and
       result: { content: Array<{ text: string }> };
     }>;
     expect(messages[0]?.result.content[0]?.text).toBe('after-non-json');
+    const logEntries = harness.logs.read({ after: 0 }).entries;
     expect(
-      harness.logs
-        .read({ after: 0 })
-        .entries.some((e) => e.text.includes('Child non-JSON: not valid json from child')),
+      logEntries.some((e) =>
+        e.text.includes('Child non-JSON output suppressed to protect private data.'),
+      ),
     ).toBe(true);
+    expect(logEntries.some((e) => e.text.includes('not valid json from child'))).toBe(false);
+    expect(logEntries.some((e) => e.text.includes('StreamableHttp → Child:'))).toBe(false);
+    expect(logEntries.some((e) => e.text.includes('Child → StreamableHttp:'))).toBe(false);
 
     // Trigger transport.onerror by sending an invalid GET without Accept: text/event-stream or bad POST body.
     const badAcceptGet = await fetch(harness.url, {

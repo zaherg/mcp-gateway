@@ -23,6 +23,7 @@ static NSMutableDictionary *mcpKeychainBaseQuery(const char *service, const char
     (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
     (__bridge id)kSecAttrService: s,
     (__bridge id)kSecAttrAccount: a,
+    (__bridge id)kSecAttrSynchronizable: @NO,
   } mutableCopy];
 }
 
@@ -49,10 +50,13 @@ MCP_EXPORT int32_t mcp_keychain_set(const char *service, const char *account, co
     NSMutableDictionary *query = mcpKeychainBaseQuery(service, account);
     if (!query) return -1;
     NSData *data = [NSData dataWithBytes:value length:(NSUInteger)value_len];
-    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)@{(__bridge id)kSecValueData: data});
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)@{
+      (__bridge id)kSecValueData: data,
+      (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+    });
     if (status == errSecItemNotFound) {
       query[(__bridge id)kSecValueData] = data;
-      query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlocked;
+      query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
       status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
     }
     return status == errSecSuccess ? 0 : -1;

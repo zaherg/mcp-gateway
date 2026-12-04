@@ -7,8 +7,8 @@ const REDACT_RULES: readonly [RegExp, string][] = [
     '$1[REDACTED]',
   ],
   [
-    /((?:x-api-key|[a-z0-9_-]*-api-key|[a-z0-9_-]*-secret|[a-z0-9_-]*-token)\s*[:=]\s*)([^\s"',;}\]]+)/gi,
-    '$1[REDACTED]',
+    /(^|[^a-z0-9_-])((?:x-api-key|[a-z0-9_-]{0,64}-(?:api-key|secret|token))\s*[:=]\s*)([^\s"',;}\]]+)/gi,
+    '$1$2[REDACTED]',
   ],
   [
     /("(?:token|authorization|apiKey|api_key|secret|password|client_secret|access_token|refresh_token|x-api-key)"\s*:\s*")([^"]*)(")/gi,

@@ -14,7 +14,7 @@ import {
 } from './build-config';
 import { withDmgMount } from './release-dmg';
 import { compareBundleInventories, inventoryBundle, inventoryDigest } from './release-inventory';
-import { PROJECT_ROOT } from './toolchain';
+import { captureCommand, PROJECT_ROOT } from './toolchain';
 import {
   APPLE_SECRET_ENV_NAMES,
   assertPlainFile,
@@ -211,17 +211,38 @@ try {
     hash: manifest.hash,
     baseUrl: FEED_URL,
   });
-  await check('payload signing metadata', '/usr/bin/codesign', [
+  const payloadSigningMeta = await check('payload signing metadata', '/usr/bin/codesign', [
     '--display',
     '--verbose=4',
     payload,
   ]);
-  await check('payload entitlements', '/usr/bin/codesign', [
+  if (!/flags=0x[0-9a-f]+\([^)]*\bruntime\b[^)]*\)/i.test(payloadSigningMeta))
+    throw new Error('Payload binary is missing macOS Hardened Runtime flag.');
+  const payloadEntitlements = await check('payload entitlements', '/usr/bin/codesign', [
     '--display',
     '--entitlements',
-    ':-',
+    '-',
+    '--xml',
     payload,
   ]);
+  const allowedEntitlements = new Map<string, 'true' | 'false'>([
+    ['com.apple.security.cs.allow-jit', 'true'],
+    ['com.apple.security.cs.allow-unsigned-executable-memory', 'true'],
+    ['com.apple.security.cs.disable-library-validation', 'false'],
+  ]);
+  const entitlementMatches = [
+    ...payloadEntitlements.matchAll(/<key>([^<]+)<\/key>\s*<(true|false)\s*\/>/g),
+  ];
+  for (const [, key, value] of entitlementMatches) {
+    const allowedValue = key ? allowedEntitlements.get(key) : undefined;
+    if (!allowedValue || (allowedValue === 'false' && value !== 'false'))
+      throw new Error(`Disallowed payload entitlement: ${key}=${value}.`);
+  }
+  const allKeys = [...payloadEntitlements.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]);
+  for (const key of allKeys) {
+    if (!key || !allowedEntitlements.has(key))
+      throw new Error(`Disallowed payload entitlement: ${key}.`);
+  }
   const knownSecrets = [process.env.APPLE_ID, process.env.APPLE_APP_PASSWORD]
     .filter((v): v is string => !!v)
     .map((v) => Buffer.from(v));
@@ -264,32 +285,48 @@ try {
     for (const name of required)
       if (!checks.some((item) => item.name === name && item.exitCode === 0))
         throw new Error(`Missing required production release check: ${name}.`);
+    const keychainProfile = process.env.APPLE_KEYCHAIN_PROFILE;
     const configuredKeys = APPLE_SECRET_ENV_NAMES.filter((key) => Boolean(process.env[key]));
-    if (configuredKeys.length > 0 && configuredKeys.length < APPLE_SECRET_ENV_NAMES.length)
+    if (
+      !keychainProfile &&
+      configuredKeys.length > 0 &&
+      configuredKeys.length < APPLE_SECRET_ENV_NAMES.length
+    )
       throw new Error(
         `Incomplete Apple notarization credentials; missing ${APPLE_SECRET_ENV_NAMES.find((k) => !process.env[k])}.`,
       );
-    if (configuredKeys.length === APPLE_SECRET_ENV_NAMES.length) {
-      const { APPLE_ID = '', APPLE_TEAM_ID = '', APPLE_APP_PASSWORD = '' } = process.env;
-      const history = JSON.parse(
-        await check('Apple notarization history', '/usr/bin/xcrun', [
-          'notarytool',
-          'history',
-          '--output-format',
-          'json',
-          '--apple-id',
-          APPLE_ID,
-          '--team-id',
-          APPLE_TEAM_ID,
-          '--password',
-          APPLE_APP_PASSWORD,
-        ]),
-      ) as { history: Record<string, string>[] };
+    if (keychainProfile || configuredKeys.length === APPLE_SECRET_ENV_NAMES.length) {
+      const notaryArgs = keychainProfile
+        ? [
+            'notarytool',
+            'history',
+            '--output-format',
+            'json',
+            '--keychain-profile',
+            keychainProfile,
+          ]
+        : [
+            'notarytool',
+            'history',
+            '--output-format',
+            'json',
+            '--apple-id',
+            process.env.APPLE_ID ?? '',
+            '--team-id',
+            process.env.APPLE_TEAM_ID ?? '',
+            '--password',
+            process.env.APPLE_APP_PASSWORD ?? '',
+          ];
+      const notary = await captureCommand(['/usr/bin/xcrun', ...notaryArgs]);
+      if (notary.exitCode !== 0)
+        throw new Error(
+          `Apple notarization history failed: ${redactSecrets(`${notary.stdout}\n${notary.stderr}`).trim()}`,
+        );
+      const history = JSON.parse(notary.stdout) as { history: Record<string, string>[] };
       evidence.notarization = history.history
         .filter((e) => e.name === 'MCP Gateway.app.zip' || e.name === 'MCPGateway.dmg')
         .slice(0, 3)
         .map(({ id, name, status, createdDate }) => ({ id, name, status, createdDate }));
-      checks.pop();
     }
   }
   cancellation.signal.throwIfAborted();

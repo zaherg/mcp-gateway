@@ -656,11 +656,9 @@ describe('src/main/index.ts desktop entrypoint', () => {
     ).toBe(true);
     expect(ffiMockState.notifications.length).toBeGreaterThan(beforeReadyNotifs);
 
-    // Triggering update-restart when applyUpdate reports no outcome logs update handoff failure and opens window.
+    // Triggering update-restart when verification cannot reach the feed fails closed and posts a background notification without running applyUpdate.
     const origFetch = globalThis.fetch;
-    const origErr2 = console.error;
-    const updateErrors: unknown[] = [];
-    console.error = (...args: unknown[]) => updateErrors.push(args);
+    const beforeFailNotifs = ffiMockState.notifications.length;
     globalThis.fetch = (async () => {
       throw new Error('offline');
     }) as unknown as typeof fetch;
@@ -671,11 +669,12 @@ describe('src/main/index.ts desktop entrypoint', () => {
       readyApp.tray.emit('tray-clicked', { data: { action: 'update-restart' } });
       await flushMicrotasks();
       await new Promise((r) => setTimeout(r, 30));
-      expect(updateErrors.some((e) => String(e).includes('Update handoff failed'))).toBe(true);
-      expect(readyApp.state.windows.length).toBe(1);
+      expect(
+        ffiMockState.notifications.slice(beforeFailNotifs).some((n) => n.body.includes('offline')),
+      ).toBe(true);
+      expect(readyApp.state.windows.length).toBe(0);
     } finally {
       globalThis.fetch = origFetch;
-      console.error = origErr2;
     }
 
     await readyApp.shutdown();

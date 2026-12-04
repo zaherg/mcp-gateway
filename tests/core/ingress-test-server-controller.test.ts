@@ -1831,6 +1831,96 @@ describe('GatewayIngress extended edge cases', () => {
     }
   });
 
+  test('enforces perimeter guards before auth, throttles auth failures, hides disabled per-server keys, and reserves DELETE headroom', async () => {
+    const port = await reservePort();
+    const ingress = await GatewayIngress.open(
+      buildConfig(port, {
+        mcpServers: {
+          alpha: {
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
+            legacyProtocol: true,
+          },
+          disabledSecret: {
+            command: process.execPath,
+            args: ['-e', MODERN_STDIO_SCRIPT],
+            disabled: true,
+            token: 's'.repeat(40),
+          },
+        },
+      }),
+      () => {},
+    );
+    activeIngresses.push(ingress);
+
+    // 1. Bad Origin with missing/wrong token returns 403 (perimeter before auth), eliminating 401 vs 403 oracle.
+    const badOriginWrongToken = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer wrong-token',
+        origin: 'https://evil.example',
+      },
+    });
+    expect(badOriginWrongToken.status).toBe(403);
+
+    // 2. Disabled server with exclusive per-server token returns 404 (not 401) to global-token holder.
+    const disabledProbe = await fetch(`http://127.0.0.1:${port}/mcp/disabledSecret`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${GLOBAL_TOKEN}`,
+        'content-type': 'text/plain',
+      },
+      body: 'x',
+    });
+    expect(disabledProbe.status).toBe(404);
+
+    // 3. Saturating 240 POSTs/min returns 429 for POST, but DELETE still passes via reserved control headroom.
+    for (let sent = 0; sent < 240; sent += 16) {
+      await Promise.all(
+        Array.from({ length: 16 }, () =>
+          fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${GLOBAL_TOKEN}`,
+              'content-type': 'text/plain',
+            },
+            body: 'x',
+          }),
+        ),
+      );
+    }
+    const throttledPost = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${GLOBAL_TOKEN}`, 'content-type': 'text/plain' },
+      body: 'x',
+    });
+    expect(throttledPost.status).toBe(429);
+
+    const controlDelete = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${GLOBAL_TOKEN}` },
+    });
+    expect(controlDelete.status).not.toBe(429);
+
+    // 4. Auth failures are throttled past 60/min (returning 429 before checking tokens).
+    for (let sent = 0; sent < 60; sent += 15) {
+      const batch = await Promise.all(
+        Array.from({ length: 15 }, () =>
+          fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+            method: 'POST',
+            headers: { authorization: 'Bearer bad-token' },
+          }),
+        ),
+      );
+      for (const res of batch) expect(res.status).toBe(401);
+    }
+    const throttledAuth = await fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${GLOBAL_TOKEN}` },
+    });
+    expect(throttledAuth.status).toBe(429);
+  });
+
   test('accepts Content-Encoding: identity, rejects malformed JSON (400) and >4 MiB chunked body (413), handles mount errors (502/destroy), request timeouts, unmount during body read, and post-bind server error', async () => {
     const port = await reservePort();
     const errors: VisibleError[] = [];
