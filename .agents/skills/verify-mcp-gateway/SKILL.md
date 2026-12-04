@@ -116,6 +116,11 @@ Every command takes `--run-id <id>` (or uses `MCP_GATEWAY_VERIFY_RUN_ID`) and pr
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway mcp tools/list --server echo --origin "https://evil.example" --run-id verify-1
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway mcp raw --server echo --http-method POST --host-header "evil.example:9999" --run-id verify-1
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway mcp raw --server echo --http-method GET --run-id verify-1
+
+  # Automated security regression suite (static + live probes against isolated dev app)
+  bun run verify:security
+  .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway security --run-id verify-1
+  .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway security --run-id verify-1 --include-rate-limits
   ```
 
 - **Isolated `mcp.json` inspection & hot-reload mutations (atomic `0600` writes):**
@@ -174,9 +179,9 @@ What `cleanup` does:
 
 All helpers live under `.agents/skills/verify-mcp-gateway/scripts/`:
 
-- [`scripts/control-mcp-gateway`](./scripts/control-mcp-gateway) (executable Bun CLI) — `launch`, `doctor`, `tray`, `menu`, `screenshot`, `ocr`, `config`, `mcp`, `cleanup`.
+- [`scripts/control-mcp-gateway`](./scripts/control-mcp-gateway) (executable Bun CLI) — `launch`, `doctor`, `tray`, `menu`, `screenshot`, `ocr`, `config`, `mcp`, `security`, `cleanup`.
 - [`scripts/ax-bridge.swift`](./scripts/ax-bridge.swift) — macOS Accessibility (`AXUIElement`), `CGWindowListCopyWindowInfo`, screen-lock detection, and CPU-backed `ImageIO`/`Vision` OCR helper compiled on demand by `control-mcp-gateway` into `/tmp/mcp-gateway-verify-bin/ax-bridge-<hash>`.
-- [`scripts/echo-mcp-server.ts`](./scripts/echo-mcp-server.ts) (executable Bun stdio MCP server) — speaks both MCP `2026-07-28` (`server/discover`) and `2025-11-25` (`initialize`), exposing an `echo` tool that returns `{ text, envTag, argv }` and optionally writes `echo-stderr:<text>` to stderr.
+- [`scripts/echo-mcp-server.ts`](./scripts/echo-mcp-server.ts) (executable Bun stdio MCP server) — speaks both MCP `2026-07-28` (`server/discover`) and `2025-11-25` (`initialize`), exposing an `echo` tool that returns `{ text, envTag, argv }`, optionally emits stderr (`emitStderr`) or non-JSON stdout (`emitNonJson`), and supports `input_required` continuations (`continueMode: "mint" | "finish"`).
 
 ## Feature map
 

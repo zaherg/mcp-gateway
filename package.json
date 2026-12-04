@@ -20,6 +20,7 @@
         "typecheck": "tsc --noEmit",
         "lint": "biome check src tests scripts *.ts",
         "format": "biome check --write --linter-enabled=false src tests scripts *.ts *.json",
+        "verify:security": "bun .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway security --static",
         "ui:build": "vite build"
     },
     "dependencies": {

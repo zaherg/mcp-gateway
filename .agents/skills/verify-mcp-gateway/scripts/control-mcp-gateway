@@ -174,8 +174,11 @@ const processCommandFor = (pid: number): string | null => {
 };
 
 const gitRevision = () => {
-  const res = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' });
-  return res.status === 0 ? res.stdout.trim() : 'unknown';
+  for (const bin of ['git', '/Library/Developer/CommandLineTools/usr/bin/git']) {
+    const res = spawnSync(bin, ['rev-parse', '--short', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' });
+    if (res.status === 0 && res.stdout.trim()) return res.stdout.trim();
+  }
+  return 'unknown';
 };
 
 const readAppVersion = async () => {
@@ -887,6 +890,330 @@ const cmdMcp = async (positionals: string[], flags: Record<string, string | bool
   die(`Unsupported --mode '${mode}'. Use 'modern' or 'legacy'.`);
 };
 
+const runStaticSecurityChecks = async () => {
+  const checks: Array<{ id: string; ok: boolean; detail: string }> = [];
+
+  // 1. Pinned toolchain digests (.hutch/dependencies.lock) & stripped Apple notarization env vars.
+  try {
+    const toolchain = await import(resolve(REPO_ROOT, 'scripts/toolchain.ts'));
+    await toolchain.verifyToolchainLock();
+    checks.push({ id: 'toolchain-lock-pinned', ok: true, detail: '.hutch/dependencies.lock matches pinned SHA-256 digests' });
+    const leakedEnv = ['APPLE_ID', 'APPLE_TEAM_ID', 'APPLE_APP_PASSWORD'].filter(
+      (key) => key in toolchain.toolchainEnvironment,
+    );
+    checks.push({
+      id: 'toolchain-env-no-apple-secrets',
+      ok: leakedEnv.length === 0,
+      detail: leakedEnv.length === 0 ? 'Apple notarization vars omitted from toolchainEnvironment' : `Leaked keys: ${leakedEnv.join(', ')}`,
+    });
+  } catch (error) {
+    checks.push({ id: 'toolchain-lock-pinned', ok: false, detail: String(error) });
+  }
+
+  // 2. Hardened Runtime entitlement config (disable-library-validation must be false).
+  try {
+    const configMod = await import(resolve(REPO_ROOT, 'electrobun.config.ts'));
+    const entitlements = configMod.default?.build?.mac?.entitlements as Record<string, unknown> | undefined;
+    const disabled = entitlements?.['com.apple.security.cs.disable-library-validation'] === false;
+    checks.push({
+      id: 'entitlements-library-validation',
+      ok: disabled,
+      detail: disabled
+        ? 'com.apple.security.cs.disable-library-validation is explicitly false'
+        : 'electrobun.config.ts must explicitly set com.apple.security.cs.disable-library-validation: false',
+    });
+  } catch (error) {
+    checks.push({ id: 'entitlements-library-validation', ok: false, detail: String(error) });
+  }
+
+  // 3. Keychain native hardening (ThisDeviceOnly + non-synchronizable + FFI buffer zeroing).
+  try {
+    const macosSource = await readFile(resolve(REPO_ROOT, 'src/native/macos.m'), 'utf8');
+    const nativeSource = await readFile(resolve(REPO_ROOT, 'src/main/native.ts'), 'utf8');
+    const hasDeviceOnly = macosSource.includes('kSecAttrAccessibleWhenUnlockedThisDeviceOnly');
+    const hasWeakAccessible = /\bkSecAttrAccessibleWhenUnlocked\b/.test(macosSource);
+    const hasNoSync = macosSource.includes('kSecAttrSynchronizable: @NO');
+    const zeroesBuffers = nativeSource.includes('buffer.fill(0)') && nativeSource.includes('valueBuf.fill(0)');
+    const ok = hasDeviceOnly && !hasWeakAccessible && hasNoSync && zeroesBuffers;
+    checks.push({
+      id: 'keychain-native-hardening',
+      ok,
+      detail: ok
+        ? 'ThisDeviceOnly, kSecAttrSynchronizable=@NO, and FFI buffer.fill(0) verified'
+        : `deviceOnly=${hasDeviceOnly} weak=${hasWeakAccessible} noSync=${hasNoSync} zeroBuf=${zeroesBuffers}`,
+    });
+  } catch (error) {
+    checks.push({ id: 'keychain-native-hardening', ok: false, detail: String(error) });
+  }
+
+  // 4. redactText linear-time check (ReDoS immunity).
+  try {
+    const logsMod = await import(resolve(REPO_ROOT, 'src/core/logs.ts'));
+    const start = performance.now();
+    logsMod.redactText('a'.repeat(32_768));
+    logsMod.redactText('a-'.repeat(16_384));
+    const elapsedMs = Math.round(performance.now() - start);
+    checks.push({
+      id: 'logs-redact-linear-time',
+      ok: elapsedMs < 250,
+      detail: `32 KiB adversarial redaction took ${elapsedMs}ms (< 250ms budget)`,
+    });
+  } catch (error) {
+    checks.push({ id: 'logs-redact-linear-time', ok: false, detail: String(error) });
+  }
+
+  // 5. Targeted security regression test suite (updater codesign -R & fail-closed, adapter leaks/LRU, ingress guards, toolchain/entitlements).
+  const testRun = spawnSync(
+    process.execPath,
+    [
+      'test',
+      'tests/main/service.test.ts',
+      'tests/core/errors-schema-queue-logs.test.ts',
+      'tests/scripts/build-and-release-scripts.test.ts',
+    ],
+    { cwd: REPO_ROOT, encoding: 'utf8', timeout: 60_000 },
+  );
+  checks.push({
+    id: 'security-unit-suite',
+    ok: testRun.status === 0,
+    detail: testRun.status === 0 ? 'Updater, log-redaction, and build-script security tests passed' : (testRun.stderr || testRun.stdout).slice(0, 600),
+  });
+
+  return checks;
+};
+
+const cmdSecurity = async (flags: Record<string, string | boolean>) => {
+  const staticOnly = Boolean(flags.static);
+  const includeRateLimits = Boolean(flags['include-rate-limits']);
+  const checks = await runStaticSecurityChecks();
+
+  if (!staticOnly) {
+    const runId = runIdFromFlags(flags);
+    const state = await loadState(runId);
+    assertIsolatedPath(state.configPath);
+    const originalConfigText = await readFile(state.configPath, 'utf8');
+    const cfg = await readConfigJson(state.configPath);
+    const baseUrl = `http://${cfg.gateway.host}:${cfg.gateway.port}`;
+    const globalToken = cfg.gateway.token ?? '';
+
+    const postJson = (
+      server: string,
+      body: Record<string, unknown>,
+      headers: Record<string, string>,
+    ) =>
+      fetch(`${baseUrl}/mcp/${server}`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(15_000),
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      });
+
+    try {
+      // Live 1: Bad Origin & bad Host with missing/wrong token must return 403 (perimeter before auth).
+      const badOrigin = await postJson('echo', { jsonrpc: '2.0', id: 1, method: 'ping' }, {
+        Authorization: 'Bearer wrong-token-value',
+        Origin: 'https://evil.example',
+      });
+      await badOrigin.text();
+      checks.push({
+        id: 'live-perimeter-origin-before-auth',
+        ok: badOrigin.status === 403,
+        detail: `Bad Origin + wrong token returned HTTP ${badOrigin.status} (expected 403)`,
+      });
+
+      const badHost = await postJson('echo', { jsonrpc: '2.0', id: 2, method: 'ping' }, {
+        Authorization: 'Bearer wrong-token-value',
+        Host: 'evil.example:9999',
+      });
+      await badHost.text();
+      checks.push({
+        id: 'live-perimeter-host-before-auth',
+        ok: badHost.status === 403,
+        detail: `Bad Host + wrong token returned HTTP ${badHost.status} (expected 403)`,
+      });
+
+      // Live 2: Disabled exclusive-key server must return 404 to global token and 401 to its own key.
+      const bunBin = Bun.which('bun') ?? process.execPath;
+      const disabledToken = randomBytes(32).toString('hex');
+      const mutated = await readConfigJson(state.configPath);
+      mutated.mcpServers['sec-disabled'] = {
+        command: bunBin,
+        args: [ECHO_SERVER_PATH],
+        token: disabledToken,
+        disabled: true,
+      };
+      mutated.mcpServers['sec-legacy'] = {
+        command: bunBin,
+        args: [ECHO_SERVER_PATH],
+        legacyProtocol: true,
+      };
+      await writeAtomic0600(state.configPath, `${JSON.stringify(mutated, null, 2)}\n`);
+      await sleep(1_200);
+
+      const disabledGlobal = await postJson('sec-disabled', { jsonrpc: '2.0', id: 3, method: 'ping' }, {
+        Authorization: `Bearer ${globalToken}`,
+      });
+      await disabledGlobal.text();
+      const disabledOwn = await postJson('sec-disabled', { jsonrpc: '2.0', id: 4, method: 'ping' }, {
+        Authorization: `Bearer ${disabledToken}`,
+      });
+      await disabledOwn.text();
+      checks.push({
+        id: 'live-disabled-exclusive-key-hidden',
+        ok: disabledGlobal.status === 404 && disabledOwn.status === 401,
+        detail: `Disabled exclusive-key server returned ${disabledGlobal.status} (global) and ${disabledOwn.status} (own); expected 404 and 401`,
+      });
+
+      // Live 3: Legacy session with 32 KiB identifier payload completes fast (no ReDoS) and accepts non-JSON stdout cleanly.
+      const legacyStart = performance.now();
+      const initRes = await postJson(
+        'sec-legacy',
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: LEGACY_VERSION,
+            capabilities: {},
+            clientInfo: { name: 'verify-security', version: '1.0.0' },
+          },
+        },
+        { Authorization: `Bearer ${globalToken}` },
+      );
+      const sessionId = initRes.headers.get('mcp-session-id');
+      await initRes.text();
+      let legacyOk = false;
+      let legacyMs = 0;
+      if (initRes.status === 200 && sessionId) {
+        const legacyHeaders = {
+          Authorization: `Bearer ${globalToken}`,
+          'mcp-session-id': sessionId,
+          'mcp-protocol-version': LEGACY_VERSION,
+        };
+        const notif = await postJson(
+          'sec-legacy',
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+          legacyHeaders,
+        );
+        await notif.text();
+        const call = await postJson(
+          'sec-legacy',
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: {
+              name: 'echo',
+              arguments: { text: 'a'.repeat(32_000), emitNonJson: true, emitStderr: true },
+            },
+          },
+          legacyHeaders,
+        );
+        await call.text();
+        legacyMs = Math.round(performance.now() - legacyStart);
+        const del = await fetch(`${baseUrl}/mcp/sec-legacy`, {
+          method: 'DELETE',
+          signal: AbortSignal.timeout(10_000),
+          headers: legacyHeaders,
+        });
+        await del.text();
+        legacyOk = call.status === 200 && legacyMs < 2_500 && del.status < 400;
+      }
+      checks.push({
+        id: 'live-legacy-redos-and-traffic-suppression',
+        ok: legacyOk,
+        detail: `Legacy 32 KiB payload + non-JSON/stderr completed in ${legacyMs}ms (ok=${legacyOk})`,
+      });
+
+      // Live 4: Completed continuation discards its handle and >4 distinct input_required flows evict the oldest idle handle.
+      const modernCall = (id: number, continueMode: string, requestState?: string) =>
+        postJson(
+          'echo',
+          {
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: {
+              name: 'echo',
+              arguments: { continueMode },
+              ...(requestState ? { requestState } : {}),
+              _meta: {
+                'io.modelcontextprotocol/protocolVersion': MODERN_VERSION,
+                'io.modelcontextprotocol/clientInfo': { name: 'verify-security', version: '1.0.0' },
+                'io.modelcontextprotocol/clientCapabilities': {},
+              },
+            },
+          },
+          {
+            Authorization: `Bearer ${globalToken}`,
+            'mcp-protocol-version': MODERN_VERSION,
+            'mcp-method': 'tools/call',
+            'mcp-name': 'echo',
+          },
+        );
+      const minted = (await (await modernCall(10, 'mint')).json()) as {
+        result?: { requestState?: string };
+      };
+      const firstHandle = minted.result?.requestState;
+      const finished = firstHandle ? await modernCall(11, 'finish', firstHandle) : null;
+      await finished?.text();
+      const reusedAfterFinish = firstHandle ? await modernCall(12, 'finish', firstHandle) : null;
+      await reusedAfterFinish?.text();
+
+      const handles: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const res = await modernCall(20 + i, 'mint');
+        const body = (await res.json()) as { result?: { requestState?: string } };
+        if (body.result?.requestState) handles.push(body.result.requestState);
+      }
+      await sleep(250);
+      const oldestAfterCap = handles[0] ? await modernCall(30, 'finish', handles[0]) : null;
+      await oldestAfterCap?.text();
+      checks.push({
+        id: 'live-retained-continuation-eviction',
+        ok:
+          Boolean(firstHandle) &&
+          finished?.status === 200 &&
+          reusedAfterFinish?.status === 400 &&
+          handles.length === 6 &&
+          oldestAfterCap?.status === 400,
+        detail: `Completed handle replay=${reusedAfterFinish?.status ?? 'none'} (expected 400); 6-child oldest handle=${oldestAfterCap?.status ?? 'none'} (expected 400)`,
+      });
+
+      if (includeRateLimits) {
+        // Optional Live 5: Auth-failure throttling past 60/min returns HTTP 429.
+        let throttledStatus = 0;
+        for (let i = 0; i < 65; i++) {
+          const res = await postJson('echo', { jsonrpc: '2.0', id: 100 + i, method: 'ping' }, {
+            Authorization: 'Bearer invalid-token-throttle-probe',
+          });
+          await res.text();
+          if (res.status === 429) {
+            throttledStatus = 429;
+            break;
+          }
+        }
+        checks.push({
+          id: 'live-auth-failure-throttling',
+          ok: throttledStatus === 429,
+          detail: `Auth failure flood returned HTTP ${throttledStatus} (expected 429 within 65 attempts)`,
+        });
+      }
+    } finally {
+      await writeAtomic0600(state.configPath, originalConfigText);
+      await sleep(600);
+    }
+  }
+
+  const ok = checks.every((c) => c.ok);
+  out({ ok, mode: staticOnly ? 'static' : 'live+static', checks });
+  if (!ok) process.exit(1);
+};
+
 const cmdCleanup = async (flags: Record<string, string | boolean>) => {
   const runId = runIdFromFlags(flags);
   const runDir = join(SCRATCH_BASE, runId);
@@ -954,11 +1281,13 @@ const main = async () => {
       return cmdConfig(positionals, flags);
     case 'mcp':
       return cmdMcp(positionals, flags);
+    case 'security':
+      return cmdSecurity(flags);
     case 'cleanup':
       return cmdCleanup(flags);
     default:
       die(
-        'Usage: control-mcp-gateway <launch|doctor|tray|menu|screenshot|ocr|config|mcp|cleanup> [args] [--run-id <id>]',
+        'Usage: control-mcp-gateway <launch|doctor|tray|menu|screenshot|ocr|config|mcp|security|cleanup> [args] [--run-id <id>]',
       );
   }
 };
