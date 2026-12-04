@@ -1,7 +1,7 @@
 import './_mocks';
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
-import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { failure, RequestError } from '@mcp-gateway/core/errors';
@@ -811,61 +811,98 @@ describe('app-updater — support resolution & verification helpers', () => {
     await symlink(installedApp, installedSymlink);
 
     const runSpy = trackSpy(spyOn(processModule, 'runCommand'));
+    const validInstalledDisplay = 'Identifier=com.zaherg.mcp-gateway\nTeamIdentifier=TEAM123456\n';
+    const expectedRequirement =
+      '=anchor apple generic and identifier "com.zaherg.mcp-gateway" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "TEAM123456"';
     runSpy.mockImplementation(async (_cmd, args) => ({
       stdout: '',
-      stderr: args.includes('--verify') ? 'valid on disk' : 'TeamIdentifier=TEAM123456\n',
+      stderr: args.includes('--verify') ? 'valid on disk' : validInstalledDisplay,
       exitCode: 0,
     }));
     await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).resolves.toBeUndefined();
-    expect(runSpy).toHaveBeenCalledTimes(3);
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    expect(runSpy).toHaveBeenNthCalledWith(1, '/usr/bin/codesign', [
+      '-dv',
+      '--verbose=4',
+      '--',
+      installedApp,
+    ]);
+    expect(runSpy).toHaveBeenNthCalledWith(2, '/usr/bin/codesign', [
+      '--verify',
+      '--deep',
+      '--strict',
+      '--verbose=2',
+      '-R',
+      expectedRequirement,
+      '--',
+      stagedApp,
+    ]);
 
-    // Non-.app installedAppPath, missing ENOENT installedAppPath, and symlinked installedAppPath skip team comparison cleanly.
-    for (const skippedPath of [installedNonApp, installedMissing, installedSymlink]) {
+    // Non-.app installedAppPath, missing ENOENT installedAppPath, and symlinked installedAppPath fail closed.
+    for (const badInstalledPath of [installedNonApp, installedMissing, installedSymlink]) {
       runSpy.mockClear();
-      await expect(verifyStagedAppBundleSignature(stagedApp, skippedPath)).resolves.toBeUndefined();
-      expect(runSpy).toHaveBeenCalledTimes(2);
+      await expect(verifyStagedAppBundleSignature(stagedApp, badInstalledPath)).rejects.toThrow(
+        'Could not inspect installed app signing identity.',
+      );
+      expect(runSpy).not.toHaveBeenCalled();
     }
 
-    // Failing installed codesign -dv is non-fatal (installedTeam becomes null) and does not throw.
-    runSpy.mockImplementation(async (_cmd, args) => ({
-      stdout: '',
-      stderr: args.includes('--verify') ? '' : 'TeamIdentifier=TEAM123456\n',
-      exitCode: args.includes(installedApp) ? 1 : 0,
-    }));
-    await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).resolves.toBeUndefined();
+    // Failing installed codesign -dv, missing/ad-hoc TeamIdentifier, duplicate lines, or identifier mismatch fail closed.
+    for (const badInstalled of [
+      { exitCode: 1, stderr: validInstalledDisplay },
+      { exitCode: 0, stderr: 'Identifier=com.zaherg.mcp-gateway\nTeamIdentifier=not set\n' },
+      { exitCode: 0, stderr: 'Identifier=com.zaherg.mcp-gateway\nTeamIdentifier=BAD\n' },
+      {
+        exitCode: 0,
+        stderr:
+          'Identifier=com.zaherg.mcp-gateway\nTeamIdentifier=TEAM123456\nTeamIdentifier=TEAM123456\n',
+      },
+      { exitCode: 0, stderr: 'TeamIdentifier=TEAM123456\n' },
+      { exitCode: 0, stderr: 'Identifier=bad "quote"\nTeamIdentifier=TEAM123456\n' },
+    ]) {
+      runSpy.mockClear();
+      runSpy.mockResolvedValueOnce({ stdout: '', ...badInstalled });
+      await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).rejects.toThrow(
+        'Could not inspect installed app signing identity.',
+      );
+      expect(runSpy).toHaveBeenCalledTimes(1);
+    }
 
-    // Team mismatch throws TEAM_MISMATCH and is rethrown out of the try/catch.
+    // Mismatched expectedIdentifier fails closed before verifying stagedApp.
+    runSpy.mockClear();
+    runSpy.mockResolvedValueOnce({ stdout: '', stderr: validInstalledDisplay, exitCode: 0 });
+    await expect(
+      verifyStagedAppBundleSignature(stagedApp, installedApp, 'com.other.app'),
+    ).rejects.toThrow('Could not inspect installed app signing identity.');
+    expect(runSpy).toHaveBeenCalledTimes(1);
+
+    // Symlinked or missing stagedAppPath fails closed.
+    const symlinkStagedDirect = join(dir, 'SymlinkDirect.app');
+    await symlink(stagedApp, symlinkStagedDirect);
+    for (const badStaged of [symlinkStagedDirect, join(dir, 'MissingStaged.app')]) {
+      runSpy.mockClear();
+      runSpy.mockResolvedValueOnce({ stdout: '', stderr: validInstalledDisplay, exitCode: 0 });
+      await expect(verifyStagedAppBundleSignature(badStaged, installedApp)).rejects.toThrow(
+        'Staged update failed codesign integrity verification.',
+      );
+      expect(runSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // codesign --verify -R failure (ad-hoc signature, wrong team, wrong identifier, tampered files) rejects.
     runSpy.mockImplementation(async (_cmd, args) => ({
       stdout: '',
       stderr: args.includes('--verify')
-        ? ''
-        : args.includes(stagedApp)
-          ? 'TeamIdentifier=OTHER99999\n'
-          : 'TeamIdentifier=TEAM123456\n',
-      exitCode: 0,
+        ? 'test-requirement: code failed to satisfy'
+        : validInstalledDisplay,
+      exitCode: args.includes('--verify') ? 1 : 0,
     }));
-    await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).rejects.toThrow(
-      'Staged update signing TeamIdentifier does not match the installed app.',
-    );
-
-    runSpy.mockResolvedValue({ stdout: '', stderr: 'invalid signature', exitCode: 1 });
     await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).rejects.toThrow(
       'Staged update failed codesign integrity verification.',
-    );
-
-    runSpy.mockImplementation(async (_cmd, args) => ({
-      stdout: '',
-      stderr: args.includes('--verify') ? '' : 'cannot read',
-      exitCode: args.includes('--verify') ? 0 : 1,
-    }));
-    await expect(verifyStagedAppBundleSignature(stagedApp, installedApp)).rejects.toThrow(
-      'Could not inspect staged update signing identity.',
     );
 
     const selfExtraction = join(dir, 'self-extraction');
     await mkdir(selfExtraction, { recursive: true });
     const preparedPath = join(selfExtraction, '.electrobun-prepared-update.json');
-    await writeFile(preparedPath, JSON.stringify({ staging_path: stagedApp }), 'utf8');
     sdkState.appDataFolder = dir;
 
     const validManifest = {
@@ -877,85 +914,207 @@ describe('app-updater — support resolution & verification helpers', () => {
       artifact: { tarSha256: VALID_SHA256, tarSize: 1024 },
     };
 
-    const fetchSpy = mockFetchWith(async () => new Response(JSON.stringify(validManifest)));
-    runSpy.mockResolvedValue({ stdout: '', stderr: 'TeamIdentifier=not set\n', exitCode: 0 });
-    runSpy.mockClear();
+    const writeSealedVersion = async (
+      bundlePath: string,
+      override: Record<string, unknown> = {},
+    ) => {
+      const resources = join(bundlePath, 'Contents', 'Resources');
+      await mkdir(resources, { recursive: true });
+      await writeFile(
+        join(resources, 'version.json'),
+        JSON.stringify({
+          identifier: 'com.zaherg.mcp-gateway',
+          channel: 'stable',
+          version: '0.10.0',
+          hash: 'def5678',
+          ...override,
+        }),
+        'utf8',
+      );
+    };
 
-    // Trailing slashes in baseUrl are normalized.
-    const expectedUpdate = { version: '0.10.0', hash: 'def5678' };
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
-    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(
-      'https://updates.example.com/stable-macos-arm64-update-v2.json',
-    );
-    expect(runSpy).toHaveBeenCalled();
-
-    // Fetch network error falls through without aborting verification.
-    fetchSpy.mockRejectedValueOnce(new Error('network down'));
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
-
-    // Electrobun v2 streaming updates stage the extracted .app inside `<App>.app.prepared-<hash>`.
     const stagingContainer = join(dir, 'Installed.app.prepared-def5678');
     const nestedStagedApp = join(stagingContainer, 'Installed.app');
     await mkdir(nestedStagedApp, { recursive: true });
-    await writeFile(preparedPath, JSON.stringify({ staging_path: stagingContainer }), 'utf8');
+    await writeSealedVersion(nestedStagedApp);
+    const validPrepared = {
+      schema_version: 2,
+      version: '0.10.0',
+      hash: 'def5678',
+      staging_path: stagingContainer,
+    };
+    await writeFile(preparedPath, JSON.stringify(validPrepared), 'utf8');
+
+    const fetchSpy = mockFetchWith(async () => new Response(JSON.stringify(validManifest)));
+    runSpy.mockImplementation(async (_cmd, args) => ({
+      stdout: '',
+      stderr: args.includes('--verify') ? 'valid on disk' : validInstalledDisplay,
+      exitCode: 0,
+    }));
     runSpy.mockClear();
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
+
+    // Trailing slashes in baseUrl are normalized and nested v2 staged bundle passes end-to-end.
+    const expectedUpdate = { version: '0.10.0', hash: 'def5678' };
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).resolves.toBeUndefined();
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(
+      'https://updates.example.com/stable-macos-arm64-update-v2.json',
+    );
     expect(runSpy).toHaveBeenCalledWith('/usr/bin/codesign', [
       '--verify',
       '--deep',
       '--strict',
       '--verbose=2',
+      '-R',
+      expectedRequirement,
+      '--',
       nestedStagedApp,
     ]);
 
-    // Staging container with 2 .app bundles is rejected.
-    const multiAppContainer = join(dir, 'Installed.app.prepared-two');
-    await mkdir(join(multiAppContainer, 'One.app'), { recursive: true });
-    await mkdir(join(multiAppContainer, 'Two.app'), { recursive: true });
-    await writeFile(preparedPath, JSON.stringify({ staging_path: multiAppContainer }), 'utf8');
-    await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow(
+    // Bounded HTTPS 302 redirects (e.g. GitHub Releases) are followed cleanly.
+    fetchSpy.mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: 'https://objects.githubusercontent.example/v2.json' },
+      }),
+    );
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(validManifest), { status: 200 }));
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).resolves.toBeUndefined();
+
+    // Unsafe redirects (HTTP downgrade, embedded credentials, >5 hops) fail closed.
+    fetchSpy.mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: 'http://downgrade.example/v2.json' },
+      }),
+    );
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Update integrity manifest URL is not allowed.',
+    );
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: 'https://user:pass@updates.example.com/v2.json' },
+      }),
+    );
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Update integrity manifest URL is not allowed.',
+    );
+
+    for (let i = 0; i < 6; i++) {
+      fetchSpy.mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: `https://updates.example.com/hop-${i}.json` },
+        }),
+      );
+    }
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Update integrity manifest redirect failed.',
+    );
+
+    // Fetch network error, HTTP 404, and oversized manifests fail closed.
+    fetchSpy.mockRejectedValueOnce(new Error('network down'));
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'network down',
+    );
+
+    fetchSpy.mockResolvedValueOnce(new Response('not found', { status: 404 }));
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Update integrity manifest check failed (HTTP 404).',
+    );
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response('x'.repeat(64 * 1024 + 1), {
+        status: 200,
+        headers: { 'content-length': String(64 * 1024 + 1) },
+      }),
+    );
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Update integrity manifest exceeds size limit.',
+    );
+
+    // Staging container with 2 .app bundles, 0 bundles, symlinked nested .app, or symlinked container is rejected.
+    await mkdir(join(stagingContainer, 'Two.app'), { recursive: true });
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
       'Staged update failed codesign integrity verification.',
     );
 
-    const emptyStagingContainer = join(dir, 'Installed.app.prepared-empty');
+    // Empty staging container with matching expected hash is rejected.
+    const emptyStagingContainer = join(dir, 'Installed.app.prepared-empty12');
     await mkdir(emptyStagingContainer);
-    await writeFile(preparedPath, JSON.stringify({ staging_path: emptyStagingContainer }), 'utf8');
-    await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow(
-      'Staged update failed codesign integrity verification.',
+    const emptyManifest = { ...validManifest, hash: 'empty12' };
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(emptyManifest)));
+    await writeFile(
+      preparedPath,
+      JSON.stringify({ ...validPrepared, hash: 'empty12', staging_path: emptyStagingContainer }),
+      'utf8',
     );
+    await expect(
+      verifyDownloadedUpdate({ version: '0.10.0', hash: 'empty12' }, installedApp),
+    ).rejects.toThrow('Staged update failed codesign integrity verification.');
 
-    const symlinkNestedContainer = join(dir, 'Installed.app.prepared-symlink');
+    const symlinkNestedContainer = join(dir, 'Installed.app.prepared-symnest');
     await mkdir(symlinkNestedContainer);
     await symlink(stagedApp, join(symlinkNestedContainer, 'Installed.app'));
-    await writeFile(preparedPath, JSON.stringify({ staging_path: symlinkNestedContainer }), 'utf8');
-    await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow(
-      'Staged update failed codesign integrity verification.',
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ...validManifest, hash: 'symnest' })),
     );
+    await writeFile(
+      preparedPath,
+      JSON.stringify({ ...validPrepared, hash: 'symnest', staging_path: symlinkNestedContainer }),
+      'utf8',
+    );
+    await expect(
+      verifyDownloadedUpdate({ version: '0.10.0', hash: 'symnest' }, installedApp),
+    ).rejects.toThrow('Staged update failed codesign integrity verification.');
 
-    runSpy.mockClear();
-    const symlinkStagedApp = join(dir, 'SymlinkStaged.app');
-    await symlink(stagedApp, symlinkStagedApp);
-    await writeFile(preparedPath, JSON.stringify({ staging_path: symlinkStagedApp }), 'utf8');
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
-    expect(runSpy).not.toHaveBeenCalled();
+    const symlinkStagingContainer = join(dir, 'Installed.app.prepared-symdir1');
+    await symlink(stagedApp, symlinkStagingContainer);
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ...validManifest, hash: 'symdir1' })),
+    );
+    await writeFile(
+      preparedPath,
+      JSON.stringify({ ...validPrepared, hash: 'symdir1', staging_path: symlinkStagingContainer }),
+      'utf8',
+    );
+    await expect(
+      verifyDownloadedUpdate({ version: '0.10.0', hash: 'symdir1' }, installedApp),
+    ).rejects.toThrow('Staged update failed codesign integrity verification.');
+
+    // Schema v1 prepared record, mismatched version/hash/staging_path, corrupted JSON, missing file, rejecting appDataFolder, and symlinked preparedPath all fail closed.
+    for (const badPrepared of [
+      { schema_version: 1, version: '0.10.0', hash: 'def5678', retained_tar_path: '/tmp/x.tar' },
+      { ...validPrepared, version: '0.9.9' },
+      { ...validPrepared, hash: 'other99' },
+      { ...validPrepared, staging_path: stagedApp },
+    ]) {
+      await writeFile(preparedPath, JSON.stringify(badPrepared), 'utf8');
+      await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+        'Staged update record is missing or invalid.',
+      );
+    }
 
     await writeFile(preparedPath, '{corrupted-json', 'utf8');
-    await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow();
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow();
 
-    // Missing .electrobun-prepared-update.json (ENOENT) resolves cleanly.
     const emptyDataDir = await makeTempDir('mcp-gateway-updater-empty-');
     sdkState.appDataFolder = emptyDataDir;
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Staged update record is missing or invalid.',
+    );
 
-    // appDataFolder() rejecting resolves cleanly.
     sdkState.appDataFolderImpl = async () => {
       throw new Error('no appDataFolder');
     };
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'no appDataFolder',
+    );
     sdkState.appDataFolderImpl = null;
 
     const realPrepared = join(dir, 'real-prepared.json');
-    await writeFile(realPrepared, '{corrupted-json', 'utf8');
+    await writeFile(realPrepared, JSON.stringify(validPrepared), 'utf8');
     const symlinkDir = await makeTempDir('mcp-gateway-updater-symlink-');
     await mkdir(join(symlinkDir, 'self-extraction'), { recursive: true });
     await symlink(
@@ -963,7 +1122,34 @@ describe('app-updater — support resolution & verification helpers', () => {
       join(symlinkDir, 'self-extraction', '.electrobun-prepared-update.json'),
     );
     sdkState.appDataFolder = symlinkDir;
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Staged update record is missing or invalid.',
+    );
+
+    // Sealed staged bundle version.json mismatch and downgrade fail closed.
+    const metaContainer = join(dir, 'Installed.app.prepared-meta123');
+    const metaBundle = join(metaContainer, 'Installed.app');
+    await mkdir(metaBundle, { recursive: true });
+    sdkState.appDataFolder = dir;
+    await writeFile(
+      preparedPath,
+      JSON.stringify({ ...validPrepared, hash: 'meta123', staging_path: metaContainer }),
+      'utf8',
+    );
+    for (const badSealed of [
+      { identifier: 'com.other.app', hash: 'meta123' },
+      { channel: 'dev', hash: 'meta123' },
+      { version: '0.8.0', hash: 'meta123' },
+      { hash: 'wronghash' },
+    ]) {
+      await writeSealedVersion(metaBundle, badSealed);
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...validManifest, hash: 'meta123' })),
+      );
+      await expect(
+        verifyDownloadedUpdate({ version: '0.10.0', hash: 'meta123' }, installedApp),
+      ).rejects.toThrow('Staged update bundle metadata does not match the expected update.');
+    }
 
     sdkState.appDataFolder = '';
     for (const [body, status, msg] of [
@@ -972,7 +1158,7 @@ describe('app-updater — support resolution & verification helpers', () => {
       ['[]', 200, 'Update integrity manifest must be an object.'],
     ] as const) {
       fetchSpy.mockResolvedValueOnce(new Response(body, { status }));
-      await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow(msg);
+      await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(msg);
     }
 
     for (const badManifest of [
@@ -989,7 +1175,7 @@ describe('app-updater — support resolution & verification helpers', () => {
       { ...validManifest, artifact: { tarSha256: VALID_SHA256, tarSize: 512 * 1024 * 1024 + 1 } },
     ]) {
       fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(badManifest), { status: 200 }));
-      await expect(verifyDownloadedUpdate(expectedUpdate)).rejects.toThrow(
+      await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
         'Downloaded update failed integrity manifest verification.',
       );
     }
@@ -999,22 +1185,108 @@ describe('app-updater — support resolution & verification helpers', () => {
       fetchSpy.mockResolvedValueOnce(
         new Response(JSON.stringify({ ...validManifest, hash: badHash }), { status: 200 }),
       );
-      await expect(verifyDownloadedUpdate({ version: '0.10.0' })).rejects.toThrow(
+      await expect(verifyDownloadedUpdate({ version: '0.10.0' }, installedApp)).rejects.toThrow(
         'Downloaded update failed integrity manifest verification.',
       );
     }
+  });
 
-    fetchSpy.mockResolvedValueOnce(new Response('not found', { status: 404 }));
-    await expect(verifyDownloadedUpdate(expectedUpdate)).resolves.toBeUndefined();
+  test('rejects an ad-hoc signed bundle with newline-injected TeamIdentifier using real codesign', async () => {
+    const dir = await makeTempDir('mcp-gateway-adhoc-');
+    const installedApp = join(dir, 'Installed.app');
+    const evilApp = join(dir, 'Evil.app');
+    await mkdir(installedApp);
+    await mkdir(join(evilApp, 'Contents', 'MacOS'), { recursive: true });
+    await copyFile('/bin/echo', join(evilApp, 'Contents', 'MacOS', 'evil'));
+    await writeFile(
+      join(evilApp, 'Contents', 'Info.plist'),
+      '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>evil</string><key>CFBundleIdentifier</key><string>com.zaherg.mcp-gateway</string></dict></plist>',
+      'utf8',
+    );
+    const sign = await processModule.runCommand('/usr/bin/codesign', [
+      '-f',
+      '-s',
+      '-',
+      '--identifier',
+      'com.zaherg.mcp-gateway\nTeamIdentifier=TEAM123456',
+      '--',
+      evilApp,
+    ]);
+    expect(sign.exitCode).toBe(0);
+
+    const realRunCommand = processModule.runCommand;
+    const runSpy = trackSpy(spyOn(processModule, 'runCommand'));
+    runSpy.mockImplementation((cmd, args) => {
+      if (args.includes(installedApp))
+        return Promise.resolve({
+          stdout: '',
+          stderr: 'Identifier=com.zaherg.mcp-gateway\nTeamIdentifier=TEAM123456\n',
+          exitCode: 0,
+        });
+      return realRunCommand(cmd, args);
+    });
+
+    await expect(
+      verifyStagedAppBundleSignature(evilApp, installedApp, 'com.zaherg.mcp-gateway'),
+    ).rejects.toThrow('Staged update failed codesign integrity verification.');
   });
 });
 
 describe('AppUpdater', () => {
+  const stageValidUpdate = async (version = '0.10.0', hash = 'def5678') => {
+    const stageRoot = await makeTempDir('mcp-gateway-staged-');
+    const installedApp = join(stageRoot, 'Installed.app');
+    const stagingContainer = `${installedApp}.prepared-${hash}`;
+    const nestedResources = join(stagingContainer, 'Installed.app', 'Contents', 'Resources');
+    await mkdir(installedApp, { recursive: true });
+    await mkdir(nestedResources, { recursive: true });
+    await writeFile(
+      join(nestedResources, 'version.json'),
+      JSON.stringify({
+        identifier: sdkState.localInfo.identifier,
+        channel: 'stable',
+        version,
+        hash,
+      }),
+      'utf8',
+    );
+    await mkdir(join(stageRoot, 'self-extraction'), { recursive: true });
+    await writeFile(
+      join(stageRoot, 'self-extraction', '.electrobun-prepared-update.json'),
+      JSON.stringify({
+        schema_version: 2,
+        version,
+        hash,
+        staging_path: stagingContainer,
+      }),
+      'utf8',
+    );
+    sdkState.appDataFolder = stageRoot;
+    trackSpy(spyOn(processModule, 'runCommand')).mockImplementation(async (_cmd, args) => ({
+      stdout: '',
+      stderr: args.includes('--verify')
+        ? 'valid on disk'
+        : `Identifier=${sdkState.localInfo.identifier}\nTeamIdentifier=TEAM123456\n`,
+      exitCode: 0,
+    }));
+    const manifest = {
+      schemaVersion: 1,
+      identifier: sdkState.localInfo.identifier,
+      channel: 'stable',
+      version,
+      hash,
+      artifact: { tarSha256: VALID_SHA256, tarSize: 1024 },
+    };
+    mockFetchWith(async () => new Response(JSON.stringify(manifest)));
+    return installedApp;
+  };
+
   const createTestUpdater = async (
     opts: Partial<{
       dir: string;
       supported: boolean;
       installedVersion: string | null;
+      installedAppPath: string;
       preferenceRaw: string;
       preferenceMode: number;
       automaticUpdates: boolean;
@@ -1036,7 +1308,13 @@ describe('AppUpdater', () => {
     const { coordinator, failures } = makeQuitCoordinator(opts.cleanup);
     const quit = opts.quit ?? coordinator;
     const installedVersion = opts.installedVersion !== undefined ? opts.installedVersion : '0.9.0';
-    const cfg = { dataDirectory: dir, supported: opts.supported ?? true, installedVersion, quit };
+    const cfg = {
+      dataDirectory: dir,
+      supported: opts.supported ?? true,
+      installedVersion,
+      installedAppPath: opts.installedAppPath,
+      quit,
+    };
     return {
       dir,
       prefPath,
@@ -1320,14 +1598,17 @@ describe('AppUpdater', () => {
     checkRejectGate.reject(new Error('network abort'));
     expect((await pendingCheckErr).phase).toBe('checking');
 
-    mockFetchWith(async () => new Response('not found', { status: 404 }));
+    const installedApp091 = await stageValidUpdate('0.9.1');
     let downloadCalls = 0;
     sdkState.checkForUpdateImpl = async () => availInfo('0.9.1');
     sdkState.downloadUpdateImpl = async () => {
       downloadCalls++;
       sdkState.updateInfo = readyInfo('0.9.1');
     };
-    const { updater: autoUpdater } = await createTestUpdater({ automaticUpdates: true });
+    const { updater: autoUpdater } = await createTestUpdater({
+      automaticUpdates: true,
+      installedAppPath: installedApp091,
+    });
     await autoUpdater.start();
     await autoUpdater.check();
     await flushMicrotasks();
@@ -1348,8 +1629,11 @@ describe('AppUpdater', () => {
   });
 
   test('download(), performDownload(), installUpdate(), restart(), and seedFromSdk() cover verification failures, cleanup failures, stop mid-download, and statusHistory seeding', async () => {
-    mockFetchWith(async () => new Response('not found', { status: 404 }));
-    const { updater } = await createTestUpdater({ automaticUpdates: false });
+    const installedApp010 = await stageValidUpdate('0.10.0');
+    const { updater } = await createTestUpdater({
+      automaticUpdates: false,
+      installedAppPath: installedApp010,
+    });
     await updater.start();
     await expect(updater.download()).rejects.toThrow(
       'No eligible update is available to download.',
@@ -1467,7 +1751,7 @@ describe('AppUpdater', () => {
     expect(stoppedDuringVerify.status().phase).toBe('downloading');
 
     // installUpdate() auto-restarting after download, skipping restart on stop() mid-download, and failing if restart() rejects.
-    mockFetchWith(async () => new Response('not found', { status: 404 }));
+    await stageValidUpdate('0.10.0');
     const launchEntry = { status: 'launching-new-version' as const, message: 'ok', timestamp: 0 };
     let autoInstallApplyCalls = 0;
     sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
@@ -1480,7 +1764,11 @@ describe('AppUpdater', () => {
     };
     sdkState.updateInfo = makeUpdateInfo();
     sdkState.statusHistory = [];
-    const { updater: autoInstall } = await createTestUpdater({ automaticUpdates: false });
+    const autoInstalledApp = await stageValidUpdate('0.10.0');
+    const { updater: autoInstall } = await createTestUpdater({
+      automaticUpdates: false,
+      installedAppPath: autoInstalledApp,
+    });
     await autoInstall.start();
     await autoInstall.check();
     await autoInstall.installUpdate();
@@ -1518,6 +1806,7 @@ describe('AppUpdater', () => {
     sdkState.statusHistory = [];
     const { updater: installRestartFail } = await createTestUpdater({
       automaticUpdates: false,
+      installedAppPath: autoInstalledApp,
       cleanup: async () => {
         throw new Error('cleanup exploded');
       },
@@ -1540,7 +1829,11 @@ describe('AppUpdater', () => {
     const cleanup = async () => {
       cleanupCount++;
     };
-    const ok = await createTestUpdater({ automaticUpdates: false, cleanup });
+    const ok = await createTestUpdater({
+      automaticUpdates: false,
+      installedAppPath: autoInstalledApp,
+      cleanup,
+    });
     await ok.updater.start();
     await expect(ok.updater.restart()).rejects.toThrow('No verified update is ready to install.');
 
@@ -1554,9 +1847,10 @@ describe('AppUpdater', () => {
       error: 'Update integrity manifest check failed (HTTP 500).',
     });
 
-    mockFetchWith(async () => new Response('not found', { status: 404 }));
+    const restartInstalledApp = await stageValidUpdate('0.10.0');
     const { updater: cleanupFailUpdater } = await createTestUpdater({
       dir: ok.dir,
+      installedAppPath: restartInstalledApp,
       cleanup: async () => {
         throw new Error('close failed');
       },
@@ -1568,7 +1862,10 @@ describe('AppUpdater', () => {
     cleanupFailUpdater.stop();
 
     // applyUpdate resolves without 'launching-new-version' — failed history entry message.
-    const noLaunchWithErr = await createTestUpdater({ dir: ok.dir });
+    const noLaunchWithErr = await createTestUpdater({
+      dir: ok.dir,
+      installedAppPath: restartInstalledApp,
+    });
     await noLaunchWithErr.updater.start();
     sdkState.statusHistory = [];
     sdkState.applyUpdateImpl = async () => {
@@ -1588,7 +1885,10 @@ describe('AppUpdater', () => {
     noLaunchWithErr.updater.stop();
 
     // applyUpdate resolves without 'launching-new-version' and without any failed entry — fallback message.
-    const noLaunchFallback = await createTestUpdater({ dir: ok.dir });
+    const noLaunchFallback = await createTestUpdater({
+      dir: ok.dir,
+      installedAppPath: restartInstalledApp,
+    });
     await noLaunchFallback.updater.start();
     sdkState.statusHistory = [];
     sdkState.applyUpdateImpl = async () => {};
@@ -1601,19 +1901,30 @@ describe('AppUpdater', () => {
     });
     noLaunchFallback.updater.stop();
 
+    const okRestart = await createTestUpdater({
+      dir: ok.dir,
+      automaticUpdates: false,
+      installedAppPath: restartInstalledApp,
+      cleanup,
+    });
+    await okRestart.updater.start();
     sdkState.applyUpdateImpl = async () => {
-      expect(ok.coordinator.updateRestartActive()).toBe(true);
+      expect(okRestart.coordinator.updateRestartActive()).toBe(true);
       sdkState.statusHistory.push(launchEntry);
     };
-    const restartStatus = await ok.updater.restart();
+    const restartStatus = await okRestart.updater.restart();
     expect(cleanupCount).toBe(1);
     expect(restartStatus.phase).toBe('pending');
-    expect(ok.coordinator.updateRestartActive()).toBe(false);
-    expect(ok.failures).toEqual([]);
-    expect(ok.updater.status().phase).toBe('restarting');
+    expect(okRestart.coordinator.updateRestartActive()).toBe(false);
+    expect(okRestart.failures).toEqual([]);
+    expect(okRestart.updater.status().phase).toBe('restarting');
+    okRestart.updater.stop();
     ok.updater.stop();
 
-    const fail = await createTestUpdater({ dir: ok.dir });
+    const fail = await createTestUpdater({
+      dir: ok.dir,
+      installedAppPath: restartInstalledApp,
+    });
     await fail.updater.start();
     sdkState.statusHistory = [];
     sdkState.applyUpdateImpl = async () => {
@@ -1629,7 +1940,11 @@ describe('AppUpdater', () => {
 
     const { coordinator: quitCoordinator } = makeQuitCoordinator();
     quitCoordinator.armQuit();
-    const { updater: blocked } = await createTestUpdater({ dir: ok.dir, quit: quitCoordinator });
+    const { updater: blocked } = await createTestUpdater({
+      dir: ok.dir,
+      installedAppPath: restartInstalledApp,
+      quit: quitCoordinator,
+    });
     await blocked.start();
     await expect(blocked.restart()).rejects.toThrow(
       'Quit cleanup has started. Retry Quit to close the app.',
@@ -1670,7 +1985,10 @@ describe('AppUpdater', () => {
       applyCalls++;
       sdkState.statusHistory.push(launchEntry);
     };
-    const { updater: seededUpdater } = await createTestUpdater({ automaticUpdates: false });
+    const { updater: seededUpdater } = await createTestUpdater({
+      automaticUpdates: false,
+      installedAppPath: restartInstalledApp,
+    });
     expect(await seededUpdater.start()).toMatchObject(ready010);
     expect((await seededUpdater.installUpdate()).phase).toBe('restarting');
     expect(applyCalls).toBe(1);
@@ -1712,7 +2030,11 @@ describe('AppUpdater', () => {
       return makeUpdateInfo({ version: '0.9.0' });
     };
 
-    const { updater } = await createTestUpdater({ automaticUpdates: true });
+    const scheduledInstalledApp = await stageValidUpdate('0.10.0');
+    const { updater } = await createTestUpdater({
+      automaticUpdates: true,
+      installedAppPath: scheduledInstalledApp,
+    });
     await updater.start();
     expect(timeoutCallbacks).toHaveLength(1);
     expect(intervalCallbacks).toHaveLength(1);
@@ -1754,7 +2076,6 @@ describe('AppUpdater', () => {
     expect(checkCalls).toBe(3);
 
     // Trigger ready phase via performDownload, verify scheduledCheck skips.
-    mockFetchWith(async () => new Response('not found', { status: 404 }));
     emitSdkStatus('idle');
     sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
     sdkState.downloadUpdateImpl = async () => {

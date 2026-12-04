@@ -205,16 +205,32 @@ export class McpGatewayController implements GatewayController {
     };
   }
 
+  private registerConfigSecrets(config: GatewayConfig) {
+    const secrets: string[] = [];
+    if (config.gateway.token) secrets.push(config.gateway.token);
+    for (const server of Object.values(config.mcpServers)) {
+      if (server.token) secrets.push(server.token);
+      if (server.env) secrets.push(...Object.values(server.env));
+    }
+    if (secrets.length > 0) this.logs.registerSecrets(secrets);
+  }
+
   private async parse(text: string) {
     const { file, slots } = parseConfigWithSlots(text, process.env, this.store.format);
     const refs = keyRefs(file);
-    if (refs.length === 0) return { config: resolveKeys(file, new Map()), slots };
+    if (refs.length === 0) {
+      const config = resolveKeys(file, new Map());
+      this.registerConfigSecrets(config);
+      return { config, slots };
+    }
     if (!this.keys)
       throw failure(
         'KeyUnavailable',
         'Keys stored in Keychain need the signed MCP Gateway app. Generate a new key to use this build.',
       );
-    return { config: resolveKeys(file, await this.keys.get(refs)), slots };
+    const config = resolveKeys(file, await this.keys.get(refs));
+    this.registerConfigSecrets(config);
+    return { config, slots };
   }
 
   private keyMigration() {

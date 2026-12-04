@@ -358,7 +358,7 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
       argv: ['--initial'],
     });
 
-    // Stop server via row Stop icon button -> 404 while gateway stays running
+    // Stop server via row Stop icon button -> disabled exclusive-key server hides per-server key (401) and returns 404 to global key while gateway stays running
     fireEvent.click(view.getByRole('button', { name: 'Stop' }));
     await view.findByRole('button', { name: 'Start' });
     const disabledRes = await postModernJsonRpc(endpointUrl, serverHeaders, {
@@ -367,8 +367,21 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
       method: 'tools/list',
       params: { _meta: modernMeta() },
     });
-    expect(disabledRes.status).toBe(404);
+    expect(disabledRes.status).toBe(401);
     await disabledRes.text();
+
+    const disabledGlobalRes = await postModernJsonRpc(
+      endpointUrl,
+      { Authorization: `Bearer ${globalToken}` },
+      {
+        jsonrpc: '2.0',
+        id: 120,
+        method: 'tools/list',
+        params: { _meta: modernMeta() },
+      },
+    );
+    expect(disabledGlobalRes.status).toBe(404);
+    await disabledGlobalRes.text();
 
     // Start server back up via row Play icon button -> remounted and returns 200
     fireEvent.click(view.getByRole('button', { name: 'Start' }));

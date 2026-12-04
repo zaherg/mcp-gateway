@@ -74,12 +74,19 @@ export const openNativeKeychain = (libraryPath: string): NativeKeychain => {
       const serviceBuf = cstring(service);
       const accountBuf = cstring(account);
       const buffer = Buffer.alloc(KEYCHAIN_BUFFER_BYTES);
-      const length = mcp_keychain_get(ptr(serviceBuf), ptr(accountBuf), ptr(buffer), buffer.length);
-      if (length < 0) return null;
       try {
+        const length = mcp_keychain_get(
+          ptr(serviceBuf),
+          ptr(accountBuf),
+          ptr(buffer),
+          buffer.length,
+        );
+        if (length < 0) return null;
         return new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length));
       } catch {
         return null;
+      } finally {
+        buffer.fill(0);
       }
     },
     set: (service, account, value) => {
@@ -87,9 +94,13 @@ export const openNativeKeychain = (libraryPath: string): NativeKeychain => {
       const serviceBuf = cstring(service);
       const accountBuf = cstring(account);
       const valueBuf = Buffer.from(value, 'utf8');
-      return (
-        mcp_keychain_set(ptr(serviceBuf), ptr(accountBuf), ptr(valueBuf), valueBuf.length) === 0
-      );
+      try {
+        return (
+          mcp_keychain_set(ptr(serviceBuf), ptr(accountBuf), ptr(valueBuf), valueBuf.length) === 0
+        );
+      } finally {
+        valueBuf.fill(0);
+      }
     },
   };
 };

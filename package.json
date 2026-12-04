@@ -1,6 +1,6 @@
 {
     "name": "mcp-gateway",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "type": "module",
     "description": "A macOS menu-bar app for independently exposing local stdio MCP servers on a trusted LAN.",
     "repository": {
@@ -20,6 +20,7 @@
         "typecheck": "tsc --noEmit",
         "lint": "biome check src tests scripts *.ts",
         "format": "biome check --write --linter-enabled=false src tests scripts *.ts *.json",
+        "verify:security": "bun .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway security --static",
         "ui:build": "vite build"
     },
     "dependencies": {

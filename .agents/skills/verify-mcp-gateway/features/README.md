@@ -45,6 +45,6 @@ Keep implementation details out of the map. Name only user paths, stable handles
 
 - [Gateway lifecycle and menu-bar control](./gateway-lifecycle.md) covers starting and stopping the gateway, menu-bar status, copying the gateway URL, and closing/reopening the window.
 - [Stdio MCP endpoints and protocol compatibility](./stdio-mcp-endpoints.md) covers stateless `2026-07-28` and session-based `2025-11-25` MCP calls against real stdio servers, tray server toggles, and full-stack server CRUD/testing.
-- [Authentication and HTTP policy guards](./endpoint-security.md) covers global and per-server bearer tokens, `Host`/`Origin`/method enforcement, and signed-build Keychain gating.
+- [Authentication and HTTP policy guards](./endpoint-security.md) covers global and per-server bearer tokens, perimeter-before-auth `Host`/`Origin`/method enforcement, disabled server key hiding, auth failure throttling and `DELETE` headroom, continuation leak and ReDoS guards, updater/build/keychain hardening, and signed-build Keychain gating.
 - [Configuration, settings, and live reload](./configuration-and-reload.md) covers first-run `0600` creation, Settings and Authoritative configuration views, live hot-reload, and invalid-config blocking/recovery.
 - [Diagnostic logs and window navigation](./diagnostic-logs.md) covers navigating to Logs, observing real in-memory controller/backend entries, verifying refused requests are omitted, and full-stack filter/clear checks.

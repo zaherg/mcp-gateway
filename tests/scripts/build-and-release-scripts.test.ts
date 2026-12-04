@@ -26,12 +26,14 @@ import {
   buildPlan,
   captureCommand,
   ELECTROBUN_CLI,
+  PINNED_TOOLCHAIN_DIGESTS,
   PROJECT_ROOT,
   prepareToolchain,
   runCheckedCommand,
   runForeground,
   toolchainEnvironment,
   validateBuildHost,
+  verifyToolchainLock,
 } from '../../scripts/toolchain';
 import {
   APPLE_SECRET_ENV_NAMES,
@@ -404,7 +406,7 @@ describe('scripts/build-config.ts', () => {
 });
 
 describe('scripts/toolchain.ts', () => {
-  test('exports PROJECT_ROOT, ELECTROBUN_CLI, and toolchainEnvironment paths', async () => {
+  test('exports PROJECT_ROOT, ELECTROBUN_CLI, and toolchainEnvironment paths without Apple secrets', async () => {
     expect(await pathExists(join(PROJECT_ROOT, 'package.json'))).toBe(true);
     expect(ELECTROBUN_CLI).toBe(
       resolve(PROJECT_ROOT, 'node_modules/electrobun/bin/electrobun.cjs'),
@@ -412,6 +414,33 @@ describe('scripts/toolchain.ts', () => {
     expect(toolchainEnvironment.HUTCH_HOME).toBe(resolve(PROJECT_ROOT, '.hutch-home'));
     expect(toolchainEnvironment.TMPDIR).toBe(resolve(PROJECT_ROOT, '.cache/tmp'));
     expect(toolchainEnvironment.BUN_INSTALL_CACHE_DIR).toBe(resolve(PROJECT_ROOT, '.cache/bun'));
+    expect('APPLE_ID' in toolchainEnvironment).toBe(false);
+    expect('APPLE_TEAM_ID' in toolchainEnvironment).toBe(false);
+    expect('APPLE_APP_PASSWORD' in toolchainEnvironment).toBe(false);
+
+    // verifyToolchainLock rejects missing and tampered lockfiles.
+    const scratch = await makeTempDir('bear-mcp-lock-');
+    await expect(verifyToolchainLock(join(scratch, 'missing.lock'))).rejects.toThrow(
+      'Missing or invalid .hutch/dependencies.lock.',
+    );
+    const tamperedPath = join(scratch, 'tampered.lock');
+    await writeFile(
+      tamperedPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        objects: [
+          {
+            product: 'cottontail',
+            platform: 'macos-arm64',
+            version: PINNED_TOOLCHAIN_DIGESTS.cottontail.version,
+            archiveSha256: '0'.repeat(64),
+          },
+        ],
+      }),
+    );
+    await expect(verifyToolchainLock(tamperedPath)).rejects.toThrow(
+      'Pinned toolchain digest mismatch',
+    );
   });
 
   test('validateBuildHost passes on darwin/arm64 and rejects unsupported hosts', () => {

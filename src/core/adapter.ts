@@ -47,6 +47,7 @@ const SHUTDOWN_MS = 8_000;
 export const MODERN_VERSION = '2026-07-28';
 const CONTINUATION_TIMEOUT = 300_000;
 const RETAINED_CHILD_LIMIT = 64;
+const RETAINED_PROCESS_LIMIT = 4;
 const FINISH_GRACE_MS = 5_000;
 const HEADER_MISMATCH = -32020;
 const SERVER_ERROR = -32000;
@@ -308,10 +309,28 @@ interface RetainedFlow {
 class RetainedChildren {
   private readonly entries = new Map<string, { flow: RetainedFlow; state: unknown }>();
   private readonly flows = new WeakMap<ModernChild, RetainedFlow>();
+  private readonly activeFlows = new Set<RetainedFlow>();
   private readonly closing = new Set<Promise<void>>();
   private closed = false;
 
-  constructor(private readonly options: { idleMs: number; limit: number; logger: GatewayLogger }) {}
+  constructor(
+    private readonly options: {
+      idleMs: number;
+      limit: number;
+      maxChildren: number;
+      logger: GatewayLogger;
+    },
+  ) {}
+
+  private evictExcessChildren() {
+    if (this.activeFlows.size <= this.options.maxChildren) return;
+    for (const flow of [...this.activeFlows]) {
+      if (this.activeFlows.size <= this.options.maxChildren) break;
+      if (flow.busy) continue;
+      this.activeFlows.delete(flow);
+      void this.discard(flow.child);
+    }
+  }
 
   retain(state: unknown, child: ModernChild) {
     let flow = this.flows.get(child);
@@ -319,6 +338,8 @@ class RetainedChildren {
       flow = { child, handles: new Set(), waiters: new Set(), busy: true };
       this.flows.set(child, flow);
     }
+    this.activeFlows.delete(flow);
+    this.activeFlows.add(flow);
     const handle = `sgw:${randomUUID()}`;
     flow.handles.add(handle);
     this.entries.set(handle, { flow, state });
@@ -334,6 +355,7 @@ class RetainedChildren {
           void this.discard(previous.flow.child);
       }
     }
+    this.evictExcessChildren();
     return handle;
   }
 
@@ -348,6 +370,8 @@ class RetainedChildren {
         detachChild(flow.child);
         this.entries.delete(handle);
         this.entries.set(handle, binding);
+        this.activeFlows.delete(flow);
+        this.activeFlows.add(flow);
         return { child: flow.child, state: binding.state };
       }
       await new Promise<void>((resolve) => {
@@ -364,13 +388,18 @@ class RetainedChildren {
 
   async release(child: ModernChild) {
     const flow = this.flows.get(child);
-    if (this.closed || !flow || flow.handles.size === 0) return this.discard(child);
+    if (this.closed || !flow || flow.handles.size === 0) {
+      await this.discard(child);
+      return false;
+    }
     flow.busy = false;
     clearTimeout(flow.timer);
     child.onmessage = () => {};
     child.onerror = child.onclose = () => void this.discard(child);
     flow.timer = setTimeout(() => void this.discard(child), this.options.idleMs);
     for (const done of flow.waiters) done();
+    this.evictExcessChildren();
+    return this.flows.has(child);
   }
 
   async discard(child: ModernChild) {
@@ -380,6 +409,7 @@ class RetainedChildren {
       for (const handle of flow.handles) this.entries.delete(handle);
       flow.handles.clear();
       this.flows.delete(child);
+      this.activeFlows.delete(flow);
       for (const done of flow.waiters) done();
     }
     detachChild(child);
@@ -418,8 +448,13 @@ const statusForError = (code: number) =>
 
 class ModernRequest {
   private awaitingReply = false;
+  private retainedThisCall = false;
   private readonly message: JSONRPCMessage;
-  private pendingQuery?: { id: string; resolve: (m: JSONRPCMessage) => void };
+  private pendingQuery?: {
+    id: string;
+    resolve: (m: JSONRPCMessage) => void;
+    reject: (error: Error) => void;
+  };
   private readonly done = Promise.withResolvers<void>();
   private sse = false;
   private terminalDelivered = false;
@@ -496,10 +531,16 @@ class ModernRequest {
       }
       this.done.resolve();
     }
+    const hadPendingQuery = this.pendingQuery !== undefined;
+    if (this.pendingQuery) {
+      const { reject } = this.pendingQuery;
+      this.pendingQuery = undefined;
+      reject(new Error('Request closed'));
+    }
     try {
-      await (!this.failed && !this.awaitingReply
-        ? retained.release(child)
-        : retained.discard(child));
+      if (!this.failed && !this.awaitingReply && !hadPendingQuery && this.retainedThisCall) {
+        if (await retained.release(child)) this.at.releaseWork();
+      } else await retained.discard(child);
     } finally {
       active.delete(this.stop);
     }
@@ -580,7 +621,8 @@ class ModernRequest {
         outbound.result.resultType === 'input_required' &&
         (outbound.result.requestState === undefined ||
           typeof outbound.result.requestState === 'string')
-      )
+      ) {
+        this.retainedThisCall = true;
         outbound = {
           ...outbound,
           result: {
@@ -588,6 +630,7 @@ class ModernRequest {
             requestState: retained.retain(outbound.result.requestState, child),
           },
         };
+      }
     }
     this.sendOutbound(outbound, status);
   }
@@ -596,7 +639,7 @@ class ModernRequest {
     if (this.stopPromise) throw new Error('Request closed');
     const id = randomUUID();
     const { promise, resolve, reject } = Promise.withResolvers<JSONRPCMessage>();
-    this.pendingQuery = { id, resolve };
+    this.pendingQuery = { id, resolve, reject };
     const { progressToken: _, ...meta } = asRecord(callMeta);
     void this.at.child
       .send({
@@ -605,7 +648,10 @@ class ModernRequest {
         method: 'tools/list',
         params: { _meta: meta, ...(cursor === undefined ? {} : { cursor }) },
       })
-      .catch(reject);
+      .catch((error: unknown) => {
+        if (this.pendingQuery?.id === id) this.pendingQuery = undefined;
+        reject(error);
+      });
     const result = await promise;
     if ('error' in result) throw new Error(`tools/list failed: ${result.error.message}`);
     if (!('result' in result) || !isRecord(result.result))
@@ -753,7 +799,8 @@ export const createMount = (
           try {
             this.onmessage?.(JSONRPCMessageSchema.parse(JSON.parse(line)));
           } catch {
-            logger.error('Child non-JSON message:', line);
+            if (logTraffic) logger.error('Child non-JSON message:', line);
+            else logger.error('Child non-JSON message suppressed to protect private data.');
           }
         },
         (error) => child.stdout.destroy(error),
@@ -800,6 +847,7 @@ export const createMount = (
     const retained = new RetainedChildren({
       idleMs: CONTINUATION_TIMEOUT,
       limit: RETAINED_CHILD_LIMIT,
+      maxChildren: RETAINED_PROCESS_LIMIT,
       logger,
     });
     const sessions = server.legacyProtocol

@@ -14,13 +14,17 @@ const PREFERENCE_FILE = 'updates.json';
 const STABLE_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const SAFE_HASH = /^[a-z0-9]{1,13}$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
+const TEAM_ID = /^[A-Z0-9]{10}$/;
+const BUNDLE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/;
 const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_MANIFEST_REDIRECTS = 5;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const STARTUP_DELAY_MS = 10_000;
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 const POLL_INTERVAL_MS = 60 * 60 * 1_000;
 const PREFERENCE_ERROR =
   'Update preferences are invalid or unsafe. Background updates are disabled.';
-const TEAM_MISMATCH = 'Staged update signing TeamIdentifier does not match the installed app.';
 const NO_PROGRESS = { progressPercent: null, downloadedBytes: null, totalBytes: null } as const;
 const READY_PROGRESS = { progressPercent: 100, downloadedBytes: null, totalBytes: null } as const;
 const DOWNLOADING_STATUSES = new Set(
@@ -53,39 +57,153 @@ export const resolveUpdateSupport = async () => {
   };
 };
 
-const extractTeamId = (s: { stdout: string; stderr: string }) =>
-  /^TeamIdentifier=(.+)$/m.exec(`${s.stdout}\n${s.stderr}`)?.[1]?.trim() ?? null;
+const singleCodesignField = (s: { stdout: string; stderr: string }, prefix: string) => {
+  let found: string | null = null;
+  for (const line of `${s.stdout}\n${s.stderr}`.split(/\r?\n/)) {
+    if (!line.startsWith(prefix)) continue;
+    if (found !== null) return null;
+    found = line.slice(prefix.length).trim();
+  }
+  return found;
+};
 
 const isRealDir = async (path: string) => {
-  const stat = await lstat(path);
-  return stat.isDirectory() && !stat.isSymbolicLink();
+  try {
+    const stat = await lstat(path);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
 };
 
 export const verifyStagedAppBundleSignature = async (
   stagedAppPath: string,
   installedAppPath = resolve(dirname(process.execPath), '..', '..'),
+  expectedIdentifier?: string,
 ) => {
   const codesign = (...args: string[]) => runCommand('/usr/bin/codesign', args);
+  if (!installedAppPath.endsWith('.app') || !(await isRealDir(installedAppPath)))
+    throw new Error('Could not inspect installed app signing identity.');
+  const installed = await codesign('-dv', '--verbose=4', '--', installedAppPath);
+  if (installed.exitCode !== 0)
+    throw new Error('Could not inspect installed app signing identity.');
+  const installedTeam = singleCodesignField(installed, 'TeamIdentifier=');
+  const installedIdentifier = singleCodesignField(installed, 'Identifier=');
+  const identifier = expectedIdentifier ?? installedIdentifier;
   if (
-    (await codesign('--verify', '--deep', '--strict', '--verbose=2', stagedAppPath)).exitCode !== 0
+    !installedTeam ||
+    !TEAM_ID.test(installedTeam) ||
+    !identifier ||
+    !BUNDLE_IDENTIFIER.test(identifier) ||
+    (expectedIdentifier && installedIdentifier !== expectedIdentifier)
   )
+    throw new Error('Could not inspect installed app signing identity.');
+  if (!(await isRealDir(stagedAppPath)))
     throw new Error('Staged update failed codesign integrity verification.');
-  const staged = await codesign('-dv', '--verbose=4', stagedAppPath);
-  if (staged.exitCode !== 0) throw new Error('Could not inspect staged update signing identity.');
+  const requirement = `=anchor apple generic and identifier "${identifier}" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "${installedTeam}"`;
+  const verified = await codesign(
+    '--verify',
+    '--deep',
+    '--strict',
+    '--verbose=2',
+    '-R',
+    requirement,
+    '--',
+    stagedAppPath,
+  );
+  if (verified.exitCode !== 0)
+    throw new Error('Staged update failed codesign integrity verification.');
+};
+
+const isRealFile = async (path: string) => {
   try {
-    if (installedAppPath.endsWith('.app') && (await isRealDir(installedAppPath))) {
-      const installed = await codesign('-dv', '--verbose=4', installedAppPath);
-      const installedTeam = installed.exitCode === 0 ? extractTeamId(installed) : null;
-      if (installedTeam && installedTeam !== 'not set' && extractTeamId(staged) !== installedTeam)
-        throw new Error(TEAM_MISMATCH);
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message === TEAM_MISMATCH) throw error;
+    const stat = await lstat(path);
+    return stat.isFile() && !stat.isSymbolicLink();
+  } catch {
+    return false;
   }
 };
 
+const isNewerStableVersion = (
+  candidate: string | null | undefined,
+  installed: string | null | undefined,
+): candidate is string => {
+  if (
+    !candidate ||
+    !installed ||
+    !STABLE_VERSION.test(candidate) ||
+    !STABLE_VERSION.test(installed)
+  )
+    return false;
+  try {
+    return Bun.semver.order(candidate, installed) === 1;
+  } catch {
+    return false;
+  }
+};
+
+const isAllowedManifestUrl = (url: URL, allowLoopbackHttp: boolean) => {
+  if (url.username || url.password) return false;
+  if (url.protocol === 'https:') return true;
+  return allowLoopbackHttp && url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname);
+};
+
+const readBoundedResponseText = async (res: Response, maxBytes: number) => {
+  const contentLength = res.headers.get('content-length');
+  if (
+    contentLength !== null &&
+    (!/^\d+$/.test(contentLength) || Number(contentLength) > maxBytes)
+  ) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error('Update integrity manifest exceeds size limit.');
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.byteLength > maxBytes) throw new Error('Update integrity manifest exceeds size limit.');
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+};
+
+const fetchUpdateManifest = async (baseUrl: string) => {
+  let current: URL;
+  try {
+    current = new URL(`${baseUrl}/stable-macos-arm64-update-v2.json`);
+  } catch {
+    throw new Error('Update integrity manifest URL is invalid.');
+  }
+  const allowLoopbackHttp = current.protocol === 'http:' && LOOPBACK_HOSTS.has(current.hostname);
+  const signal = AbortSignal.timeout(30_000);
+  for (let hop = 0; hop <= MAX_MANIFEST_REDIRECTS; hop++) {
+    if (!isAllowedManifestUrl(current, allowLoopbackHttp))
+      throw new Error('Update integrity manifest URL is not allowed.');
+    const res = await fetch(current.href, { redirect: 'manual', signal });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => undefined);
+      const location = res.headers.get('location');
+      if (!location || hop === MAX_MANIFEST_REDIRECTS)
+        throw new Error('Update integrity manifest redirect failed.');
+      try {
+        current = new URL(location, current);
+      } catch {
+        throw new Error('Update integrity manifest redirect URL is invalid.');
+      }
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`Update integrity manifest check failed (HTTP ${res.status}).`);
+    }
+    const text = await readBoundedResponseText(res, MAX_MANIFEST_BYTES);
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      throw new Error('Update integrity manifest contains invalid JSON.');
+    }
+  }
+  throw new Error('Update integrity manifest redirect failed.');
+};
+
 const resolveStagedAppBundle = async (stagingPath: string) => {
-  if (!(await isRealDir(stagingPath))) return null;
+  if (!(await isRealDir(stagingPath)))
+    throw new Error('Staged update failed codesign integrity verification.');
   if (stagingPath.endsWith('.app')) return stagingPath;
   const apps = (await readdir(stagingPath)).filter((name) => name.endsWith('.app'));
   const bundlePath = apps.length === 1 && apps[0] ? join(stagingPath, apps[0]) : null;
@@ -94,59 +212,86 @@ const resolveStagedAppBundle = async (stagingPath: string) => {
   return bundlePath;
 };
 
-export const verifyDownloadedUpdate = async (expected: { version: string; hash?: string }) => {
+const verifyStagedBundleMetadata = async (
+  stagedBundlePath: string,
+  expected: { identifier: string; version: string; hash: string; installedVersion: string },
+) => {
+  const contentsDir = join(stagedBundlePath, 'Contents');
+  const resourcesDir = join(contentsDir, 'Resources');
+  const versionPath = join(resourcesDir, 'version.json');
+  if (
+    !(await isRealDir(contentsDir)) ||
+    !(await isRealDir(resourcesDir)) ||
+    !(await isRealFile(versionPath))
+  )
+    throw new Error('Staged update bundle metadata is missing or invalid.');
+  const raw = JSON.parse(await readFile(versionPath, 'utf8')) as unknown;
+  if (
+    !isRecord(raw) ||
+    raw.identifier !== expected.identifier ||
+    raw.channel !== 'stable' ||
+    raw.version !== expected.version ||
+    raw.hash !== expected.hash ||
+    !isNewerStableVersion(raw.version, expected.installedVersion)
+  )
+    throw new Error('Staged update bundle metadata does not match the expected update.');
+};
+
+export const verifyDownloadedUpdate = async (
+  expected: { version: string; hash?: string },
+  installedAppPath = resolve(dirname(process.execPath), '..', '..'),
+) => {
   const localInfo = await Updater.getLocalInfo();
   const baseUrl = localInfo.baseUrl?.replace(/\/+$/, '');
-  if (baseUrl) {
-    const res = await fetch(`${baseUrl}/stable-macos-arm64-update-v2.json`, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(30_000),
-    }).catch(() => undefined);
-    if (res && res.status !== 404) {
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => undefined);
-        throw new Error(`Update integrity manifest check failed (HTTP ${res.status}).`);
-      }
-      const m = await res.json().catch(() => {
-        throw new Error('Update integrity manifest contains invalid JSON.');
-      });
-      if (!isRecord(m)) throw new Error('Update integrity manifest must be an object.');
-      const a = isRecord(m.artifact) ? m.artifact : null;
-      if (
-        m.schemaVersion !== 1 ||
-        (localInfo.identifier && m.identifier !== localInfo.identifier) ||
-        m.channel !== 'stable' ||
-        m.version !== expected.version ||
-        typeof m.hash !== 'string' ||
-        !SAFE_HASH.test(m.hash) ||
-        (expected.hash && m.hash !== expected.hash) ||
-        !a ||
-        typeof a.tarSha256 !== 'string' ||
-        !SHA256_HEX.test(a.tarSha256) ||
-        typeof a.tarSize !== 'number' ||
-        !Number.isSafeInteger(a.tarSize) ||
-        a.tarSize <= 0 ||
-        a.tarSize > MAX_ARCHIVE_BYTES
-      )
-        throw new Error('Downloaded update failed integrity manifest verification.');
-    } else await res?.body?.cancel().catch(() => undefined);
-  }
+  if (!baseUrl) throw new Error('Update integrity manifest URL is missing.');
+  const m = await fetchUpdateManifest(baseUrl);
+  if (!isRecord(m)) throw new Error('Update integrity manifest must be an object.');
+  const a = isRecord(m.artifact) ? m.artifact : null;
+  if (
+    m.schemaVersion !== 1 ||
+    !localInfo.identifier ||
+    m.identifier !== localInfo.identifier ||
+    m.channel !== 'stable' ||
+    m.version !== expected.version ||
+    typeof m.hash !== 'string' ||
+    !SAFE_HASH.test(m.hash) ||
+    (expected.hash && m.hash !== expected.hash) ||
+    !a ||
+    typeof a.tarSha256 !== 'string' ||
+    !SHA256_HEX.test(a.tarSha256) ||
+    typeof a.tarSize !== 'number' ||
+    !Number.isSafeInteger(a.tarSize) ||
+    a.tarSize <= 0 ||
+    a.tarSize > MAX_ARCHIVE_BYTES
+  )
+    throw new Error('Downloaded update failed integrity manifest verification.');
 
-  const channelRoot = await Updater.appDataFolder().catch(() => undefined);
-  if (!channelRoot) return;
+  const expectedHash = expected.hash ?? m.hash;
+  const channelRoot = await Updater.appDataFolder();
+  if (!channelRoot) throw new Error('Staged update record is missing or invalid.');
   const preparedPath = join(channelRoot, 'self-extraction', '.electrobun-prepared-update.json');
-  try {
-    const stat = await lstat(preparedPath);
-    if (!stat.isFile() || stat.isSymbolicLink()) return;
-    const prepared = JSON.parse(await readFile(preparedPath, 'utf8')) as Record<string, unknown>;
-    if (typeof prepared.staging_path === 'string' && prepared.staging_path.length > 0) {
-      const stagedBundlePath = await resolveStagedAppBundle(prepared.staging_path);
-      if (stagedBundlePath) await verifyStagedAppBundleSignature(stagedBundlePath);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
-  }
+  if (!(await isRealFile(preparedPath)))
+    throw new Error('Staged update record is missing or invalid.');
+  const prepared = JSON.parse(await readFile(preparedPath, 'utf8')) as unknown;
+  const resolvedInstalled = resolve(installedAppPath);
+  const expectedStagingPath = `${resolvedInstalled}.prepared-${expectedHash}`;
+  if (
+    !isRecord(prepared) ||
+    prepared.schema_version !== 2 ||
+    prepared.version !== expected.version ||
+    prepared.hash !== expectedHash ||
+    prepared.staging_path !== expectedStagingPath
+  )
+    throw new Error('Staged update record is missing or invalid.');
+
+  const stagedBundlePath = await resolveStagedAppBundle(prepared.staging_path);
+  await verifyStagedAppBundleSignature(stagedBundlePath, resolvedInstalled, localInfo.identifier);
+  await verifyStagedBundleMetadata(stagedBundlePath, {
+    identifier: localInfo.identifier,
+    version: expected.version,
+    hash: expectedHash,
+    installedVersion: localInfo.version,
+  });
 };
 
 const readPreference = async (dataDirectory: string) => {
@@ -206,6 +351,7 @@ export class AppUpdater implements UpdateRuntime {
       supported: boolean;
       installedVersion: string | null;
       quit: QuitCoordinator;
+      installedAppPath?: string;
     },
   ) {
     this.value = {
@@ -311,7 +457,10 @@ export class AppUpdater implements UpdateRuntime {
     if (!info.updateReady || !this.eligible(info.version))
       throw new RequestError('No verified update is ready to install.');
     try {
-      await verifyDownloadedUpdate({ version: info.version, hash: info.hash });
+      await verifyDownloadedUpdate(
+        { version: info.version, hash: info.hash },
+        this.options.installedAppPath,
+      );
     } catch (error) {
       const message = errorMessage(error);
       this.fail(message);
@@ -382,7 +531,10 @@ export class AppUpdater implements UpdateRuntime {
       if (this.stopped) return this.status();
       const info = Updater.updateInfo();
       if (info.updateReady && this.eligible(info.version)) {
-        await verifyDownloadedUpdate({ version: info.version, hash: info.hash });
+        await verifyDownloadedUpdate(
+          { version: info.version, hash: info.hash },
+          this.options.installedAppPath,
+        );
         if (this.stopped) return this.status();
         this.setPhase('ready', { availableVersion: info.version });
       } else {
@@ -471,19 +623,7 @@ export class AppUpdater implements UpdateRuntime {
 
   /** Whether `candidate` is a stable version higher than the installed one. */
   private eligible(candidate: string | null | undefined): candidate is string {
-    const installed = this.options.installedVersion;
-    if (
-      !candidate ||
-      !installed ||
-      !STABLE_VERSION.test(candidate) ||
-      !STABLE_VERSION.test(installed)
-    )
-      return false;
-    try {
-      return Bun.semver.order(candidate, installed) === 1;
-    } catch {
-      return false;
-    }
+    return isNewerStableVersion(candidate, this.options.installedVersion);
   }
 
   private assertAvailable() {

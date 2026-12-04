@@ -278,6 +278,7 @@ class Session {
   private childStopped = false;
   private childFailed = false;
   private overloaded = false;
+  private logTraffic = false;
 
   constructor(
     private readonly sessions: Map<string, Session>,
@@ -310,6 +311,7 @@ class Session {
   }
 
   attach(cmd: Command, owner: ChildrenOwner, logTraffic: boolean) {
+    this.logTraffic = logTraffic;
     this.peer = startBackend(cmd, owner, logTraffic, {
       failure: (_kind, err) => this.fail(err),
       exit: (code, signal) => {
@@ -317,7 +319,12 @@ class Session {
         this.fail();
       },
       message: (msg, line) => this.fromChild(msg, line),
-      nonJson: (line) => this.logger.error(`Child non-JSON: ${line}`),
+      nonJson: (line) =>
+        this.logger.error(
+          logTraffic
+            ? `Child non-JSON: ${line}`
+            : 'Child non-JSON output suppressed to protect private data.',
+        ),
       stderr: (text) => this.logger.error(`Child stderr: ${text}`),
       output: () => drained(this.responses),
     });
@@ -372,7 +379,7 @@ class Session {
   }
 
   private fromChild(msg: JSONRPCMessage, line: string, fromBackend = true) {
-    this.logger.info('Child → StreamableHttp:', line);
+    if (this.logTraffic) this.logger.info('Child → StreamableHttp:', line);
     if (!('method' in msg) && 'id' in msg && isRequestId(msg.id)) {
       if (fromBackend) {
         this.cancelled.delete(msg.id);
@@ -405,7 +412,7 @@ class Session {
         ?.progressToken;
       if (token !== undefined) this.progressOf.set(token, msg.id);
     }
-    this.logger.info(`StreamableHttp → Child: ${JSON.stringify(msg)}`);
+    if (this.logTraffic) this.logger.info(`StreamableHttp → Child: ${JSON.stringify(msg)}`);
     this.peer.write(msg);
     if ('method' in msg && msg.method === 'notifications/cancelled') {
       const id = (msg.params as { requestId?: unknown } | undefined)?.requestId;

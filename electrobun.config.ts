@@ -29,6 +29,11 @@ export default {
     watchIgnore: ['src/mainview/**', 'dist/**', '.cache/**', 'node_modules/**', 'release/**'],
     mac: {
       bundleCEF: false,
+      entitlements: {
+        'com.apple.security.cs.allow-jit': true,
+        'com.apple.security.cs.allow-unsigned-executable-memory': true,
+        'com.apple.security.cs.disable-library-validation': false,
+      },
       icons: 'assets/App.iconset',
       codesign: true,
       notarize: identity.notarize,

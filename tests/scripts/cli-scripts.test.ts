@@ -362,6 +362,12 @@ exit 0
     const securityPath = join(binDir, 'security');
     await writeExecutable(securityPath, '#!/bin/sh\nexit 0\n');
 
+    await mkdir(join(fakeRoot, '.hutch'), { recursive: true });
+    await writeFile(
+      join(fakeRoot, '.hutch/dependencies.lock'),
+      await readFile(join(PROJECT_ROOT, '.hutch/dependencies.lock'), 'utf8'),
+    );
+
     return { scratch, preload, fakeRoot, binDir, fakeCli, securityPath };
   };
 
@@ -1051,6 +1057,17 @@ describe('CLI script: scripts/verify-release.ts', () => {
     await writeExecutable(
       join(binDir, 'codesign'),
       `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--entitlements" ]; then
+    if [ -n "$FAKE_BAD_ENTITLEMENT" ]; then
+      printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>%s</key><true/></dict></plist>\\n' "$FAKE_BAD_ENTITLEMENT"
+      exit 0
+    fi
+    printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/><key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/><key>com.apple.security.cs.disable-library-validation</key><false/></dict></plist>\\n'
+    exit 0
+  fi
+done
+echo "CodeDirectory v=20500 flags=0x10000(runtime)"
 echo "Authority=Developer ID Application: Test Signer (${secretTeam})"
 echo "TeamIdentifier=${secretTeam}"
 echo "valid on disk"
@@ -1185,5 +1202,19 @@ process.exit(1);
     const leakEvidence = JSON.parse(leakRaw) as { ok: boolean; error: string };
     expect(leakEvidence.ok).toBe(false);
     expect(leakEvidence.error).toBe('Signing account/password bytes were found in the payload.');
+
+    // 3. Disallowed entitlements (disable-library-validation=true or get-task-allow=true) are rejected
+    await buildFixtures(false);
+    for (const badEnt of [
+      'com.apple.security.cs.disable-library-validation',
+      'com.apple.security.get-task-allow',
+    ]) {
+      const badEntRes = await runCli('scripts/verify-release.ts', [], {
+        preload,
+        env: { ...baseEnv, FAKE_BAD_ENTITLEMENT: badEnt },
+      });
+      expect(badEntRes.exitCode).toBe(1);
+      expect(badEntRes.stderr).toContain(`Disallowed payload entitlement: ${badEnt}=true.`);
+    }
   }, 20_000);
 });

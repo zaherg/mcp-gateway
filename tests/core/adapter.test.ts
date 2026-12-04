@@ -2101,7 +2101,10 @@ process.on('SIGTERM', () => process.exit(0));
     const quietEntries = quietHarness.logs.read({ after: 0 }).entries;
     expect(quietEntries.some((e) => e.text.includes('Child stderr output suppressed'))).toBe(true);
     expect(quietEntries.some((e) => e.text.includes('child-stderr-line'))).toBe(false);
-    expect(quietEntries.some((e) => e.text.includes('Child non-JSON message:'))).toBe(true);
+    expect(quietEntries.some((e) => e.text.includes('Child non-JSON message suppressed'))).toBe(
+      true,
+    );
+    expect(quietEntries.some((e) => e.text.includes('not-valid-json-noise'))).toBe(false);
 
     const loudHarness = await createMountHarness({
       server: { command: process.execPath, args: ['-e', script], logTraffic: true },
@@ -2121,6 +2124,7 @@ process.on('SIGTERM', () => process.exit(0));
     expect(
       loudEntries.some((e) => e.source === 'stderr' && e.text.includes('child-stderr-line')),
     ).toBe(true);
+    expect(loudEntries.some((e) => e.text.includes('not-valid-json-noise'))).toBe(true);
 
     // 2. Child stdout line > 4 MiB triggers BackendOutputLimitError -> -32603 and diagnostic.
     const overRes = await quietHarness.post(
@@ -2241,5 +2245,171 @@ process.on('SIGTERM', () => process.exit(0));
     await errMount.handle(throwingHeadersReq, postHdrRes);
     expect(postHdrRes.destroyed).toBe(true);
     expect(errDiags.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test('aborted continuation during tools/list releases BackendCalls and retained children evict past process cap and on completion', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bear-mcp-leak-'));
+    trackCleanup(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+    const listArrived = join(tempDir, 'list-arrived');
+
+    const script = `
+const fs = require('node:fs');
+let buf = '';
+let listCount = 0;
+const write = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'tools/list') {
+      listCount += 1;
+      if (listCount === 2) {
+        fs.writeFileSync(${JSON.stringify(listArrived)}, '1');
+        continue;
+      }
+      write({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'flow', inputSchema: { type: 'object', properties: {} } }] } });
+    } else if (msg.method === 'tools/call') {
+      const mode = msg.params?.arguments?.mode;
+      if (mode === 'mint') {
+        write({ jsonrpc: '2.0', id: msg.id, result: { resultType: 'input_required', requestState: 's1', pid: process.pid } });
+      } else {
+        write({ jsonrpc: '2.0', id: msg.id, result: { resultType: 'completed', pid: process.pid } });
+      }
+    }
+  }
+});
+`;
+
+    // 1. Aborting during tools/list on a retained child must discard the child and release BackendCalls(1).
+    const leakHarness = await createMountHarness({
+      server: { command: process.execPath, args: ['-e', script] },
+      admission: new ResourceAdmission(2),
+      calls: new BackendCalls(1),
+      trackCleanup,
+    });
+    const postFlow = (
+      harness: typeof leakHarness,
+      id: string,
+      mode: string,
+      requestState?: string,
+      signal?: AbortSignal,
+    ) =>
+      fetch(harness.url, {
+        method: 'POST',
+        signal,
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': MODERN_VERSION,
+          'mcp-method': 'tools/call',
+          'mcp-name': 'flow',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name: 'flow',
+            arguments: { mode },
+            ...(requestState ? { requestState } : {}),
+            _meta: modernMeta(),
+          },
+        }),
+      });
+
+    const step1 = (await (await postFlow(leakHarness, 'l1', 'mint')).json()) as {
+      result: { requestState: string };
+    };
+    const ac = new AbortController();
+    const aborted = postFlow(
+      leakHarness,
+      'l2',
+      'finish',
+      step1.result.requestState,
+      ac.signal,
+    ).catch((e) => e);
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(listArrived)) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for second tools/list');
+      await Bun.sleep(10);
+    }
+    ac.abort();
+    expect(await aborted).toBeInstanceOf(Error);
+
+    // BackendCalls(1) must become free once the discarded child exits (no permanent 429).
+    let afterAbort: Response | undefined;
+    const freeDeadline = Date.now() + 3_000;
+    while (Date.now() < freeDeadline) {
+      afterAbort = await postFlow(leakHarness, 'l3', 'finish');
+      if (afterAbort.status === 200) break;
+      await Bun.sleep(50);
+    }
+    expect(afterAbort?.status).toBe(200);
+
+    // 2. Completing a continuation discards the retained child immediately, freeing ResourceAdmission(1).
+    const fastScript = script.replace('if (listCount === 2)', 'if (false)');
+    const singleHarness = await createMountHarness({
+      server: { command: process.execPath, args: ['-e', fastScript] },
+      admission: new ResourceAdmission(1),
+      calls: new BackendCalls(2),
+      trackCleanup,
+    });
+    const s1 = (await (await postFlow(singleHarness, 'c1', 'mint')).json()) as {
+      result: { requestState: string };
+    };
+    const s2 = await postFlow(singleHarness, 'c2', 'finish', s1.result.requestState);
+    expect(s2.status).toBe(200);
+    // Old handle is discarded on completion, and ResourceAdmission(1) becomes free as soon as the child exits.
+    let s3: Response | undefined;
+    const singleDeadline = Date.now() + 3_000;
+    while (Date.now() < singleDeadline) {
+      s3 = await postFlow(singleHarness, 'c3', 'finish');
+      if (s3.status === 200) break;
+      await Bun.sleep(50);
+    }
+    expect(s3?.status).toBe(200);
+
+    // 3. RetainedChildren evicts oldest idle child past RETAINED_PROCESS_LIMIT (4), leaving global slots free.
+    const sharedAdmission = new ResourceAdmission(6);
+    const multiHarness = await createMountHarness({
+      server: { command: process.execPath, args: ['-e', fastScript] },
+      admission: sharedAdmission,
+      calls: new BackendCalls(8),
+      trackCleanup,
+    });
+    const handles: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const res = await postFlow(multiHarness, `m-${i}`, 'mint');
+      expect(res.status).toBe(200);
+      handles.push(
+        ((await res.json()) as { result: { requestState: string } }).result.requestState,
+      );
+    }
+    // Wait for evicted idle children to finish exiting.
+    const evictDeadline = Date.now() + 3_000;
+    let lease1: ReturnType<ResourceAdmission['acquire']>;
+    let lease2: ReturnType<ResourceAdmission['acquire']>;
+    while (Date.now() < evictDeadline) {
+      lease1 = sharedAdmission.acquire();
+      lease2 = lease1 ? sharedAdmission.acquire() : undefined;
+      if (lease1 && lease2) break;
+      lease1?.release();
+      lease2?.release();
+      lease1 = lease2 = undefined;
+      await Bun.sleep(50);
+    }
+    const evicted = await postFlow(multiHarness, 'm-evicted', 'finish', handles[0]);
+    expect(evicted.status).toBe(400);
+    expect(lease1).toBeTruthy();
+    expect(lease2).toBeTruthy();
+    lease1?.release();
+    lease2?.release();
   });
 });

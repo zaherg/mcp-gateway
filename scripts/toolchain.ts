@@ -1,11 +1,30 @@
 import { spawn } from 'node:child_process';
-import { lstat, mkdir } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { createCommandRunner } from '@mcp-gateway/core/process';
 
 export const PROJECT_ROOT = resolve(import.meta.dir, '..');
 export const ELECTROBUN_CLI = resolve(PROJECT_ROOT, 'node_modules/electrobun/bin/electrobun.cjs');
+export const TOOLCHAIN_LOCK_PATH = resolve(PROJECT_ROOT, '.hutch/dependencies.lock');
+
+export const PINNED_TOOLCHAIN_DIGESTS = {
+  cottontail: {
+    version: '0.7.3',
+    field: 'archiveSha256',
+    sha256: 'f2c8c4dd6be4c24ed1b178fc778648163a5677c95176b641986c50020aa0ac66',
+  },
+  electrobun: {
+    version: '2.0.6',
+    field: 'coreSha256',
+    sha256: '99813cdc64be5aa743b2d620dcf99e77f240dce53e01dc95aa3f9c7e00705d49',
+  },
+  hutch: {
+    version: '0.29.0',
+    field: 'archiveSha256',
+    sha256: 'f081abca6d08d9d862577e77365f3cb5437e65858ca45a27173505e4e2345994',
+  },
+} as const;
 
 export const validateBuildHost = () => {
   if (process.platform !== 'darwin' || process.arch !== 'arm64')
@@ -27,8 +46,15 @@ export const buildPlan = (mode: string | undefined) => {
   return { ...MODES[key], mode: key };
 };
 
+const {
+  APPLE_ID: _appleId,
+  APPLE_TEAM_ID: _appleTeamId,
+  APPLE_APP_PASSWORD: _appleAppPassword,
+  ...safeProcessEnv
+} = process.env;
+
 export const toolchainEnvironment = {
-  ...process.env,
+  ...safeProcessEnv,
   HUTCH_HOME: resolve(PROJECT_ROOT, '.hutch-home'),
   TMPDIR: resolve(PROJECT_ROOT, '.cache/tmp'),
   BUN_INSTALL_CACHE_DIR: resolve(PROJECT_ROOT, '.cache/bun'),
@@ -80,6 +106,29 @@ export const runCheckedCommand = async (
   return text;
 };
 
+export const verifyToolchainLock = async (lockPath = TOOLCHAIN_LOCK_PATH) => {
+  const info = await lstat(lockPath).catch(() => null);
+  if (!info?.isFile() || info.isSymbolicLink())
+    throw new Error('Missing or invalid .hutch/dependencies.lock.');
+  const parsed = JSON.parse(await readFile(lockPath, 'utf8')) as {
+    schemaVersion?: unknown;
+    objects?: unknown;
+  };
+  if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.objects))
+    throw new Error('Invalid .hutch/dependencies.lock schema.');
+  const objects = parsed.objects as Array<Record<string, unknown>>;
+  for (const [product, pin] of Object.entries(PINNED_TOOLCHAIN_DIGESTS)) {
+    const match = objects.find(
+      (entry) =>
+        entry.product === product &&
+        entry.platform === 'macos-arm64' &&
+        entry.version === pin.version,
+    );
+    if (!match || match[pin.field] !== pin.sha256)
+      throw new Error(`Pinned toolchain digest mismatch for ${product}@${pin.version}.`);
+  }
+};
+
 export const prepareToolchain = async (environment = toolchainEnvironment) => {
   validateBuildHost();
   try {
@@ -92,6 +141,7 @@ export const prepareToolchain = async (environment = toolchainEnvironment) => {
   }
   await mkdir(environment.TMPDIR, { recursive: true });
   await runForeground(['node', ELECTROBUN_CLI, 'prepare'], environment);
+  await verifyToolchainLock();
 };
 
 if (import.meta.main) await prepareToolchain();

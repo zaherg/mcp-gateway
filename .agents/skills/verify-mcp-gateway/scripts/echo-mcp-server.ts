@@ -71,6 +71,8 @@ process.stdin.on('data', (chunk: string) => {
                 properties: {
                   text: { type: 'string' },
                   emitStderr: { type: 'boolean' },
+                  emitNonJson: { type: 'boolean' },
+                  continueMode: { type: 'string' },
                 },
               },
             },
@@ -81,6 +83,36 @@ process.stdin.on('data', (chunk: string) => {
       const args = (message.params?.arguments ?? {}) as Record<string, unknown>;
       if (args.emitStderr === true) {
         process.stderr.write(`echo-stderr:${String(args.text ?? 'marker')}\n`);
+      }
+      if (args.emitNonJson === true) {
+        process.stdout.write(`echo-non-json:${String(args.text ?? 'noise')}\n`);
+      }
+      if (args.continueMode === 'mint') {
+        send({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            resultType: 'input_required',
+            requestState: `step-${String(args.text ?? '1')}`,
+            pid: process.pid,
+          },
+        });
+        continue;
+      }
+      if (args.continueMode === 'finish') {
+        send({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            resultType: 'completed',
+            restoredState:
+              typeof message.params?.requestState === 'string'
+                ? message.params.requestState
+                : null,
+            pid: process.pid,
+          },
+        });
+        continue;
       }
       send({
         jsonrpc: '2.0',
