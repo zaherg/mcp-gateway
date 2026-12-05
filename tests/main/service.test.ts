@@ -33,8 +33,13 @@ const availInfo = (version = '0.10.0', hash = 'def5678') =>
 const readyInfo = (version = '0.10.0', hash = 'def5678') =>
   makeUpdateInfo({ version, hash, updateAvailable: true, updateReady: true });
 
-const { AppUpdater, resolveUpdateSupport, verifyDownloadedUpdate, verifyStagedAppBundleSignature } =
-  await import('@mcp-gateway/main/app-updater');
+const {
+  AppUpdater,
+  fetchAvailableReleaseNotes,
+  resolveUpdateSupport,
+  verifyDownloadedUpdate,
+  verifyStagedAppBundleSignature,
+} = await import('@mcp-gateway/main/app-updater');
 
 const VALID_REVISION = 'a'.repeat(64);
 const OTHER_REVISION = 'b'.repeat(64);
@@ -945,7 +950,9 @@ describe('app-updater — support resolution & verification helpers', () => {
 
     // Trailing slashes in baseUrl are normalized and nested v2 staged bundle passes end-to-end.
     const expectedUpdate = { version: '0.10.0', hash: 'def5678' };
-    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).resolves.toBeUndefined();
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).resolves.toEqual({
+      releaseNotes: null,
+    });
     expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(
       'https://updates.example.com/stable-macos-arm64-update-v2.json',
     );
@@ -960,15 +967,45 @@ describe('app-updater — support resolution & verification helpers', () => {
       nestedStagedApp,
     ]);
 
-    // Bounded HTTPS 302 redirects (e.g. GitHub Releases) are followed cleanly.
+    // Bounded HTTPS 302 redirects (e.g. GitHub Releases) are followed cleanly and extract sanitized releaseNotes.
     fetchSpy.mockResolvedValueOnce(
       new Response(null, {
         status: 302,
         headers: { location: 'https://objects.githubusercontent.example/v2.json' },
       }),
     );
-    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(validManifest), { status: 200 }));
-    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).resolves.toBeUndefined();
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ...validManifest,
+          releaseNotes: '### Added\r\n- Pre-install \u0007preview\n',
+        }),
+        { status: 200 },
+      ),
+    );
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).resolves.toEqual({
+      releaseNotes: '### Added\n- Pre-install preview',
+    });
+
+    // fetchAvailableReleaseNotes validates manifest identity/version and returns null safely on mismatch or error.
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ ...validManifest, releaseNotes: '### Fixed\n- Faster cold start' }),
+        { status: 200 },
+      ),
+    );
+    await expect(fetchAvailableReleaseNotes('0.10.0')).resolves.toBe(
+      '### Fixed\n- Faster cold start',
+    );
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ ...validManifest, version: '0.11.0', releaseNotes: 'Wrong version' }),
+        { status: 200 },
+      ),
+    );
+    await expect(fetchAvailableReleaseNotes('0.10.0')).resolves.toBeNull();
+    fetchSpy.mockRejectedValueOnce(new Error('offline'));
+    await expect(fetchAvailableReleaseNotes('0.10.0')).resolves.toBeNull();
 
     // Unsafe redirects (HTTP downgrade, embedded credentials, >5 hops) fail closed.
     fetchSpy.mockResolvedValueOnce(

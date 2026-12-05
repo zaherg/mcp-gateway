@@ -162,6 +162,7 @@ export interface UpdateStatus {
   automaticUpdates: boolean;
   installedVersion: string | null;
   availableVersion: string | null;
+  availableReleaseNotes?: string | null;
   phase: (typeof UPDATE_PHASES)[number];
   progressPercent?: number | null;
   downloadedBytes?: number | null;

@@ -84,6 +84,8 @@
     "updates.status.neverChecked": "Aucune recherche de mise à jour n’a encore eu lieu.",
     "updates.unsupported": "Cette version ne prend pas en charge les mises à jour et ne contacte jamais le flux de mises à jour.",
     "updates.noReleaseNotes": "Aucune note de version n’est disponible pour cette version.",
+    "updates.newVersionBadge": "Nouvelle version",
+    "updates.installedReleaseNotes": "Actuellement installée (v{version})",
     "updates.progress": "Progression de la mise à jour",
     "updates.automatic": "Rechercher et télécharger automatiquement les mises à jour",
     "updates.automaticDescription": "Après le lancement, puis chaque jour. Une version stable plus récente se télécharge d’elle-même ; l’installation attend votre confirmation.",

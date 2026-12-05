@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { createServer } from 'vite';
@@ -14,7 +14,11 @@ import {
   runForeground,
   toolchainEnvironment,
 } from './toolchain';
-import { APPLE_SECRET_ENV_NAMES, redactSecrets } from './update-artifacts';
+import {
+  APPLE_SECRET_ENV_NAMES,
+  embedReleaseNotesInIntegrityManifest,
+  redactSecrets,
+} from './update-artifacts';
 
 const plan = buildPlan(process.argv[2]);
 const { kind } = plan;
@@ -109,6 +113,13 @@ if (plan.signed) {
   await writeFile(resolve(PROJECT_ROOT, logName), log, { mode: 0o600 });
   console.log(log);
   if (exitCode !== 0) throw new Error(`Signed release build failed with exit code ${exitCode}.`);
+  const changelog = await readFile(resolve(PROJECT_ROOT, 'CHANGELOG.md'), 'utf8').catch(() => '');
+  const releaseEnv = releaseOutputEnvironment(packageInfo.version, toolchainEnvironment, kind);
+  await embedReleaseNotesInIntegrityManifest(
+    resolve(PROJECT_ROOT, releaseEnv.MCP_GATEWAY_ARTIFACTS_DIR),
+    { identifier: identity.identifier, version: packageInfo.version },
+    changelog,
+  );
 } else if (plan.mode === 'dev') {
   const server = await createServer({ clearScreen: false });
   try {

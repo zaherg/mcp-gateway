@@ -132,7 +132,7 @@ If saving the choice fails, the app shows an error, keeps the previous setting a
 The app offers a release only when its version is higher than the installed one.
 
 Check by hand using **Check for Updates** on the **Updates** tab, or from the menu bar and app menu.
-When a newer version is found, the top-right button changes to **Download Update** and shows a progress bar with percentage and bytes downloaded while downloading.
+When a newer version is found, the **Updates** tab displays that version's release notes from the release manifest before you download, and the top-right button changes to **Download Update** with a progress bar while downloading.
 Once verified, the button changes to **Relaunch** and shows a restart warning; clicking **Restart to Update** in the menu-bar icon menu also restarts directly.
 Before applying an update, the app verifies the v2 update manifest metadata when present, resolves the staged `.app` bundle inside Electrobun's staging directory, and checks that its code signature is valid and its Apple `TeamIdentifier` matches the installed app.
 Restarting stops the gateway and discards unsaved edits in **Config** after asking in a native confirmation dialog.

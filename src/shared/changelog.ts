@@ -1,5 +1,22 @@
 const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+export const MAX_RELEASE_NOTES_CHARS = 16_384;
+
+/** Validates and normalizes release notes text, stripping control characters except newline/tab. */
+export const sanitizeReleaseNotes = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') return null;
+  let cleaned = '';
+  for (const ch of raw.replace(/\r\n?/g, '\n')) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === '\n' || ch === '\t' || (code >= 0x20 && code !== 0x7f)) cleaned += ch;
+  }
+  const trimmed = cleaned.trim();
+  if (!trimmed) return null;
+  return trimmed.length <= MAX_RELEASE_NOTES_CHARS
+    ? trimmed
+    : `${trimmed.slice(0, MAX_RELEASE_NOTES_CHARS - 1).trimEnd()}…`;
+};
+
 /** The body of the dated `## [version] - YYYY-MM-DD` section, or null when there is none. */
 export const changelogSection = (changelog: string, version: string) => {
   const heading = new RegExp(

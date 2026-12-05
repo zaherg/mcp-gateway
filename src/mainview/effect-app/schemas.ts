@@ -78,6 +78,7 @@ export const UpdateStatusSchema = S.Struct({
   automaticUpdates: S.Boolean,
   installedVersion: NullStr,
   availableVersion: NullStr,
+  availableReleaseNotes: S.optional(NullStr),
   phase: S.Literals(UPDATE_PHASES),
   progressPercent: OptNullNum,
   downloadedBytes: OptNullNum,

@@ -1,10 +1,15 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, readFile } from 'node:fs/promises';
+import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createZstdDecompress } from 'node:zlib';
 
+import {
+  changelogSection,
+  MAX_RELEASE_NOTES_CHARS,
+  sanitizeReleaseNotes,
+} from '@mcp-gateway/shared/changelog';
 import { isRecord } from '@mcp-gateway/shared/config-document';
 import { appNameFor } from '@mcp-gateway/shared/identity';
 import { STABLE_VERSION_PATTERN } from './build-config';
@@ -130,6 +135,15 @@ const parseManifest = (text: string, identifier: string, version?: string) => {
     artifact.file !== updates.archive
   )
     throw new Error('Update manifest does not match the app identity, version, or artifact name.');
+  if (m.releaseNotes !== undefined) {
+    if (
+      typeof m.releaseNotes !== 'string' ||
+      m.releaseNotes.length === 0 ||
+      m.releaseNotes.length > MAX_RELEASE_NOTES_CHARS ||
+      sanitizeReleaseNotes(m.releaseNotes) !== m.releaseNotes.trim()
+    )
+      throw new Error('Update manifest releaseNotes must be bounded plain text.');
+  }
   return {
     schemaVersion: 1,
     identifier,
@@ -143,7 +157,33 @@ const parseManifest = (text: string, identifier: string, version?: string) => {
       ...(typeof artifact.tarSha256 === 'string' ? { tarSha256: artifact.tarSha256 } : {}),
       ...(typeof artifact.tarSize === 'number' ? { tarSize: artifact.tarSize } : {}),
     },
+    ...(typeof m.releaseNotes === 'string' ? { releaseNotes: m.releaseNotes } : {}),
   };
+};
+
+/** Embeds the dated CHANGELOG.md section for `expected.version` into the v2 integrity manifest. */
+export const embedReleaseNotesInIntegrityManifest = async (
+  directory: string,
+  expected: { identifier: string; version: string },
+  changelogText: string,
+) => {
+  const notes = sanitizeReleaseNotes(changelogSection(changelogText, expected.version));
+  if (!notes) return null;
+  const { updates } = releaseFiles(expected.identifier);
+  const integrityPath = join(directory, updates.integrity);
+  await assertPlainFile(
+    integrityPath,
+    MAX_MANIFEST_BYTES,
+    'Update integrity manifest is missing, unsafe, or exceeds its size limit.',
+  );
+  const rawText = await readFile(integrityPath, 'utf8');
+  parseManifest(rawText, expected.identifier, expected.version);
+  const parsed = parseJsonObject(rawText, 'Update manifest');
+  const nextText = `${JSON.stringify({ ...parsed, releaseNotes: notes }, null, 2)}\n`;
+  if (Buffer.byteLength(nextText) > MAX_MANIFEST_BYTES)
+    throw new Error('Update integrity manifest with releaseNotes exceeds its size limit.');
+  await writeFile(integrityPath, nextText, 'utf8');
+  return notes;
 };
 
 export const hashFile = async (path: string, signal?: AbortSignal) => {

@@ -100,6 +100,7 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
         emitUpdate({
           phase: 'available',
           availableVersion: '1.1.0',
+          availableReleaseNotes: '### Added\n- Pre-install release notes preview',
           checkedAt: '2026-11-29T12:00:00.000Z',
         });
         return { ...status };
@@ -205,6 +206,8 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
         expect(checkCalls).toBe(1);
         expect(view.queryByRole('button', { name: 'Download Update' }) !== null).toBe(true);
         expect(view.queryByText('Version 1.1.0 available') !== null).toBe(true);
+        expect(view.queryByText("What's new in 1.1.0") !== null).toBe(true);
+        expect(view.queryByText('Pre-install release notes preview') !== null).toBe(true);
       });
 
       fireEvent.click(view.getByRole('button', { name: 'Download Update' }));

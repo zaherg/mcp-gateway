@@ -84,6 +84,8 @@
     "updates.status.neverChecked": "Es wurde noch nicht nach Updates gesucht.",
     "updates.unsupported": "Dieser Build unterstützt keine Updates und kontaktiert den Update-Feed nie.",
     "updates.noReleaseNotes": "Für diese Version sind keine Versionshinweise verfügbar.",
+    "updates.newVersionBadge": "Neue Version",
+    "updates.installedReleaseNotes": "Derzeit installiert (v{version})",
     "updates.progress": "Update-Fortschritt",
     "updates.automatic": "Updates automatisch suchen und laden",
     "updates.automaticDescription": "Nach dem Start, danach täglich. Eine neuere stabile Version wird selbstständig geladen; die Installation wartet auf Ihre Bestätigung.",

@@ -285,6 +285,34 @@ describe('UpdatesView', () => {
         );
         yield* missingPlay.expect(Locator.attr('data-updates-changelog', '9.9.9')).toExist();
         yield* missingPlay.expect(Locator.text(t('updates.noReleaseNotes'))).toExist();
+
+        // Incoming update with availableReleaseNotes shows new version notes prominently and collapses installed notes into <details>.
+        const incomingPlay = yield* HtmlPlay.make(
+          UpdatesView,
+          makeProps({
+            updateState: makeUpdate({
+              supported: true,
+              installedVersion: '1.2.0',
+              phase: 'available',
+              availableVersion: '1.3.0',
+              availableReleaseNotes: '### Added\n- Preview incoming **features** before updating',
+            }),
+            changelogText: sampleChangelog,
+          }),
+        );
+        yield* incomingPlay
+          .expect(Locator.attr('data-updates-available-changelog', '1.3.0'))
+          .toExist();
+        yield* incomingPlay
+          .expect(Locator.tag('h2'))
+          .toHaveText(t('whatsNew.title', { version: '1.3.0' }));
+        yield* incomingPlay.expect(Locator.text(t('updates.newVersionBadge'))).toExist();
+        yield* incomingPlay
+          .expect(Locator.text('Preview incoming features before updating'))
+          .toExist();
+        yield* incomingPlay
+          .expect(Locator.tag('summary'))
+          .toHaveText(t('updates.installedReleaseNotes', { version: '1.2.0' }));
       }).pipe(Effect.provide(TestHost.layer())),
   );
 });

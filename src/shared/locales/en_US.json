@@ -84,6 +84,8 @@
     "updates.status.neverChecked": "No update check has run yet.",
     "updates.unsupported": "This build does not support updates and never contacts the update feed.",
     "updates.noReleaseNotes": "No release notes are available for this version.",
+    "updates.newVersionBadge": "New version",
+    "updates.installedReleaseNotes": "Currently installed (v{version})",
     "updates.progress": "Update progress",
     "updates.automatic": "Automatically check and download updates",
     "updates.automaticDescription": "After launch, then daily. A newer stable version downloads on its own; installing waits for your confirmation.",

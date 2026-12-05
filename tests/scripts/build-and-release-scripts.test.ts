@@ -38,6 +38,7 @@ import {
 import {
   APPLE_SECRET_ENV_NAMES,
   assertPlainFile,
+  embedReleaseNotesInIntegrityManifest,
   hashFile,
   MAX_ARCHIVE_BYTES,
   MAX_MANIFEST_BYTES,
@@ -968,6 +969,51 @@ describe('scripts/update-artifacts.ts', () => {
       });
       expect(result.integrity.artifact.tarSha256).toBe(result.expanded.sha256);
       expect(result.integrity.artifact.tarSize).toBe(result.expanded.size);
+    });
+
+    test('embedReleaseNotesInIntegrityManifest embeds dated CHANGELOG notes, skips missing sections, and readUpdateArtifacts validates releaseNotes', async () => {
+      const fixture = await createUpdateFixture();
+      const sampleChangelog = [
+        '## [0.9.0] - 2026-12-05',
+        '',
+        '### Added',
+        '- Pre-install release notes in the Updates tab',
+      ].join('\n');
+
+      // Missing section leaves integrity manifest untouched and returns null.
+      expect(
+        await embedReleaseNotesInIntegrityManifest(
+          fixture.directory,
+          { identifier: PRODUCTION_IDENTIFIER, version: '0.9.0' },
+          '## [0.8.0] - 2026-11-01\n- Old release\n',
+        ),
+      ).toBeNull();
+
+      // Dated section is embedded into stable-macos-arm64-update-v2.json and accepted by readUpdateArtifacts.
+      const embedded = await embedReleaseNotesInIntegrityManifest(
+        fixture.directory,
+        { identifier: PRODUCTION_IDENTIFIER, version: '0.9.0' },
+        sampleChangelog,
+      );
+      expect(embedded).toBe('### Added\n- Pre-install release notes in the Updates tab');
+      const verified = await readUpdateArtifacts(fixture.directory, {
+        identifier: PRODUCTION_IDENTIFIER,
+        version: '0.9.0',
+      });
+      expect(verified.integrity.releaseNotes).toBe(
+        '### Added\n- Pre-install release notes in the Updates tab',
+      );
+
+      // Invalid releaseNotes (control chars or non-string) are rejected by readUpdateArtifacts.
+      await fixture.writeIntegrity({ ...fixture.integrity, releaseNotes: 'bad\u0000note' });
+      await expect(
+        readUpdateArtifacts(fixture.directory, { identifier: PRODUCTION_IDENTIFIER }),
+      ).rejects.toThrow('Update manifest releaseNotes must be bounded plain text.');
+
+      await fixture.writeIntegrity({ ...fixture.integrity, releaseNotes: 42 });
+      await expect(
+        readUpdateArtifacts(fixture.directory, { identifier: PRODUCTION_IDENTIFIER }),
+      ).rejects.toThrow('Update manifest releaseNotes must be bounded plain text.');
     });
 
     test('readUpdateArtifacts rejects symlinked manifest or archive, empty archive, and missing artifact files', async () => {

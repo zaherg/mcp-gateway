@@ -7,6 +7,7 @@ import { RequestError, sanitizeErrorText } from '@mcp-gateway/core/errors';
 import { runCommand } from '@mcp-gateway/core/process';
 import type { QuitCoordinator } from '@mcp-gateway/main/lifecycle';
 import { readPrivateJson, writePrivateJsonAtomic } from '@mcp-gateway/main/preferences-store';
+import { sanitizeReleaseNotes } from '@mcp-gateway/shared/changelog';
 import { isRecord } from '@mcp-gateway/shared/config-document';
 import type { QuitStatus, UpdateStatus } from '@mcp-gateway/shared/types';
 
@@ -291,6 +292,29 @@ export const verifyDownloadedUpdate = async (
     hash: expectedHash,
     installedVersion: localInfo.version,
   });
+  return { releaseNotes: sanitizeReleaseNotes(m.releaseNotes) };
+};
+
+export const fetchAvailableReleaseNotes = async (
+  expectedVersion: string,
+): Promise<string | null> => {
+  try {
+    const localInfo = await Updater.getLocalInfo();
+    const baseUrl = localInfo.baseUrl?.replace(/\/+$/, '');
+    if (!baseUrl || !localInfo.identifier) return null;
+    const m = await fetchUpdateManifest(baseUrl);
+    if (
+      !isRecord(m) ||
+      m.schemaVersion !== 1 ||
+      m.identifier !== localInfo.identifier ||
+      m.channel !== 'stable' ||
+      m.version !== expectedVersion
+    )
+      return null;
+    return sanitizeReleaseNotes(m.releaseNotes);
+  } catch {
+    return null;
+  }
 };
 
 const readPreference = async (dataDirectory: string) => {
@@ -358,6 +382,7 @@ export class AppUpdater implements UpdateRuntime {
       automaticUpdates: false,
       installedVersion: options.installedVersion,
       availableVersion: null,
+      availableReleaseNotes: null,
       phase: 'idle',
       ...NO_PROGRESS,
       error: null,
@@ -387,6 +412,11 @@ export class AppUpdater implements UpdateRuntime {
     Updater.onStatusChange((entry) => this.applySdkStatus(entry, true));
     this.scheduleChecks();
     this.publish();
+    if (
+      this.value.availableVersion &&
+      (this.value.phase === 'available' || this.value.phase === 'ready')
+    )
+      void this.hydrateReleaseNotes(this.value.availableVersion);
     return this.status();
   }
 
@@ -504,12 +534,21 @@ export class AppUpdater implements UpdateRuntime {
         error = 'The offered update version is not eligible.';
       let phase: UpdateStatus['phase'] = error ? 'error' : 'idle';
       if (eligible) phase = 'available';
+      const nextVersion = eligible ? info.version : null;
+      const keepNotes =
+        nextVersion !== null && nextVersion === this.value.availableVersion
+          ? (this.value.availableReleaseNotes ?? null)
+          : null;
       this.setPhase(phase, {
-        availableVersion: eligible ? info.version : null,
+        availableVersion: nextVersion,
+        availableReleaseNotes: keepNotes,
         error,
         checkedAt: new Date().toISOString(),
       });
-      if (eligible && this.value.automaticUpdates) void this.download().catch(() => undefined);
+      if (eligible) {
+        if (!keepNotes) void this.hydrateReleaseNotes(info.version);
+        if (this.value.automaticUpdates) void this.download().catch(() => undefined);
+      }
     } catch (error) {
       if (!this.stopped) this.fail(errorMessage(error));
     }
@@ -523,12 +562,17 @@ export class AppUpdater implements UpdateRuntime {
       if (this.stopped) return this.status();
       const info = Updater.updateInfo();
       if (info.updateReady && this.eligible(info.version)) {
-        await verifyDownloadedUpdate(
+        const verified = await verifyDownloadedUpdate(
           { version: info.version, hash: info.hash },
           this.options.installedAppPath,
         );
         if (this.stopped) return this.status();
-        this.setPhase('ready', { availableVersion: info.version });
+        this.setPhase('ready', {
+          availableVersion: info.version,
+          ...(verified.releaseNotes !== null
+            ? { availableReleaseNotes: verified.releaseNotes }
+            : {}),
+        });
       } else {
         const msg = 'The update download did not complete.';
         this.fail(info.error ? errorMessage(info.error, msg) : msg);
@@ -545,19 +589,32 @@ export class AppUpdater implements UpdateRuntime {
       return this.setPhase('downloading', extractDownloadProgress(entry, this.value), publish);
     if (entry.status === 'checking') return this.setPhase('checking', {}, publish);
     if (entry.status === 'no-update' || entry.status === 'idle')
-      return this.setPhase('idle', {}, publish);
+      return this.setPhase('idle', { availableReleaseNotes: null }, publish);
     if (entry.status === 'applying') return this.setPhase('restarting', {}, publish);
     if (entry.status === 'error') return this.fail(errorMessage(entry.message), {}, publish);
     if (entry.status === 'update-available' || entry.status === 'download-complete') {
       const ready = entry.status === 'download-complete';
       if (this.eligible(info.version)) {
         // A live download becomes ready only after performDownload verifies it.
-        if (!(ready && publish))
-          this.setPhase(ready ? 'ready' : 'available', { availableVersion: info.version }, publish);
+        if (!(ready && publish)) {
+          const sameVersion = info.version === this.value.availableVersion;
+          this.setPhase(
+            ready ? 'ready' : 'available',
+            {
+              availableVersion: info.version,
+              availableReleaseNotes: sameVersion
+                ? (this.value.availableReleaseNotes ?? null)
+                : null,
+            },
+            publish,
+          );
+          if (publish && !ready && !this.value.availableReleaseNotes)
+            void this.hydrateReleaseNotes(info.version);
+        }
       } else if (publish)
         this.fail(
           'The offered update version is not eligible.',
-          ready ? {} : { availableVersion: null },
+          ready ? {} : { availableVersion: null, availableReleaseNotes: null },
         );
     }
   }
@@ -605,6 +662,19 @@ export class AppUpdater implements UpdateRuntime {
     )
       return;
     void this.check().catch(() => undefined);
+  }
+
+  private async hydrateReleaseNotes(version: string) {
+    const notes = await fetchAvailableReleaseNotes(version);
+    if (
+      this.stopped ||
+      !notes ||
+      this.value.availableVersion !== version ||
+      this.value.availableReleaseNotes === notes
+    )
+      return;
+    this.value = { ...this.value, availableReleaseNotes: notes };
+    this.publish();
   }
 
   private clearTimers() {
