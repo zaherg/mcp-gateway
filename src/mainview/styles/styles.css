@@ -274,17 +274,21 @@ dialog::backdrop {
 }
 .update-progress {
   height: 4px;
-  margin: 14px 0 6px;
   overflow: hidden;
   border-radius: 2px;
   background: var(--mac-fill-secondary);
 }
 .update-progress span {
   display: block;
-  width: 42%;
+  width: 0;
   height: 100%;
   border-radius: inherit;
   background: var(--mac-accent);
+  transition: width 180ms ease-out;
+}
+.update-progress[data-indeterminate='true'] span {
+  width: 42%;
+  transition: none;
   animation: update-progress 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 @keyframes update-progress {
@@ -297,6 +301,9 @@ dialog::backdrop {
 }
 @media (prefers-reduced-motion: reduce) {
   .update-progress span {
+    transition: none;
+  }
+  .update-progress[data-indeterminate='true'] span {
     animation: none;
     width: 100%;
     opacity: 0.6;

@@ -118,7 +118,6 @@ const PASS_KEYS = [
   'openSocialLink',
   'revealConfig',
   'openConfigInEditor',
-  'dismissWhatsNew',
   'updatesCheck',
   'updatesInstall',
   'updatesSetAutomatic',
@@ -144,7 +143,6 @@ const TEST_NULL_KEYS = [
   'openSocialLink',
   'revealConfig',
   'openConfigInEditor',
-  'dismissWhatsNew',
   'updatesRestart',
 ] as const satisfies readonly (keyof GatewayRpcShape)[];
 

@@ -64,7 +64,6 @@ const validAppSnapshotInput = {
   gateway: validGatewayInput,
   login: { supported: true, enabled: true, error: null },
   update: validUpdateInput,
-  whatsNew: '1.0.0',
   keyReminder: true,
   language: {
     preference: 'system',
@@ -239,7 +238,6 @@ describe('effect-app schemas', () => {
         S.decodeUnknownExit(AppSnapshotRedactedSchema)({
           ...validAppSnapshotInput,
           login: { ...validAppSnapshotInput.login, occurrenceId: 'login-occ-1' },
-          whatsNew: null,
         }),
       ),
     );
@@ -270,10 +268,9 @@ describe('effect-app schemas', () => {
     assert.strictEqual(redacted.appearance, 'dark');
   });
 
-  it('decodes all 4 ActiveModalSchema variants and rejects invalid modal values', () => {
+  it('decodes all 3 ActiveModalSchema variants and rejects invalid modal values', () => {
     assert.isTrue(Exit.isSuccess(S.decodeUnknownExit(ActiveModalSchema)(null)));
     assert.isTrue(Exit.isSuccess(S.decodeUnknownExit(ActiveModalSchema)({ kind: 'keyMigration' })));
-    assert.isTrue(Exit.isSuccess(S.decodeUnknownExit(ActiveModalSchema)({ kind: 'updates' })));
     assert.isTrue(
       Exit.isSuccess(
         S.decodeUnknownExit(ActiveModalSchema)({
@@ -283,6 +280,7 @@ describe('effect-app schemas', () => {
       ),
     );
 
+    assert.isTrue(Exit.isFailure(S.decodeUnknownExit(ActiveModalSchema)({ kind: 'updates' })));
     assert.isTrue(Exit.isFailure(S.decodeUnknownExit(ActiveModalSchema)({ kind: 'unknown' })));
     assert.isTrue(Exit.isFailure(S.decodeUnknownExit(ActiveModalSchema)({ kind: 'serverEditor' })));
   });

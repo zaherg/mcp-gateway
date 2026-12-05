@@ -11,7 +11,7 @@ The Logs view streams bounded, in-memory controller and backend diagnostic entri
 
 ## How to get to it (user POV)
 
-- Click **Logs** in the left navigation rail, or choose `View → Logs` (`Cmd+3`) in the application menu bar.
+- Click **Logs** in the left navigation rail, or choose `View → Logs` (`Cmd+4`) in the application menu bar.
 - Trigger gateway start/stop or send MCP tool calls to a backend that writes diagnostic lines to `stderr`.
 - Use **Level**, **Server**, **Search text**, and **Clear logs** in **Backend logs**.
 

@@ -147,6 +147,7 @@ export class InteractiveQuitGate {
 
 export const WINDOW_REVEAL_DELAY_MS = 50;
 export const WINDOW_REVEAL_FALLBACK_MS = 1_500;
+export const WINDOW_REVEAL_DEV_FALLBACK_MS = 6_000;
 export interface WindowRevealTimers<T = ReturnType<typeof setTimeout>> {
   readonly setTimeout: (callback: () => void, ms: number) => T;
   readonly clearTimeout: (handle: T) => void;

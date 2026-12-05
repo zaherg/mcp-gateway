@@ -67,8 +67,6 @@ interface DesktopActions {
   openPath: (path: string) => boolean;
   confirmDiscard: () => Promise<boolean>;
   confirmDeleteServer: (name: string) => Promise<boolean>;
-  whatsNew: () => string | null;
-  dismissWhatsNew: () => Promise<void>;
   keyReminderRetired: () => boolean;
   retireKeyReminder: () => Promise<void>;
   language: () => LanguageState;
@@ -108,7 +106,6 @@ export class AppService {
         (gateway.keyMigration.gateway || gateway.keyMigration.servers.length > 0),
       login: this.loginStatus,
       update: this.updates.status(),
-      whatsNew: this.desktop.whatsNew(),
       language: this.desktop.language(),
       appearance: this.desktop.appearance(),
     };
@@ -305,12 +302,8 @@ export class AppService {
         throw new RequestError('The configuration file could not be opened.');
       return null;
     }),
-    dismissWhatsNew: this.noArg(async () => {
-      await this.desktop.dismissWhatsNew();
-      return null;
-    }),
     updatesCheck: this.noArg(() => this.updates.check()),
-    updatesInstall: this.noArg(() => this.updates.installUpdate()),
+    updatesInstall: this.noArg(() => this.updates.download()),
     updatesSetAutomatic: (input: unknown) =>
       this.run(() => this.updates.setAutomatic(decode(req({ automatic: bool }), input).automatic)),
     setLanguage: (input: unknown) =>

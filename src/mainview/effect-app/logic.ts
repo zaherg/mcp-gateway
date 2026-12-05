@@ -7,7 +7,6 @@ import {
   keyValueRowsToRecord,
   type ServerEditorState,
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
-import { changelogSection } from '@mcp-gateway/shared/changelog';
 import { editConfigDocument, SAFE_NAME } from '@mcp-gateway/shared/config-document';
 import type { Locale, Translate } from '@mcp-gateway/shared/i18n';
 import type { ConfigFile } from '@mcp-gateway/shared/types';
@@ -36,8 +35,6 @@ export const initialAppModel = (
   editorError: null,
   keyMigrationStatus: 'idle',
   showToken: false,
-  whatsNewClosed: false,
-  updatesRequested: false,
   tab: 'overview',
 });
 
@@ -89,31 +86,20 @@ export const applyOperationSuccess = (
   return { ...model, locale: nextSnapshot.language.locale, snapshot: nextSnapshot, doc };
 };
 
-const computeModalState = (model: AppModelValue, changelogText: string) => {
+const computeModalState = (model: AppModelValue) => {
   const updateState = model.snapshot?.update;
   const updateRestarting = updateState?.phase === 'restarting';
-  const whatsNewPending = Boolean(
-    model.snapshot?.whatsNew &&
-      !model.whatsNewClosed &&
-      changelogSection(changelogText, model.snapshot.whatsNew),
-  );
-  const updatesOpen = model.activeModal?.kind === 'updates';
   const competingDialog =
-    model.activeModal?.kind === 'serverEditor' ||
-    model.activeModal?.kind === 'keyMigration' ||
-    (model.activeModal === null && whatsNewPending);
+    model.activeModal?.kind === 'serverEditor' || model.activeModal?.kind === 'keyMigration';
   return {
     updateState,
     updateRestarting,
     configurationLocked: updateRestarting,
-    whatsNewPending,
-    updatesOpen,
     competingDialog,
-    updatesTriggerDisabled: model.busy || updateRestarting || competingDialog,
   };
 };
 
-export const computeDerivedState = (model: AppModelValue, changelogText: string) => {
+export const computeDerivedState = (model: AppModelValue) => {
   const gateway = model.snapshot?.gateway;
   const doc = model.doc;
   const parsed = doc ? formConfig(Redacted.value(doc.text), gateway?.configFormat ?? 'json') : null;
@@ -137,30 +123,11 @@ export const computeDerivedState = (model: AppModelValue, changelogText: string)
       !model.error
         ? rawOperationalError
         : null,
-    ...computeModalState(model, changelogText),
+    ...computeModalState(model),
   };
 };
 
 export type DerivedAppState = ReturnType<typeof computeDerivedState>;
-
-export const resolveUpdatesRequest = (
-  model: AppModelValue,
-  changelogText: string,
-): AppModelValue => {
-  const modal = computeModalState(model, changelogText);
-  const closeUpdates = model.activeModal?.kind === 'updates' ? null : model.activeModal;
-  if (modal.updateRestarting)
-    return closeUpdates === model.activeModal && !model.updatesRequested
-      ? model
-      : { ...model, activeModal: closeUpdates, updatesRequested: false };
-  if (!model.updatesRequested || !modal.updateState) return model;
-  if (!modal.updateState.supported)
-    return { ...model, activeModal: closeUpdates, updatesRequested: false };
-  if (modal.updatesOpen) return { ...model, updatesRequested: false };
-  return modal.updatesTriggerDisabled
-    ? model
-    : { ...model, updatesRequested: false, activeModal: { kind: 'updates' } };
-};
 
 export type CommitPayloadResult =
   | {

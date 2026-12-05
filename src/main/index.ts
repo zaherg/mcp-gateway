@@ -19,6 +19,9 @@ import { openKeychain } from '@mcp-gateway/main/keychain';
 import {
   InteractiveQuitGate,
   QuitCoordinator,
+  WINDOW_REVEAL_DELAY_MS,
+  WINDOW_REVEAL_DEV_FALLBACK_MS,
+  WINDOW_REVEAL_FALLBACK_MS,
   WindowRevealCoordinator,
 } from '@mcp-gateway/main/lifecycle';
 import {
@@ -61,7 +64,6 @@ const WRAPPED_HANDLERS = [
   'saveConfig',
   'migrateKeys',
   'dismissKeyReminder',
-  'dismissWhatsNew',
   'updatesCheck',
   'updatesInstall',
   'updatesSetAutomatic',
@@ -308,12 +310,13 @@ const openWindow = () => {
         ...requests,
         snapshot: async (input) => {
           const result = await service.handlers.snapshot(input);
-          reveal?.onSnapshotSettled();
           if (desktopState.pendingMenuCommand) {
             const command = desktopState.pendingMenuCommand;
             desktopState.pendingMenuCommand = undefined;
+            if (command === 'updates:open' && whatsNew.pending !== null) await whatsNew.dismiss();
             queueMicrotask(() => tryLocal(() => rpc.send.menuCommand({ command })));
           }
+          reveal?.onSnapshotSettled();
           return result;
         },
       },
@@ -342,9 +345,14 @@ const openWindow = () => {
   });
   created = win;
   desktopState.window = win;
-  reveal = new WindowRevealCoordinator(() => {
-    if (desktopState.window === win) restoreWindow(win);
-  });
+  reveal = new WindowRevealCoordinator(
+    () => {
+      if (desktopState.window === win) restoreWindow(win);
+    },
+    undefined,
+    WINDOW_REVEAL_DELAY_MS,
+    isDevelopment ? WINDOW_REVEAL_DEV_FALLBACK_MS : WINDOW_REVEAL_FALLBACK_MS,
+  );
   desktopState.windowReveal = reveal;
   tryLocal(() => native.setMinimumWindowSize(win, MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height));
   win.on('close', () => {
@@ -430,8 +438,6 @@ const service = new AppService(
         t('confirm.deleteAction'),
       );
     },
-    whatsNew: () => whatsNew.pending,
-    dismissWhatsNew: () => whatsNew.dismiss(),
     keyReminderRetired: () => keyReminder.retired,
     retireKeyReminder: () => keyReminder.retire(),
     language: () => language.state,
@@ -612,6 +618,7 @@ const setApplicationMenu = () => {
         act(t('shell.tab.settings'), 'menu:tab:settings', 'Cmd+2'),
         act(t('shell.tab.config'), 'menu:tab:raw-config', 'Cmd+3'),
         act(t('shell.tab.logs'), 'menu:tab:logs', 'Cmd+4'),
+        act(t('shell.tab.updates'), 'menu:tab:updates', 'Cmd+5'),
         DIVIDER,
         act('Reload Configuration', 'menu:gateway:reload', 'Cmd+R'),
       ],
@@ -657,14 +664,15 @@ try {
 } catch (error) {
   if (!(error instanceof GatewayError)) throw error;
 }
+const justUpdated = whatsNew.pending !== null;
 if (
   process.argv.includes('--background') ||
-  native.login.status().enabled ||
-  savedLoginPreference
+  (!justUpdated && (native.login.status().enabled || savedLoginPreference))
 ) {
   const startupError = initialSnapshot.configError ?? initialSnapshot.operationalError;
   if (startupError) {
     notifyBackground(startupError.message);
     updateMenu();
   }
-} else openWindow();
+} else if (justUpdated) sendMenuCommand('updates:open');
+else openWindow();

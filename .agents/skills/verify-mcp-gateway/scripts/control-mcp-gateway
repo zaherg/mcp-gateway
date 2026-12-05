@@ -32,7 +32,7 @@ type RunState = {
   appPath: string;
   buildMtimeMs: number;
   gitRev: string;
-  mode: 'seed' | 'fresh';
+  mode: 'seed' | 'fresh' | 'upgrade';
 };
 
 const die = (message: string, details?: Record<string, unknown>): never => {
@@ -243,7 +243,11 @@ const parseHttpBody = async (res: Response) => {
 const cmdLaunch = async (flags: Record<string, string | boolean>) => {
   const runId = runIdFromFlags(flags);
   const fresh = Boolean(flags.fresh);
-  const mode: 'seed' | 'fresh' = fresh ? 'fresh' : 'seed';
+  const simulateUpgrade = Boolean(flags['simulate-upgrade']);
+  if (fresh && simulateUpgrade) {
+    die('Cannot combine --fresh and --simulate-upgrade.');
+  }
+  const mode: 'seed' | 'fresh' | 'upgrade' = fresh ? 'fresh' : simulateUpgrade ? 'upgrade' : 'seed';
   const existingStatePath = statePathFor(runId);
 
   if (existsSync(existingStatePath)) {
@@ -277,17 +281,18 @@ const cmdLaunch = async (flags: Record<string, string | boolean>) => {
   await mkdir(proofDir, { recursive: true, mode: 0o755 });
 
   let port = 8765;
-  if (mode === 'seed') {
+  const appVersion = await readAppVersion();
+  const seenVersionPath = join(configDir, 'seen-version.json');
+  if (mode === 'seed' || mode === 'upgrade') {
     await mkdir(configDir, { recursive: true, mode: 0o700 });
     await chmod(configDir, 0o700);
     port = await reserveLoopbackPort();
     const token = randomBytes(32).toString('hex');
     const bunBin = Bun.which('bun') ?? process.execPath;
-    const version = await readAppVersion();
 
     await writeAtomic0600(
-      join(configDir, 'seen-version.json'),
-      `${JSON.stringify({ version }, null, 2)}\n`,
+      seenVersionPath,
+      `${JSON.stringify({ schema_version: 1, version: mode === 'upgrade' ? '0.0.1' : appVersion }, null, 2)}\n`,
     );
     await writeAtomic0600(
       configPath,
@@ -298,7 +303,8 @@ const cmdLaunch = async (flags: Record<string, string | boolean>) => {
             port,
             token,
             autoStart: false,
-            launchAtLogin: false,
+            // In upgrade mode, launchAtLogin: true exercises the post-update foreground reveal without touching SMAppService.
+            launchAtLogin: mode === 'upgrade',
           },
           mcpServers: {
             echo: {
@@ -372,20 +378,68 @@ const cmdLaunch = async (flags: Record<string, string | boolean>) => {
   }
   if (!hasTray) await abortOnFailure('Timed out waiting for tray icon on isolated MCP Gateway-dev.');
 
-  // Open window via tray if SMAppService / login item caused a background-only start
+  // Open window via tray if SMAppService / login item caused a background-only start.
+  // In --simulate-upgrade mode, require the app itself to reveal its window (never fall back to clicking the tray).
   let windowId: number | null = null;
-  const checkWin = await runAx(['window-id', String(bunPid)]);
-  if (typeof checkWin.parsed.windowId === 'number') {
-    windowId = checkWin.parsed.windowId;
-  } else if (!flags.background) {
-    await runAx(['tray-click', String(bunPid), 'Open MCP Gateway']);
+  let autoOpenedWindow = false;
+  if (mode === 'upgrade') {
     for (let i = 0; i < 30; i++) {
-      await sleep(200);
       const w = await runAx(['window-id', String(bunPid)]);
       if (typeof w.parsed.windowId === 'number') {
         windowId = w.parsed.windowId;
+        autoOpenedWindow = true;
         break;
       }
+      await sleep(200);
+    }
+    if (!autoOpenedWindow) {
+      await abortOnFailure(
+        'Post-update launch minimized to tray instead of opening the window automatically.',
+      );
+    }
+  } else {
+    const checkWin = await runAx(['window-id', String(bunPid)]);
+    if (typeof checkWin.parsed.windowId === 'number') {
+      windowId = checkWin.parsed.windowId;
+      autoOpenedWindow = true;
+    } else if (!flags.background) {
+      await runAx(['tray-click', String(bunPid), 'Open MCP Gateway']);
+      for (let i = 0; i < 30; i++) {
+        await sleep(200);
+        const w = await runAx(['window-id', String(bunPid)]);
+        if (typeof w.parsed.windowId === 'number') {
+          windowId = w.parsed.windowId;
+          break;
+        }
+      }
+    }
+  }
+
+  const readSeenVersion = async (): Promise<string | null> => {
+    if (!existsSync(seenVersionPath)) return null;
+    try {
+      const parsed = JSON.parse(await readFile(seenVersionPath, 'utf8')) as {
+        schema_version?: unknown;
+        version?: unknown;
+      };
+      return parsed.schema_version === 1 && typeof parsed.version === 'string'
+        ? parsed.version
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let seenVersionAfter = await readSeenVersion();
+  if (mode === 'upgrade') {
+    for (let i = 0; i < 15 && seenVersionAfter !== appVersion; i++) {
+      await sleep(200);
+      seenVersionAfter = await readSeenVersion();
+    }
+    if (seenVersionAfter !== appVersion) {
+      await abortOnFailure(
+        `Post-update launch did not update seen-version.json to ${appVersion} (got ${seenVersionAfter ?? 'null'}).`,
+      );
     }
   }
 
@@ -414,6 +468,8 @@ const cmdLaunch = async (flags: Record<string, string | boolean>) => {
     bunPid,
     port,
     windowId,
+    autoOpenedWindow,
+    seenVersionAfter,
     configPath,
     proofDir,
     gitRev: state.gitRev,

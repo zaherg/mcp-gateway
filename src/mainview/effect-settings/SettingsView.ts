@@ -73,6 +73,8 @@ export const SettingsProps = S.Struct({
   interfaces: S.Array(InterfaceChoiceSchema),
   hasMovableKeys: S.Boolean,
   savedConfig: S.NullOr(SavedGatewayConfigSchema),
+  automaticUpdates: S.optional(S.Boolean),
+  automaticUpdatesDisabled: S.optional(S.Boolean),
 });
 
 export const SettingsSectionSchema = S.Literals(['preferences', 'networkSecurity']);
@@ -109,6 +111,7 @@ export const SettingsMessage = UiSchema.TaggedEnum({
   ClickedGenerateToken: {},
   GeneratedToken: { token: RedactedStr },
   ClickedOpenKeyMigration: {},
+  ToggledAutomaticUpdates: { automatic: S.Boolean },
 });
 
 export const GenerateSettingsToken = Command.make(
@@ -126,6 +129,7 @@ export const SettingsEvent = UiSchema.TaggedEnum({
   RequestedOpenKeyMigration: {},
   ChangedAppearance: { preference: S.String },
   ChangedLanguage: { preference: S.String },
+  RequestedToggleAutomaticUpdates: { automatic: S.Boolean },
 });
 
 const NETWORK_LABELS: Record<NetworkKind, MessageKey> = {
@@ -263,6 +267,10 @@ export const SettingsView = Html.component({
           ),
     ClickedOpenKeyMigration: ($) =>
       $.props.configurationLocked ? $.model : $.emit(SettingsEvent.RequestedOpenKeyMigration()),
+    ToggledAutomaticUpdates: ($, { automatic }) =>
+      $.props.configurationLocked || $.props.automaticUpdatesDisabled
+        ? $.model
+        : $.emit(SettingsEvent.RequestedToggleAutomaticUpdates({ automatic })),
   },
   view: (h, model) => {
     const props = h.props;
@@ -359,6 +367,18 @@ export const SettingsView = Html.component({
         .on('click', SettingsMessage.SelectedSection({ section }))
         .children(t(labelKey));
 
+    const automaticUpdatesRow =
+      props.automaticUpdates !== undefined
+        ? renderToggleRow(h, {
+            id: 'updates-automatic',
+            label: t('updates.automatic'),
+            description: t('updates.automaticDescription'),
+            checked: props.automaticUpdates,
+            disabled: locked || Boolean(props.automaticUpdatesDisabled),
+            onToggle: (automatic) => SettingsMessage.ToggledAutomaticUpdates({ automatic }),
+          })
+        : null;
+
     const renderGroups = (cfg: typeof SavedGatewayConfigSchema.Type) => {
       const loginKey: MessageKey = !props.login.supported
         ? 'settings.loginItemUnsupported'
@@ -367,7 +387,7 @@ export const SettingsView = Html.component({
           : 'settings.loginItemDisabled';
 
       const generalGroup = group(
-        'General',
+        t('settings.group.general'),
         toggle(
           'settings-switch-launch-at-login',
           'settings.launchAtLogin',
@@ -413,6 +433,7 @@ export const SettingsView = Html.component({
           cfg.keepAwake,
           (checked) => SettingsMessage.ToggledKeepAwake({ checked }),
         ),
+        automaticUpdatesRow,
         selectRow(
           'settings-appearance',
           'shell.appearanceLabel',
@@ -442,7 +463,7 @@ export const SettingsView = Html.component({
         ),
       );
       const networkGroup = group(
-        'Network',
+        t('settings.group.network'),
         h.div.class('grid grid-cols-2 gap-4').children(
           renderField(h, {
             id: 'settings-address',
@@ -501,7 +522,7 @@ export const SettingsView = Html.component({
         }),
       );
       const securityGroup = group(
-        'Security',
+        t('settings.group.security'),
         renderField(h, {
           id: 'settings-token',
           label: t('settings.token'),
@@ -548,9 +569,7 @@ export const SettingsView = Html.component({
       );
       return h.div
         .class('grid gap-4')
-        .children(
-          ...(model.section === 'preferences' ? [generalGroup] : [networkGroup, securityGroup]),
-        );
+        .children(model.section === 'preferences' ? [generalGroup] : [networkGroup, securityGroup]);
     };
 
     return h.section
@@ -582,7 +601,14 @@ export const SettingsView = Html.component({
               sectionTab('preferences', 'settings.section.preferences'),
               sectionTab('networkSecurity', 'settings.section.networkSecurity'),
             ),
-        saved !== null ? renderGroups(saved) : h.p.children(t('settings.paused')),
+        saved !== null
+          ? renderGroups(saved)
+          : h.div
+              .class('grid gap-4')
+              .children(
+                h.p.children(t('settings.paused')),
+                automaticUpdatesRow && group(t('settings.group.general'), automaticUpdatesRow),
+              ),
       );
   },
 });

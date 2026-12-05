@@ -37,7 +37,6 @@ const makeSnapshot = (
     updatePhase?: AppSnapshotRedacted['update']['phase'];
     updateSupported?: boolean;
     operationalError?: AppSnapshotRedacted['gateway']['operationalError'];
-    whatsNew?: string | null;
     locale?: Locale;
     appearance?: AppearancePreference;
   } = {},
@@ -71,7 +70,6 @@ const makeSnapshot = (
       error: null,
       checkedAt: null,
     },
-    whatsNew: overrides.whatsNew ?? null,
     keyReminder: false,
     language: {
       preference: overrides.locale ?? 'system',
@@ -502,8 +500,7 @@ describe('AppView command service layers', () => {
       const checkerResults: boolean[] = [];
       const langs: string[] = [];
       const appearances: AppearancePreference[] = [];
-      let scrollCount = 0;
-      let dismissCount = 0;
+      let scrollTopCount = 0;
 
       const layer = SyncSideEffect.layer.pipe(
         Layer.provide(
@@ -512,11 +509,6 @@ describe('AppView command service layers', () => {
               setUnsavedRawConfigChecker: (fn) =>
                 Effect.sync(() => {
                   checkerResults.push(fn());
-                }),
-              dismissWhatsNew: () =>
-                Effect.sync(() => {
-                  dismissCount += 1;
-                  return { ok: true as const, value: null };
                 }),
             }),
             WindowEnv.test({
@@ -530,7 +522,7 @@ describe('AppView command service layers', () => {
                 }),
               scrollMainTop: () =>
                 Effect.sync(() => {
-                  scrollCount += 1;
+                  scrollTopCount += 1;
                 }),
             }),
           ),
@@ -541,7 +533,6 @@ describe('AppView command service layers', () => {
         langTag: string | null;
         appearance: AppearancePreference | null;
         scrollTop: boolean;
-        dismissWhatsNew: boolean;
       }) => invokeCommand(SyncSideEffect, args, layer);
 
       // All-no-op args
@@ -550,13 +541,11 @@ describe('AppView command service layers', () => {
         langTag: null,
         appearance: null,
         scrollTop: false,
-        dismissWhatsNew: false,
       });
       assert.deepStrictEqual(checkerResults, []);
       assert.deepStrictEqual(langs, []);
       assert.deepStrictEqual(appearances, []);
-      assert.strictEqual(scrollCount, 0);
-      assert.strictEqual(dismissCount, 0);
+      assert.strictEqual(scrollTopCount, 0);
 
       // All enabled
       yield* run({
@@ -564,20 +553,17 @@ describe('AppView command service layers', () => {
         langTag: 'de-DE',
         appearance: 'dark',
         scrollTop: true,
-        dismissWhatsNew: true,
       });
       yield* run({
         unsavedDirty: false,
         langTag: null,
         appearance: null,
         scrollTop: false,
-        dismissWhatsNew: false,
       });
       assert.deepStrictEqual(checkerResults, [true, false]);
       assert.deepStrictEqual(langs, ['de-DE']);
       assert.deepStrictEqual(appearances, ['dark']);
-      assert.strictEqual(scrollCount, 1);
-      assert.strictEqual(dismissCount, 1);
+      assert.strictEqual(scrollTopCount, 1);
     }),
   );
 });
@@ -598,7 +584,6 @@ describe('AppView Story tests', () => {
       langTag: null,
       appearance: null,
       scrollTop: true,
-      dismissWhatsNew: false,
     });
     story.resolve(SyncSideEffect, Component.noop);
 
@@ -614,7 +599,6 @@ describe('AppView Story tests', () => {
       langTag: null,
       appearance: null,
       scrollTop: false,
-      dismissWhatsNew: false,
     });
     story.resolve(SyncSideEffect, Component.noop);
 
@@ -631,7 +615,6 @@ describe('AppView Story tests', () => {
       langTag: null,
       appearance: null,
       scrollTop: false,
-      dismissWhatsNew: false,
     });
     story.resolve(SyncSideEffect, Component.noop);
     assert.strictEqual(story.model.doc?.revision, 'rev-2');
@@ -657,7 +640,6 @@ describe('AppView Story tests', () => {
       langTag: 'de-DE',
       appearance: 'dark',
       scrollTop: false,
-      dismissWhatsNew: false,
     });
     story.resolve(SyncSideEffect, Component.noop);
 
@@ -733,7 +715,6 @@ describe('AppView Story tests', () => {
       langTag: 'de-DE',
       appearance: 'light',
       scrollTop: false,
-      dismissWhatsNew: false,
     });
     errStory.resolve(SyncSideEffect, Component.noop);
 
@@ -744,7 +725,6 @@ describe('AppView Story tests', () => {
       langTag: null,
       appearance: 'system',
       scrollTop: false,
-      dismissWhatsNew: false,
     });
     errStory.resolve(SyncSideEffect, Component.noop);
   });
@@ -781,13 +761,19 @@ describe('AppView Story tests', () => {
     assert.strictEqual(story.model.activeModal?.kind, 'serverEditor');
     story.resolve(SyncSideEffect, Component.noop);
 
-    // updates:open while serverEditor is open defers updatesRequested until modal closes
+    // updates:open navigates to the Updates tab without opening a modal
     story.send(AppMessage.MenuCommandReceived({ command: 'updates:open' }));
-    assert.isTrue(story.model.updatesRequested);
+    assert.strictEqual(story.model.tab, 'updates');
+    assert.deepStrictEqual(pendingByName(story, 'mcp-gateway/app/SyncSideEffect')[0]?.args, {
+      unsavedDirty: null,
+      langTag: null,
+      appearance: null,
+      scrollTop: true,
+    });
     assert.strictEqual(story.model.activeModal?.kind, 'serverEditor');
+    story.resolve(SyncSideEffect, Component.noop);
     story.send(AppMessage.ClosedModal());
-    assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
-    assert.isFalse(story.model.updatesRequested);
+    assert.isNull(story.model.activeModal);
 
     // server:add is blocked when config is invalid or configuration is locked (restarting)
     const invalidStory = startLoadedStory(
@@ -802,6 +788,9 @@ describe('AppView Story tests', () => {
     const lockedStory = startLoadedStory(makeSnapshot({ updatePhase: 'restarting' }));
     lockedStory.send(AppMessage.MenuCommandReceived({ command: 'server:add' }));
     assert.isNull(lockedStory.model.activeModal);
+    // updates:open is also ignored while updateRestarting is active
+    lockedStory.send(AppMessage.MenuCommandReceived({ command: 'updates:open' }));
+    assert.strictEqual(lockedStory.model.tab, 'overview');
   });
 
   it('covers all GatewayOpFinished error and success branches', () => {
@@ -872,13 +861,13 @@ describe('AppView Story tests', () => {
     assert.strictEqual(story.model.keyMigrationStatus, 'done');
     assert.deepStrictEqual(story.model.activeModal, { kind: 'keyMigration' });
 
-    // Closing keyMigration resets keyMigrationStatus to 'idle' and promotes deferred updatesRequested
-    story.send(AppMessage.OpenedUpdatesModal());
-    assert.isTrue(story.model.updatesRequested);
+    // Closing keyMigration resets keyMigrationStatus to 'idle' without opening an updates modal
+    story.send(AppMessage.MenuCommandReceived({ command: 'updates:open' }));
+    assert.strictEqual(story.model.tab, 'updates');
+    story.resolve(SyncSideEffect, Component.noop);
     story.send(AppMessage.ClosedModal());
     assert.strictEqual(story.model.keyMigrationStatus, 'idle');
-    assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
-    story.send(AppMessage.ClosedModal());
+    assert.strictEqual(story.model.activeModal, null);
 
     // 5. Success with closeEditorOnSuccess: true closes serverEditor modal
     story.send(AppMessage.OpenedServerEditor({ name: 'bear', bearPreset: false }));
@@ -902,9 +891,11 @@ describe('AppView Story tests', () => {
     const snap = makeSnapshot({ revision: 'rev-1', updatePhase: 'ready' });
     const story = startLoadedStory(snap);
 
-    // Open updates modal
-    story.send(AppMessage.OpenedUpdatesModal());
-    assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
+    // Navigate to Updates tab (no modal)
+    story.send(AppMessage.MenuCommandReceived({ command: 'updates:open' }));
+    assert.strictEqual(story.model.tab, 'updates');
+    assert.isNull(story.model.activeModal);
+    story.resolve(SyncSideEffect, Component.noop);
 
     // Single-flight guard while updateBusy
     story.send(AppMessage.RequestedUpdateOp({ action: UpdateOpActionSchema.Install() }));
@@ -940,13 +931,13 @@ describe('AppView Story tests', () => {
     story.send(AppMessage.UpdateOpFinished({ update: null, error: null }));
     assert.strictEqual(story.model.error, t('operations.updateFailed'));
 
-    // Non-restarting update updates snapshot.update and keeps updates modal open
+    // Non-restarting update updates snapshot.update without opening any modal
     const nextUpdate = { ...snap.update, phase: 'ready' as const, availableVersion: '2.0.0' };
     story.send(AppMessage.UpdateOpFinished({ update: nextUpdate, error: null }));
     assert.strictEqual(story.model.snapshot?.update.availableVersion, '2.0.0');
-    assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
+    assert.isNull(story.model.activeModal);
 
-    // Clean-doc RequestedUpdateRestart closes updates modal and launches UpdatesRestart directly
+    // Clean-doc RequestedUpdateRestart launches UpdatesRestart directly
     story.send(AppMessage.RequestedUpdateRestart());
     assert.isTrue(story.model.busy);
     assert.isNull(story.model.activeModal);
@@ -996,7 +987,6 @@ describe('AppView Story tests', () => {
       langTag: null,
       appearance: null,
       scrollTop: true,
-      dismissWhatsNew: false,
     });
     story.resolve(SyncSideEffect, Component.noop);
 
@@ -1390,9 +1380,11 @@ describe('AppView Story tests', () => {
     assert.isFalse(story.model.busy);
     assert.strictEqual(story.model.doc?.revision, 'rev-2');
 
-    // Opening updates modal activates the updates dialog
-    story.send(AppMessage.OpenedUpdatesModal());
-    assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
+    // Opening updates switches to Updates tab with no modal
+    story.send(AppMessage.MenuCommandReceived({ command: 'updates:open' }));
+    assert.strictEqual(story.model.tab, 'updates');
+    assert.isNull(story.model.activeModal);
+    story.resolve(SyncSideEffect, Component.noop);
 
     story.send(AppMessage.RequestedUpdateOp({ action: UpdateOpActionSchema.Check() }));
     assert.isTrue(story.model.updateBusy);
@@ -1403,21 +1395,9 @@ describe('AppView Story tests', () => {
         error: null,
       }),
     );
-    // Restarting phase automatically closes the updates modal and locks configuration
+    // Restarting phase clears updateBusy and locks configuration
     assert.isFalse(story.model.updateBusy);
     assert.isNull(story.model.activeModal);
-
-    // Closing WhatsNew dispatches SyncSideEffect (dismissWhatsNew: true)
-    story.send(AppMessage.ClosedWhatsNew());
-    assert.isTrue(story.model.whatsNewClosed);
-    assert.deepStrictEqual(pendingByName(story, 'mcp-gateway/app/SyncSideEffect')[0]?.args, {
-      unsavedDirty: null,
-      langTag: null,
-      appearance: null,
-      scrollTop: false,
-      dismissWhatsNew: true,
-    });
-    story.resolve(SyncSideEffect, Component.noop);
   });
 
   it('surfaces commit payload errors without throwing across CommittedGatewayMutation, DeleteServerConfirmed, and SubmittedServerEditor', () => {
@@ -1522,9 +1502,11 @@ describe('AppView Story tests', () => {
   it('prompts ConfirmDiscard on RequestedUpdateRestart when doc is dirty and handles cancel, confirm, and failure', () => {
     const story = startLoadedStory(makeSnapshot({ revision: 'rev-1', updatePhase: 'ready' }));
 
-    // Open updates modal and make doc dirty
-    story.send(AppMessage.OpenedUpdatesModal());
-    assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
+    // Navigate to Updates tab and make doc dirty
+    story.send(AppMessage.MenuCommandReceived({ command: 'updates:open' }));
+    assert.strictEqual(story.model.tab, 'updates');
+    assert.isNull(story.model.activeModal);
+    story.resolve(SyncSideEffect, Component.noop);
 
     story.send(
       AppMessage.ChangedDoc({
@@ -1533,14 +1515,15 @@ describe('AppView Story tests', () => {
     );
     story.resolve(SyncSideEffect, Component.noop);
 
-    // 1. Cancel discard keeps modal open and does not start restart
+    // 1. Cancel discard does not start restart and stays on Updates
     story.send(AppMessage.RequestedUpdateRestart());
     story.resolve(
       RunRpcQuery,
       AppMessage.DiscardConfirmed({ purpose: 'updateRestart', confirmed: false, error: null }),
     );
     assert.isFalse(story.model.busy);
-    assert.deepStrictEqual(story.model.activeModal, { kind: 'updates' });
+    assert.strictEqual(story.model.tab, 'updates');
+    assert.isNull(story.model.activeModal);
     assert.isNull(story.model.error);
 
     // 2. Failure sets model.error
@@ -1583,11 +1566,12 @@ describe('AppView Story tests', () => {
   it('handles all 4 menu tab commands, OpenedRawConfigFromBlocker from every non-config tab, and SaveConfig/operationalError dismissal on config', () => {
     const story = startLoadedStory(makeSnapshot({ revision: 'rev-1' }));
 
-    // 1. All 4 menu tab commands update model.tab and emit SyncSideEffect with scrollTop: true
+    // 1. All 5 menu tab commands update model.tab and emit SyncSideEffect with scrollTop: true
     const menuTabCases = [
       { command: 'tab:settings', expectedTab: 'settings' },
       { command: 'tab:raw-config', expectedTab: 'config' },
       { command: 'tab:logs', expectedTab: 'logs' },
+      { command: 'tab:updates', expectedTab: 'updates' },
       { command: 'tab:overview', expectedTab: 'overview' },
     ] as const;
 
@@ -1599,7 +1583,6 @@ describe('AppView Story tests', () => {
         langTag: null,
         appearance: null,
         scrollTop: true,
-        dismissWhatsNew: false,
       });
       story.resolve(SyncSideEffect, Component.noop);
     }
@@ -1618,7 +1601,6 @@ describe('AppView Story tests', () => {
         langTag: null,
         appearance: null,
         scrollTop: true,
-        dismissWhatsNew: false,
       });
       story.resolve(SyncSideEffect, Component.noop);
     }
@@ -1669,22 +1651,22 @@ describe('AppView Story tests', () => {
       }),
     );
     assert.strictEqual(
-      computeDerivedState(story.model, '').operationalError?.occurrenceId,
+      computeDerivedState(story.model).operationalError?.occurrenceId,
       'op-config-1',
     );
 
     story.send(AppMessage.DismissedOperationalError());
     assert.strictEqual(story.model.dismissedOpErrorId, 'op-config-1');
-    assert.isNull(computeDerivedState(story.model, '').operationalError);
+    assert.isNull(computeDerivedState(story.model).operationalError);
 
     story.send(AppMessage.SelectedTab({ tab: 'overview' }));
     story.resolve(SyncSideEffect, Component.noop);
     assert.strictEqual(story.model.dismissedOpErrorId, 'op-config-1');
-    assert.isNull(computeDerivedState(story.model, '').operationalError);
+    assert.isNull(computeDerivedState(story.model).operationalError);
 
     story.send(AppMessage.SelectedTab({ tab: 'settings' }));
     story.resolve(SyncSideEffect, Component.noop);
     assert.strictEqual(story.model.dismissedOpErrorId, 'op-config-1');
-    assert.isNull(computeDerivedState(story.model, '').operationalError);
+    assert.isNull(computeDerivedState(story.model).operationalError);
   });
 });

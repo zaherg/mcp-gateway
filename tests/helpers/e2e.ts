@@ -13,7 +13,6 @@ import {
   AppearanceStore,
   KeyReminderStore,
   LanguageStore,
-  WhatsNewStore,
 } from '@mcp-gateway/main/preferences-store';
 import { AppService, type LoginManager } from '@mcp-gateway/main/service';
 import { CATALOG_LOCALES } from '@mcp-gateway/shared/i18n';
@@ -98,7 +97,6 @@ export interface BootFullStackOptions {
   confirmDeleteResult?: boolean;
   confirmDiscardResult?: boolean;
   existingInstall?: boolean;
-  whatsNew?: { version: string; existingInstall: boolean };
   login?: LoginManager;
   updates?: UpdateRuntime;
 }
@@ -160,13 +158,6 @@ export const bootFullStackApp = async (
   const keyReminder = await KeyReminderStore.open(dataDirectory, existingInstall);
   const language = await LanguageStore.open(dataDirectory, 'en_US', [...CATALOG_LOCALES]);
   const appearance = await AppearanceStore.open(dataDirectory);
-  // Default `existingInstall: false` so WhatsNew never covers Overview unless explicitly requested.
-  const whatsNewConfig = options.whatsNew ?? { version: '0.9.0', existingInstall: false };
-  const whatsNew = await WhatsNewStore.open(
-    dataDirectory,
-    whatsNewConfig.version,
-    whatsNewConfig.existingInstall,
-  );
 
   let lastCopiedText: string | null = null;
   let confirmDeleteResult = options.confirmDeleteResult ?? true;
@@ -190,7 +181,6 @@ export const bootFullStackApp = async (
     status: () => ({ ...updateStatus }),
     check: async () => ({ ...updateStatus }),
     download: async () => ({ ...updateStatus }),
-    installUpdate: async () => ({ ...updateStatus }),
     setAutomatic: async (automatic) => {
       updateStatus = { ...updateStatus, automaticUpdates: automatic };
       return { ...updateStatus };
@@ -222,8 +212,6 @@ export const bootFullStackApp = async (
       },
       confirmDiscard: async () => confirmDiscardResult,
       confirmDeleteServer: async () => confirmDeleteResult,
-      whatsNew: () => whatsNew.pending,
-      dismissWhatsNew: () => whatsNew.dismiss(),
       keyReminderRetired: () => keyReminder.retired,
       retireKeyReminder: () => keyReminder.retire(),
       language: () => language.state,
@@ -272,7 +260,6 @@ export const bootFullStackApp = async (
     openSocialLink: (params) => handlers.openSocialLink(params),
     revealConfig: () => handlers.revealConfig(),
     openConfigInEditor: () => handlers.openConfigInEditor(),
-    dismissWhatsNew: wrapHandler(() => handlers.dismissWhatsNew()),
     updatesCheck: wrapHandler(() => handlers.updatesCheck()),
     updatesInstall: wrapHandler(() => handlers.updatesInstall()),
     updatesSetAutomatic: wrapHandler((params) => handlers.updatesSetAutomatic(params)),

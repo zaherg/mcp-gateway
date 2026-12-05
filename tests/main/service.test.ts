@@ -191,10 +191,6 @@ const createServiceHarness = (options: HarnessOpts = {}) => {
     openPath: mock((_path: string) => true),
     confirmDiscard: mock(async () => true),
     confirmDeleteServer: mock(async (_name: string) => true),
-    whatsNew: mock(() => state.whatsNew),
-    dismissWhatsNew: mock(async () => {
-      state.whatsNew = null;
-    }),
     keyReminderRetired: mock(() => state.keyReminderRetired),
     retireKeyReminder: mock(async () => {
       state.keyReminderRetired = true;
@@ -217,7 +213,6 @@ const createServiceHarness = (options: HarnessOpts = {}) => {
     status: mock(() => state.updateStatus),
     check: mock(async () => setUpdate({ phase: 'available', availableVersion: '0.10.0' })),
     download: mock(async () => setUpdate({ phase: 'downloading' })),
-    installUpdate: mock(async () => setUpdate({ phase: 'ready', availableVersion: '0.10.0' })),
     setAutomatic: mock(async (enabled: boolean) => setUpdate({ automaticUpdates: enabled })),
     restart: mock(async (): Promise<QuitStatus> => ({ attempt: 1, phase: 'pending', error: null })),
     start: mock(async () => state.updateStatus),
@@ -314,7 +309,6 @@ describe('AppService — RPC parameter validation & error sanitization', () => {
       h.confirmDiscard(extra),
       h.revealConfig(extra),
       h.openConfigInEditor(extra),
-      h.dismissWhatsNew(extra),
       h.updatesCheck(extra),
       h.updatesInstall(extra),
       h.updatesRestart(extra),
@@ -333,7 +327,6 @@ describe('AppService — RPC parameter validation & error sanitization', () => {
     expect((await h.start(null)).ok).toBe(true);
     expect((await h.stop(null)).ok).toBe(true);
     expect((await h.confirmDiscard(null)).ok).toBe(true);
-    expect((await h.dismissWhatsNew(null)).ok).toBe(true);
     expect((await h.dismissKeyReminder(null)).ok).toBe(true);
     expect((await h.updatesCheck(null)).ok).toBe(true);
     expect((await h.updatesInstall(null)).ok).toBe(true);
@@ -443,7 +436,6 @@ describe('AppService — assertIdle guards, gateway control, logs, and lifecycle
 
     expect(service.currentSnapshot()).toMatchObject({
       keyReminder: true,
-      whatsNew: '0.9.0',
       language: { locale: 'en_US' },
     });
 
@@ -471,8 +463,6 @@ describe('AppService — assertIdle guards, gateway control, logs, and lifecycle
     expect(await h.confirmDiscard()).toEqual({ ok: true, value: false });
     expect(await h.confirmDeleteServer({ name: 'alpha' })).toEqual({ ok: true, value: true });
     expect(desktop.confirmDeleteServer.mock.calls).toEqual([['alpha']]);
-    expect(await h.dismissWhatsNew()).toEqual({ ok: true, value: null });
-    expect(service.currentSnapshot().whatsNew).toBeNull();
 
     const fr = await h.setLanguage({ preference: 'fr_FR' });
     expect(fr.ok && fr.value.language).toMatchObject({ preference: 'fr_FR', locale: 'fr_FR' });
@@ -1410,7 +1400,6 @@ describe('AppUpdater', () => {
     for (const action of [
       () => unsup.check(),
       () => unsup.download(),
-      () => unsup.installUpdate(),
       () => unsup.setAutomatic(true),
       () => unsup.restart(),
     ]) {
@@ -1750,77 +1739,8 @@ describe('AppUpdater', () => {
     );
     expect(stoppedDuringVerify.status().phase).toBe('downloading');
 
-    // installUpdate() auto-restarting after download, skipping restart on stop() mid-download, and failing if restart() rejects.
-    await stageValidUpdate('0.10.0');
     const launchEntry = { status: 'launching-new-version' as const, message: 'ok', timestamp: 0 };
-    let autoInstallApplyCalls = 0;
-    sdkState.checkForUpdateImpl = async () => availInfo('0.10.0');
-    sdkState.downloadUpdateImpl = async () => {
-      sdkState.updateInfo = readyInfo('0.10.0');
-    };
-    sdkState.applyUpdateImpl = async () => {
-      autoInstallApplyCalls++;
-      sdkState.statusHistory.push(launchEntry);
-    };
-    sdkState.updateInfo = makeUpdateInfo();
-    sdkState.statusHistory = [];
     const autoInstalledApp = await stageValidUpdate('0.10.0');
-    const { updater: autoInstall } = await createTestUpdater({
-      automaticUpdates: false,
-      installedAppPath: autoInstalledApp,
-    });
-    await autoInstall.start();
-    await autoInstall.check();
-    await autoInstall.installUpdate();
-    await flushMicrotasks();
-    expect(autoInstallApplyCalls).toBe(1);
-    expect(autoInstall.status().phase).toBe('restarting');
-    autoInstall.stop();
-
-    // installUpdate() skips restart when stopped mid-download.
-    const skipRestartGate = deferred();
-    let skippedApplyCalls = 0;
-    sdkState.downloadUpdateImpl = async () => {
-      await skipRestartGate.promise;
-      sdkState.updateInfo = readyInfo('0.10.0');
-    };
-    sdkState.applyUpdateImpl = async () => {
-      skippedApplyCalls++;
-    };
-    sdkState.updateInfo = makeUpdateInfo();
-    sdkState.statusHistory = [];
-    const { updater: stopMidInstall } = await createTestUpdater({ automaticUpdates: false });
-    await stopMidInstall.start();
-    await stopMidInstall.check();
-    await stopMidInstall.installUpdate();
-    stopMidInstall.stop();
-    skipRestartGate.resolve();
-    await flushMicrotasks();
-    expect(skippedApplyCalls).toBe(0);
-
-    // installUpdate() catches restart() rejection after download and transitions to error.
-    sdkState.downloadUpdateImpl = async () => {
-      sdkState.updateInfo = readyInfo('0.10.0');
-    };
-    sdkState.updateInfo = makeUpdateInfo();
-    sdkState.statusHistory = [];
-    const { updater: installRestartFail } = await createTestUpdater({
-      automaticUpdates: false,
-      installedAppPath: autoInstalledApp,
-      cleanup: async () => {
-        throw new Error('cleanup exploded');
-      },
-    });
-    await installRestartFail.start();
-    await installRestartFail.check();
-    await installRestartFail.installUpdate();
-    await flushMicrotasks();
-    expect(installRestartFail.status()).toMatchObject({
-      phase: 'error',
-      error:
-        'Update cleanup failed. The app has not exited. Use Quit, then reopen the app to retry the update.',
-    });
-    installRestartFail.stop();
 
     // restart() edge cases: verifyDownloadedUpdate throws -> fail + RequestError; beginUpdateRestart rejects -> RequestError;
     // applyUpdate resolves without 'launching-new-version' (with failed entry message AND fallback).
@@ -1990,7 +1910,10 @@ describe('AppUpdater', () => {
       installedAppPath: restartInstalledApp,
     });
     expect(await seededUpdater.start()).toMatchObject(ready010);
-    expect((await seededUpdater.installUpdate()).phase).toBe('restarting');
+    expect((await seededUpdater.download()).phase).toBe('ready');
+    expect(applyCalls).toBe(0);
+    await seededUpdater.restart();
+    expect(seededUpdater.status().phase).toBe('restarting');
     expect(applyCalls).toBe(1);
   });
 

@@ -181,7 +181,6 @@ export interface AppSnapshot {
   gateway: GatewaySnapshot;
   login: LoginStatus;
   update: UpdateStatus;
-  whatsNew: string | null;
   keyReminder: boolean;
   language: LanguageState;
   appearance: AppearancePreference;
@@ -198,6 +197,7 @@ export const MENU_COMMANDS = [
   'tab:logs',
   'tab:settings',
   'tab:raw-config',
+  'tab:updates',
   'server:add',
   'updates:open',
   'gateway:reload',
@@ -225,7 +225,6 @@ export type AppRPC = {
       openSocialLink: Req<null, { target: SocialLinkTarget }>;
       revealConfig: Req<null>;
       openConfigInEditor: Req<null>;
-      dismissWhatsNew: Req<null>;
       updatesCheck: Req<UpdateStatus>;
       updatesInstall: Req<UpdateStatus>;
       updatesSetAutomatic: Req<UpdateStatus, { automatic: boolean }>;

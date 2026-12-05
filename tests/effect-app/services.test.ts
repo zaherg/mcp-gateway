@@ -101,7 +101,6 @@ describe('effect-app services', () => {
         const social = yield* rpc.openSocialLink({ target: 'github' });
         const reveal = yield* rpc.revealConfig();
         const openEd = yield* rpc.openConfigInEditor();
-        const dismissWN = yield* rpc.dismissWhatsNew();
         const updCheck = yield* rpc.updatesCheck();
         const updInstall = yield* rpc.updatesInstall();
         const updAuto = yield* rpc.updatesSetAutomatic({ automatic: false });
@@ -138,7 +137,6 @@ describe('effect-app services', () => {
           social,
           reveal,
           openEd,
-          dismissWN,
           updCheck,
           updInstall,
           updAuto,
@@ -171,7 +169,6 @@ describe('effect-app services', () => {
     assert.deepStrictEqual(bundle.calls.openSocialLink, [{ target: 'github' }]);
     assert.deepStrictEqual(results.reveal, { ok: true, value: null });
     assert.deepStrictEqual(results.openEd, { ok: true, value: null });
-    assert.deepStrictEqual(results.dismissWN, { ok: true, value: null });
     assert.isTrue(results.updCheck.ok);
     assert.isTrue(results.updInstall.ok && results.updInstall.value.phase === 'downloading');
     assert.isTrue(results.updAuto.ok && results.updAuto.value.automaticUpdates === false);

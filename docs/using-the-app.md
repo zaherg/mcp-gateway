@@ -2,12 +2,11 @@
 
 ## The window
 
-The sidebar has three tabs: **Overview**, **Settings** and **Logs**.
-The page heading shows the tab title and, once the configuration has loaded, **Start gateway** or **Stop gateway**.
+The sidebar has five tabs: **Overview**, **Settings**, **Config**, **Logs**, and **Updates**.
+The page heading shows the tab title. On **Overview**, once the configuration has loaded, it shows **Start gateway** or **Stop gateway**; on **Updates**, it shows the update action button (**Check for Updates**, **Download Update**, **Downloading…**, or **Relaunch**, disabled on unsupported builds).
 **Overview** shows a gateway status pill next to **Servers** with **Gateway running** or **Gateway stopped** and the configured `<address>:<port>`.
-When the build supports updates, **Updates** appears above the sidebar footer as a quiet single-line button while idle and shows short status text when an update is active or needs attention.
-Clicking it opens the **Updates** dialog, except when an update is ready (`Update ready` / `Restart to install`), when clicking it restarts to install directly.
-The sidebar footer names the network of the saved address.
+When the build supports updates and an update is available, downloading, ready, or needs attention, a colored status dot appears next to **Updates** in the sidebar.
+The sidebar footer names the network of the saved address and shows the installed app version.
 Drag the titlebar or empty sidebar area to move the window; macOS remembers its size and position automatically between launches.
 Release builds disable the WebKit right-click context menu.
 
@@ -49,7 +48,7 @@ The application menu bar includes:
 
 - **MCP Gateway**: **About MCP Gateway**, **Settings…** (`Cmd+,`), **Check for Updates…** (when supported), **Hide MCP Gateway** (`Cmd+H`), **Hide Others** (`Cmd+Option+H`), **Show All** and **Quit MCP Gateway** (`Cmd+Q`).
 - **Edit**: standard Undo, Redo, Cut, Copy, Paste and Select All.
-- **View**: **Overview** (`Cmd+1`), **Settings** (`Cmd+2`), **Logs** (`Cmd+3`), **Authoritative configuration** (`Cmd+4`) and **Reload Configuration** (`Cmd+R`).
+- **View**: **Overview** (`Cmd+1`), **Settings** (`Cmd+2`), **Config** (`Cmd+3`), **Logs** (`Cmd+4`), **Updates** (`Cmd+5`), and **Reload Configuration** (`Cmd+R`).
 - **Server**: **Add server…** (`Cmd+N`).
 - **Window**: **Minimize** (`Cmd+M`) and **Close Window** (`Cmd+W`).
 - **Help**: **Documentation**, **Show Configuration in Finder** and **GitHub Repository**.
@@ -122,26 +121,23 @@ Only backend activity appears there, so a `401` or `403` has to be read from the
 The app updates itself with the built-in Electrobun updater.
 It reads the fixed feed `https://github.com/zaherg/mcp-gateway/releases/latest/download`.
 Only signed stable builds can update.
-Unsupported development builds hide **Updates** in the sidebar and never contact the feed.
+Unsupported development builds keep **Updates** available for viewing release notes, disable **Check for Updates**, and never contact the feed.
 
 Automatic checks and downloads are on by default.
 The first check runs about 10 seconds after launch, then once a day.
 A failed check or download is retried about once an hour.
-You can turn this off by choosing **Updates** in the sidebar to open the **Updates** dialog.
+You can turn this off under **Settings → Preferences → General** (**Automatically check and download updates**).
 The app stores that choice in `updates.json`, next to `mcp.json`.
 If saving the choice fails, the app shows an error, keeps the previous setting and records the cause in **Logs**.
 The app offers a release only when its version is higher than the installed one.
 
-Opening the **Updates** dialog while idle automatically runs a check.
-You can also check by hand in **Updates**, or from the menu bar and app menu.
-During a download, **Updates** shows a progress bar with percentage and bytes downloaded.
-Choose **Install and Relaunch** to download (if needed) and restart to install; once ready, clicking **Update ready** in the sidebar or **Restart to Update** in the menu-bar icon menu also restarts directly.
+Check by hand using **Check for Updates** on the **Updates** tab, or from the menu bar and app menu.
+When a newer version is found, the top-right button changes to **Download Update** and shows a progress bar with percentage and bytes downloaded while downloading.
+Once verified, the button changes to **Relaunch** and shows a restart warning; clicking **Restart to Update** in the menu-bar icon menu also restarts directly.
 Before applying an update, the app verifies the v2 update manifest metadata when present, resolves the staged `.app` bundle inside Electrobun's staging directory, and checks that its code signature is valid and its Apple `TeamIdentifier` matches the installed app.
-Restarting stops the gateway and discards unsaved edits in **Authoritative configuration** after asking in a native confirmation dialog.
+Restarting stops the gateway and discards unsaved edits in **Config** after asking in a native confirmation dialog.
 If the handoff fails, the gateway stays stopped; quit and reopen the app to try again.
-After an update, the next foreground start shows that version's release notes, taken from `CHANGELOG.md`.
-Dismissing the notes leaves the window open and records the version in `seen-version.json`, next to `mcp.json`.
-Closing the window without dismissing the notes leaves them pending, so a later foreground start opens them again.
+After an update, the first foreground start opens directly to the **Updates** tab (even when **Launch app at login** is enabled) to show that version's release notes from `CHANGELOG.md`, and records the version in `seen-version.json`, next to `mcp.json`.
 
 `0.3.2` is the first release that can update itself.
 `0.3.0` cannot update, so install the `0.3.2` or later DMG by hand.

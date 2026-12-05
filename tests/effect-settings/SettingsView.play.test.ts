@@ -164,14 +164,19 @@ describe('SettingsView Play tests', () => {
         yield* play.expect(Locator.text(t('keys.stored'))).toExist();
         yield* play.expect(HtmlLocator.role('button', { name: t('keys.title') })).toBeAbsent();
 
-        // Paused config view hides section tablist.
+        // Paused config view hides section tablist, but still exposes automatic updates toggle when supported.
         const pausedPlay = yield* HtmlPlay.make(SettingsView, {
           ...baseProps,
           savedConfig: null,
+          automaticUpdates: true,
         });
         yield* pausedPlay.expect(Locator.text(t('settings.paused'))).toExist();
         yield* pausedPlay.expect(HtmlLocator.role('tablist')).toBeAbsent();
         yield* pausedPlay.expect(HtmlLocator.role('tab')).toBeAbsent();
+        yield* pausedPlay.click(Locator.attr('id', 'updates-automatic'));
+        assert.deepStrictEqual(pausedPlay.root.emitted, [
+          SettingsEvent.RequestedToggleAutomaticUpdates({ automatic: false }),
+        ]);
       }).pipe(Effect.provide(TestHost.layer())),
   );
 
@@ -405,6 +410,27 @@ describe('SettingsView Play tests', () => {
             mutation: GatewayMutation.SetPort({ port: 9443 }),
           }),
         ]);
+      }).pipe(Effect.provide(TestHost.layer())),
+  );
+
+  it.effect(
+    'renders Automatically check and download updates inside Preferences -> General when supported',
+    () =>
+      Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(SettingsView, {
+          ...baseProps,
+          automaticUpdates: true,
+          automaticUpdatesDisabled: false,
+        });
+        yield* play.expect(Locator.attr('id', 'updates-automatic')).toExist();
+        yield* play.click(Locator.attr('id', 'updates-automatic'));
+        assert.deepStrictEqual(play.root.emitted, [
+          SettingsEvent.RequestedToggleAutomaticUpdates({ automatic: false }),
+        ]);
+
+        // Omitted when updates are unsupported (automaticUpdates === undefined)
+        const unsupPlay = yield* HtmlPlay.make(SettingsView, baseProps);
+        yield* unsupPlay.expect(Locator.attr('id', 'updates-automatic')).toBeAbsent();
       }).pipe(Effect.provide(TestHost.layer())),
   );
 });

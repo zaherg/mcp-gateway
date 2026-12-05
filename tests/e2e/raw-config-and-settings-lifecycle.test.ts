@@ -462,8 +462,11 @@ describe('Full-stack E2E: Raw Config & external live reload', () => {
       { timeout: 5_000 },
     );
 
-    // Corrupt config stopped the gateway; start it again after repair and confirm live recovery
+    // Corrupt config stopped the gateway; switch to Overview to start it again after repair and confirm live recovery
+    expect(view.queryByRole('button', { name: 'Start gateway' })).toBeNull();
     if (!app.controller.snapshot().running) {
+      fireEvent.click(view.getByRole('button', { name: 'Overview' }));
+      await view.findByRole('button', { name: 'Start gateway' });
       fireEvent.click(view.getByRole('button', { name: 'Start gateway' }));
       await view.findByRole('button', { name: 'Stop gateway' });
     }

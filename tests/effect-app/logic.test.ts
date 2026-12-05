@@ -8,7 +8,6 @@ import {
   computeDerivedState,
   initialAppModel,
   planServerApply,
-  resolveUpdatesRequest,
 } from '@mcp-gateway/mainview/effect-app/logic';
 import {
   AppModel,
@@ -40,7 +39,6 @@ const makeSnapshot = (
     revision?: string;
     configError?: AppSnapshotRedacted['gateway']['configError'];
     operationalError?: AppSnapshotRedacted['gateway']['operationalError'];
-    whatsNew?: string | null;
     updatePhase?: AppSnapshotRedacted['update']['phase'];
     updateSupported?: boolean;
     locale?: Locale;
@@ -77,7 +75,6 @@ const makeSnapshot = (
       error: null,
       checkedAt: null,
     },
-    whatsNew: overrides.whatsNew ?? null,
     keyReminder: false,
     language: {
       preference: overrides.locale ?? 'system',
@@ -129,15 +126,16 @@ describe('effect-app logic', () => {
     const base = applyIncomingSnapshot(initialAppModel(), snap1);
     assert.strictEqual(base.doc?.revision, 'rev-1');
 
-    // Non-editor modal open (keyMigration / updates) + clean doc updates both doc and locale
-    for (const modal of [{ kind: 'keyMigration' as const }, { kind: 'updates' as const }]) {
-      const updated = applyIncomingSnapshot({ ...base, activeModal: modal }, snap2);
-      assert.strictEqual(updated.locale, 'de_DE');
-      assert.strictEqual(updated.doc?.revision, 'rev-2');
-      assert.strictEqual(updated.doc?.dirty, false);
-      if (updated.doc) {
-        assert.strictEqual(Redacted.value(updated.doc.text), '{"gateway":{},"mcpServers":{}}');
-      }
+    // Non-editor modal open (keyMigration) + clean doc updates both doc and locale
+    const updated = applyIncomingSnapshot(
+      { ...base, activeModal: { kind: 'keyMigration' as const } },
+      snap2,
+    );
+    assert.strictEqual(updated.locale, 'de_DE');
+    assert.strictEqual(updated.doc?.revision, 'rev-2');
+    assert.strictEqual(updated.doc?.dirty, false);
+    if (updated.doc) {
+      assert.strictEqual(Redacted.value(updated.doc.text), '{"gateway":{},"mcpServers":{}}');
     }
 
     // Dirty doc preserved
@@ -152,7 +150,7 @@ describe('effect-app logic', () => {
     if (afterDirtySnap.doc) {
       assert.strictEqual(Redacted.value(afterDirtySnap.doc.text), 'dirty-draft');
     }
-    assert.isTrue(computeDerivedState(afterDirtySnap, '').stale);
+    assert.isTrue(computeDerivedState(afterDirtySnap).stale);
 
     // Server editor open preserves doc
     const editingModel = {
@@ -274,11 +272,9 @@ describe('effect-app logic', () => {
     }
   });
 
-  it('computes derived state across whatsNew missing, competingDialog, updatesTriggerDisabled, dirty configError, filename fallback, and operationalError suppression', () => {
-    const changelog = '## [1.0.0] - 2026-01-01\n\n- Initial release\n';
-
+  it('computes derived state across competingDialog, dirty configError, filename fallback, and operationalError suppression', () => {
     // Filename fallback when snapshot is null
-    const emptyDerived = computeDerivedState(initialAppModel(), changelog);
+    const emptyDerived = computeDerivedState(initialAppModel());
     assert.strictEqual(emptyDerived.filename, 'mcp.json');
     assert.isNull(emptyDerived.config);
     assert.isFalse(emptyDerived.dirty);
@@ -288,62 +284,38 @@ describe('effect-app logic', () => {
       configPath: '/tmp/custom.jsonc',
       configError: { occurrenceId: 'err-1', code: 'KeyUnavailable', message: 'Keychain locked' },
       operationalError: { occurrenceId: 'op-1', code: 'BackendFailure', message: 'Boom' },
-      whatsNew: '1.0.0',
     });
     const model = applyIncomingSnapshot(initialAppModel(), keyUnavailSnap);
-    const derived = computeDerivedState(model, changelog);
+    const derived = computeDerivedState(model);
     assert.strictEqual(derived.filename, 'custom.jsonc');
     assert.isNotNull(derived.config);
     assert.strictEqual(derived.operationalError?.occurrenceId, 'op-1');
-    assert.isTrue(derived.whatsNewPending);
-    assert.isTrue(derived.competingDialog);
-    assert.isTrue(derived.updatesTriggerDisabled);
+    assert.isFalse(derived.competingDialog);
 
-    // whatsNew version missing from changelog -> whatsNewPending is false
-    const missingChangelogModel = applyIncomingSnapshot(
-      initialAppModel(),
-      makeSnapshot({ whatsNew: '9.9.9' }),
-    );
-    const missingDerived = computeDerivedState(missingChangelogModel, changelog);
-    assert.isFalse(missingDerived.whatsNewPending);
-    assert.isFalse(missingDerived.competingDialog);
-    assert.isFalse(missingDerived.updatesTriggerDisabled);
-
-    // competingDialog for serverEditor and keyMigration; updatesTriggerDisabled for busy & updateRestarting
+    // competingDialog for serverEditor and keyMigration; configurationLocked for updateRestarting
     const cleanModel = applyIncomingSnapshot(initialAppModel(), makeSnapshot());
     assert.isTrue(
-      computeDerivedState(
-        { ...cleanModel, activeModal: { kind: 'serverEditor', editor: emptyEditor() } },
-        changelog,
-      ).competingDialog,
+      computeDerivedState({
+        ...cleanModel,
+        activeModal: { kind: 'serverEditor', editor: emptyEditor() },
+      }).competingDialog,
     );
     assert.isTrue(
-      computeDerivedState({ ...cleanModel, activeModal: { kind: 'keyMigration' } }, changelog)
-        .competingDialog,
+      computeDerivedState({ ...cleanModel, activeModal: { kind: 'keyMigration' } }).competingDialog,
     );
-    assert.isFalse(
-      computeDerivedState({ ...cleanModel, activeModal: { kind: 'updates' } }, changelog)
-        .competingDialog,
-    );
-    assert.isTrue(
-      computeDerivedState({ ...cleanModel, busy: true }, changelog).updatesTriggerDisabled,
-    );
+    assert.isFalse(computeDerivedState(cleanModel).competingDialog);
     const restartingModel = applyIncomingSnapshot(
       initialAppModel(),
       makeSnapshot({ updatePhase: 'restarting' }),
     );
-    assert.isTrue(computeDerivedState(restartingModel, changelog).updatesTriggerDisabled);
-    assert.isTrue(computeDerivedState(restartingModel, changelog).configurationLocked);
+    assert.isTrue(computeDerivedState(restartingModel).configurationLocked);
 
     // operationalError suppressed by dismissedOpErrorId AND by model.error !== null
-    const dismissedOp = computeDerivedState({ ...model, dismissedOpErrorId: 'op-1' }, changelog);
+    const dismissedOp = computeDerivedState({ ...model, dismissedOpErrorId: 'op-1' });
     assert.strictEqual(dismissedOp.rawOperationalError?.occurrenceId, 'op-1');
     assert.isNull(dismissedOp.operationalError);
 
-    const maskedByError = computeDerivedState(
-      { ...model, error: 'Primary error banner' },
-      changelog,
-    );
+    const maskedByError = computeDerivedState({ ...model, error: 'Primary error banner' });
     assert.strictEqual(maskedByError.rawOperationalError?.occurrenceId, 'op-1');
     assert.isNull(maskedByError.operationalError);
 
@@ -353,7 +325,7 @@ describe('effect-app logic', () => {
       configError: { occurrenceId: 'err-2', code: 'InvalidConfig', message: 'Bad JSON' },
     });
     const invalidCleanModel = applyIncomingSnapshot(initialAppModel(), invalidSnap);
-    assert.isNull(computeDerivedState(invalidCleanModel, changelog).config);
+    assert.isNull(computeDerivedState(invalidCleanModel).config);
 
     const validDraftText = JSON.stringify({
       gateway: { host: '127.0.0.1', port: 8787, token: SECRET_SENTINEL },
@@ -363,103 +335,9 @@ describe('effect-app logic', () => {
       ...invalidCleanModel,
       doc: { text: Redacted.make(validDraftText), revision: 'rev-1', dirty: true },
     };
-    const invalidDirtyDerived = computeDerivedState(invalidDirtyModel, changelog);
+    const invalidDirtyDerived = computeDerivedState(invalidDirtyModel);
     assert.isNotNull(invalidDirtyDerived.config);
     assert.isTrue(invalidDirtyDerived.existingNames.has('draftSrv'));
-  });
-
-  it('resolves updates requests across restarting, unsupported, already-open, and competing-modal deferral cases', () => {
-    const changelog = '## [1.0.0] - 2026-01-01\n\n- Initial release\n';
-
-    // 1. !updatesRequested or !updateState returns identical model reference
-    const noSnap = initialAppModel();
-    assert.strictEqual(resolveUpdatesRequest(noSnap, changelog), noSnap);
-    const reqNoSnap = { ...noSnap, updatesRequested: true };
-    assert.strictEqual(resolveUpdatesRequest(reqNoSnap, changelog), reqNoSnap);
-
-    const idleModel = applyIncomingSnapshot(initialAppModel(), makeSnapshot());
-    assert.strictEqual(resolveUpdatesRequest(idleModel, changelog), idleModel);
-
-    // 2. updateRestarting: identity when no updates modal and !updatesRequested
-    const restartingBase = applyIncomingSnapshot(
-      initialAppModel(),
-      makeSnapshot({ updatePhase: 'restarting' }),
-    );
-    assert.strictEqual(resolveUpdatesRequest(restartingBase, changelog), restartingBase);
-
-    // updateRestarting preserves non-updates modal (serverEditor / keyMigration) while clearing updatesRequested
-    const restartingWithEditor = {
-      ...restartingBase,
-      activeModal: { kind: 'serverEditor' as const, editor: emptyEditor() },
-      updatesRequested: true,
-    };
-    const resEditor = resolveUpdatesRequest(restartingWithEditor, changelog);
-    assert.strictEqual(resEditor.activeModal?.kind, 'serverEditor');
-    assert.isFalse(resEditor.updatesRequested);
-
-    // updateRestarting closes updates modal
-    const restartingWithUpdates = {
-      ...restartingBase,
-      activeModal: { kind: 'updates' as const },
-      updatesRequested: true,
-    };
-    const resClosed = resolveUpdatesRequest(restartingWithUpdates, changelog);
-    assert.isNull(resClosed.activeModal);
-    assert.isFalse(resClosed.updatesRequested);
-
-    // 3. !updateState.supported closes updates modal and clears updatesRequested
-    const unsupportedModel = {
-      ...applyIncomingSnapshot(initialAppModel(), makeSnapshot({ updateSupported: false })),
-      activeModal: { kind: 'updates' as const },
-      updatesRequested: true,
-    };
-    const resUnsup = resolveUpdatesRequest(unsupportedModel, changelog);
-    assert.isNull(resUnsup.activeModal);
-    assert.isFalse(resUnsup.updatesRequested);
-
-    // 4. updatesOpen && updatesRequested clears updatesRequested and keeps updates modal open
-    const alreadyOpen = {
-      ...idleModel,
-      activeModal: { kind: 'updates' as const },
-      updatesRequested: true,
-    };
-    const resAlreadyOpen = resolveUpdatesRequest(alreadyOpen, changelog);
-    assert.deepStrictEqual(resAlreadyOpen.activeModal, { kind: 'updates' });
-    assert.isFalse(resAlreadyOpen.updatesRequested);
-
-    // 5. Deferral for busy, serverEditor, keyMigration, and whatsNew
-    const deferredCases = [
-      { ...idleModel, busy: true, updatesRequested: true },
-      {
-        ...idleModel,
-        activeModal: { kind: 'serverEditor' as const, editor: emptyEditor() },
-        updatesRequested: true,
-      },
-      {
-        ...idleModel,
-        activeModal: { kind: 'keyMigration' as const },
-        updatesRequested: true,
-      },
-      {
-        ...applyIncomingSnapshot(initialAppModel(), makeSnapshot({ whatsNew: '1.0.0' })),
-        updatesRequested: true,
-      },
-    ];
-    for (const candidate of deferredCases) {
-      const resolved = resolveUpdatesRequest(candidate, changelog);
-      assert.strictEqual(resolved, candidate);
-      assert.isTrue(resolved.updatesRequested);
-    }
-
-    // Closing whatsNew promotes the deferred updates request
-    const whatsNewDeferred = deferredCases[3];
-    assert.isDefined(whatsNewDeferred);
-    const promoted = resolveUpdatesRequest(
-      { ...whatsNewDeferred, whatsNewClosed: true },
-      changelog,
-    );
-    assert.deepStrictEqual(promoted.activeModal, { kind: 'updates' });
-    assert.isFalse(promoted.updatesRequested);
   });
 
   it('validates and plans server edits cleanly across all fields and failure modes', () => {
@@ -739,7 +617,7 @@ describe('effect-app logic', () => {
       configError: { occurrenceId: 'err-key', code: 'KeyUnavailable', message: 'Key missing' },
     });
     const model = applyIncomingSnapshot(initialAppModel(), keyUnavailSnap);
-    const derived = computeDerivedState(model, '');
+    const derived = computeDerivedState(model);
     assert.isNotNull(derived.config);
     if (!derived.config) return;
 

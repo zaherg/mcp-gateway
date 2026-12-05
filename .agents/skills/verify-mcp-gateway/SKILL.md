@@ -39,8 +39,12 @@ This produces `build/dev-macos-arm64/MCP Gateway-dev.app`.
 
 ```sh
 # Seeded mode (default): reserves a free loopback port, creates 0600 mcp.json with
-# the real stdio `echo` server and matching seen-version.json, waits for tray + window.
+# the real stdio `echo` server and schema_version: 1 seen-version.json, waits for tray + window.
 .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway launch --run-id verify-1
+
+# Post-update first-launch mode: seeds an older seen-version.json (0.0.1) with launchAtLogin: true
+# in isolated mcp.json and verifies the window opens directly to the Updates tab instead of minimizing to tray.
+.agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway launch --run-id verify-upgrade --simulate-upgrade
 
 # Fresh first-run mode: leaves `MCP Gateway/` absent so the app initializes mcp.json itself.
 .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway launch --run-id verify-fresh --fresh
@@ -52,7 +56,7 @@ Pass `--build` to `launch` if you want it to run `bun run build` first.
 - Both `launcher` and its child `bun .../Resources/main.js` process are alive in their own process group (`pgid`).
 - `mcp.json` exists inside `/tmp/mcp-gateway-verify/<run-id>/home/Library/Application Support/MCP Gateway/`.
 - The isolated `bun` PID owns an active menu-bar icon (`AXExtrasMenuBar`).
-- If `SMAppService` caused a menu-bar-only start (common when `/Applications/MCP Gateway.app` has login startup enabled), `launch` automatically clicks `Open MCP Gateway` on the isolated PID's tray menu and waits for an on-screen `CGWindow` (`layer=0`, `onscreen=1`).
+- If `SMAppService` caused a menu-bar-only start (common when `/Applications/MCP Gateway.app` has login startup enabled), normal `seed`/`fresh` launches click `Open MCP Gateway` on the isolated PID's tray menu and wait for an on-screen `CGWindow` (`layer=0`, `onscreen=1`). In `--simulate-upgrade` mode, `launch` refuses any tray fallback and fails unless the app reveals its window automatically and updates `seen-version.json` to the installed version.
 
 ## Doctor
 
@@ -97,6 +101,7 @@ Every command takes `--run-id <id>` (or uses `MCP_GATEWAY_VERIFY_RUN_ID`) and pr
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway menu click View Settings --run-id verify-1
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway menu click View Config --run-id verify-1
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway menu click View Logs --run-id verify-1
+  .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway menu click View Updates --run-id verify-1
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway menu click Server "Add server" --run-id verify-1
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway menu click Window "Close Window" --run-id verify-1
   ```
@@ -189,5 +194,5 @@ All helpers live under `.agents/skills/verify-mcp-gateway/scripts/`:
 - [`features/gateway-lifecycle.md`](./features/gateway-lifecycle.md) — start/stop gateway, tray status, copy endpoint URL, window close/reopen.
 - [`features/stdio-mcp-endpoints.md`](./features/stdio-mcp-endpoints.md) — stateless `2026-07-28`, legacy `2025-11-25` sessions, tray server toggle, full-stack server CRUD & Test connection.
 - [`features/endpoint-security.md`](./features/endpoint-security.md) — global and per-server bearer auth, Host/Origin/method guards, Keychain gating.
-- [`features/configuration-and-reload.md`](./features/configuration-and-reload.md) — fresh `0600` init, Settings & Authoritative configuration views, live hot-reload, corrupt-config blocker and recovery.
+- [`features/configuration-and-reload.md`](./features/configuration-and-reload.md) — fresh `0600` init, Settings, dedicated Updates tab with always-visible release notes, post-update launch reveal, Authoritative configuration view, live hot-reload, corrupt-config blocker and recovery.
 - [`features/diagnostic-logs.md`](./features/diagnostic-logs.md) — Logs tab navigation, in-memory controller/backend entries, non-logging of `401`/`403`, and E2E log filter/clear coverage.

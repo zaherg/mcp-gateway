@@ -9,7 +9,7 @@ import type {
   VisibleErrorValue,
 } from '@mcp-gateway/mainview/effect-app/schemas';
 import { button, type IconName, icon } from '@mcp-gateway/mainview/effect-ui';
-import { type Locale, type MessageKey, type Translate, translator } from '@mcp-gateway/shared/i18n';
+import { type Locale, type MessageKey, translator } from '@mcp-gateway/shared/i18n';
 import type { NetworkKind, SocialLinkTarget } from '@mcp-gateway/shared/types';
 
 const INTERACTIVE_DRAG_EXCLUSION_SELECTOR =
@@ -29,130 +29,96 @@ const NETWORK_NOTICES: Record<NetworkKind, readonly [MessageKey, MessageKey]> = 
   tailscale: ['shell.network.tailscale', 'shell.network.tunneledDetail'],
   tunnel: ['shell.network.tunnel', 'shell.network.tunneledDetail'],
 };
-const PHASE_TITLES: Record<UpdateStatusValue['phase'], MessageKey> = {
-  idle: 'common.updates',
-  checking: 'sidebarUpdates.checking',
-  available: 'sidebarUpdates.available',
-  downloading: 'sidebarUpdates.downloading',
-  ready: 'sidebarUpdates.ready',
-  restarting: 'sidebarUpdates.restarting',
-  error: 'sidebarUpdates.attention',
-};
-const SIDEBAR_UPDATE_BASE =
-  'sidebar-updates-button group/upd flex w-full min-w-0 cursor-pointer flex-col items-start justify-center gap-1 min-h-9 rounded-mac-item border px-3 py-2 text-left whitespace-normal select-none transition-[background-color,color,opacity] outline-none focus-visible:shadow-[var(--mac-focus-ring)] disabled:cursor-not-allowed disabled:opacity-72 data-disabled:cursor-not-allowed data-disabled:opacity-72 enabled:active:bg-[linear-gradient(var(--mac-control-pressed),var(--mac-control-pressed))]';
-const ACCENT_UPDATE_PHASE =
-  'bg-mac-fill-tertiary border-[color-mix(in_srgb,var(--mac-accent)_45%,var(--mac-border))] text-mac-label enabled:hover:bg-mac-fill-secondary';
-const SIDEBAR_UPDATE_PHASE: Record<UpdateStatusValue['phase'], string> = {
-  idle: 'border-transparent bg-transparent text-mac-label-secondary enabled:hover:bg-mac-fill-tertiary enabled:hover:text-mac-label',
-  checking: 'border-transparent bg-transparent text-mac-label enabled:hover:bg-mac-fill-tertiary',
-  restarting: 'border-transparent bg-transparent text-mac-label enabled:hover:bg-mac-fill-tertiary',
-  downloading:
-    'border-transparent bg-mac-fill-tertiary text-mac-label enabled:hover:bg-mac-fill-secondary',
-  available: ACCENT_UPDATE_PHASE,
-  ready: ACCENT_UPDATE_PHASE,
-  error:
-    'bg-mac-fill-tertiary border-mac-border text-mac-label enabled:hover:bg-mac-fill-secondary',
+const UPDATE_DOT: Partial<
+  Record<UpdateStatusValue['phase'], { readonly color: string; readonly labelKey: MessageKey }>
+> = {
+  available: { color: 'bg-mac-blue', labelKey: 'sidebarUpdates.available' },
+  downloading: { color: 'bg-mac-blue', labelKey: 'sidebarUpdates.downloading' },
+  ready: { color: 'bg-mac-green', labelKey: 'sidebarUpdates.ready' },
+  error: { color: 'bg-mac-red', labelKey: 'sidebarUpdates.attention' },
 };
 
-const describeUpdate = (update: UpdateStatusValue, t: Translate) => {
-  const { phase, availableVersion: version } = update;
-  const title = t(PHASE_TITLES[phase]);
-  const detail =
-    phase === 'available'
-      ? (version ?? t('sidebarUpdates.openDetails'))
-      : phase === 'downloading'
-        ? version
-        : phase === 'ready'
-          ? t('sidebarUpdates.restartToInstall')
-          : phase === 'error'
-            ? t('sidebarUpdates.openDetails')
-            : null;
-  if (phase === 'idle') {
-    const checked = Boolean(update.checkedAt);
-    return {
-      title,
-      detail,
-      ariaLabel: t(checked ? 'sidebarUpdates.upToDateAria' : 'sidebarUpdates.notCheckedAria'),
-      announcement: checked ? t('sidebarUpdates.upToDateAnnounce') : '',
-    };
-  }
-  if (phase === 'ready')
-    return {
-      title,
-      detail,
-      ariaLabel: version
-        ? t('sidebarUpdates.readyAriaVersion', { version })
-        : t('sidebarUpdates.readyAria'),
-      announcement: version
-        ? t('sidebarUpdates.readyAnnounceVersion', { version })
-        : t('sidebarUpdates.readyAnnounce'),
-    };
-  return {
-    title,
-    detail,
-    ariaLabel: detail
-      ? t('sidebarUpdates.ariaWithDetail', { title, detail })
-      : t('sidebarUpdates.aria', { title }),
-    announcement:
-      detail && version
-        ? t('sidebarUpdates.announceVersion', { title: title.replace('…', ''), version })
-        : title,
-  };
-};
-
-export const renderSidebarUpdates = <M>(
+export const renderUpdatesAction = <M>(
   h: Html.H<M>,
   opts: {
     readonly updateState: UpdateStatusValue | undefined;
     readonly disabled: boolean;
     readonly locale: Locale;
-    readonly onOpen: M;
-    readonly onRestart?: M;
+    readonly onCheck: M;
+    readonly onDownload: M;
+    readonly onRelaunch: M;
   },
 ) => {
   const { updateState } = opts;
-  if (!updateState?.supported) return null;
-  const { title, detail, ariaLabel, announcement } = describeUpdate(
-    updateState,
-    translator(opts.locale),
-  );
-  const useRestart = updateState.phase === 'ready' && opts.onRestart !== undefined;
-  return h.div
-    .class('sidebar-updates mb-3')
-    .attr('data-window-no-drag', 'true')
-    .children(
-      h.span.class('sr-only').attr('role', 'status').children(announcement),
-      h.button
+  if (!updateState) return null;
+  const t = translator(opts.locale);
+  if (!updateState.supported) {
+    return h.div.class('flex flex-col items-end gap-1').children(
+      button(h, 'secondary', 'xl')
         .attrs({
-          type: 'button',
-          'data-slot': 'button',
-          'data-variant': 'ghost',
-          'data-size': 'xl',
-          'data-sidebar-updates-trigger': 'true',
-          'data-phase': updateState.phase,
-          'aria-label': ariaLabel,
-          'aria-haspopup': useRestart ? undefined : 'dialog',
+          'data-updates-action': 'true',
+          'data-phase': 'unsupported',
+          title: t('updates.unsupported'),
         })
-        .class(`${SIDEBAR_UPDATE_BASE} ${SIDEBAR_UPDATE_PHASE[updateState.phase]}`)
-        .disabled(opts.disabled || updateState.phase === 'restarting')
-        .on('click', () => (useRestart ? opts.onRestart : opts.onOpen))
-        .children(
-          h.span
-            .class(
-              'flex min-w-0 max-w-full items-center gap-1.5 text-[13px] leading-4 font-medium group-data-[phase=error]/upd:text-mac-red-ink',
-            )
-            .children(
-              icon(h, 'arrowDownCircle', 'size-4 shrink-0'),
-              h.span.class('min-w-0 wrap-anywhere').children(title),
-            ),
-          detail &&
-            h.span
-              .class(
-                'max-w-full text-[11px] leading-[14px] font-normal wrap-anywhere text-mac-label-secondary',
-              )
-              .children(detail),
-        ),
+        .disabled(true)
+        .children(t('updates.check')),
+      h.p.attr('role', 'status').class('sr-only').children(''),
     );
+  }
+  const { phase, availableVersion } = updateState;
+  const isAvailable = phase === 'available';
+  const isReady = phase === 'ready';
+  const isBusyPhase = phase === 'checking' || phase === 'downloading' || phase === 'restarting';
+  const variant = isAvailable || isReady || phase === 'downloading' ? 'default' : 'secondary';
+  const label =
+    phase === 'checking'
+      ? t('updates.checkingButton')
+      : isAvailable
+        ? t('updates.downloadButton')
+        : phase === 'downloading'
+          ? t('updates.downloadingButton')
+          : isReady
+            ? t('updates.relaunchButton')
+            : phase === 'restarting'
+              ? t('updates.restartingButton')
+              : t('updates.check');
+  const note = isAvailable
+    ? availableVersion
+      ? t('updates.status.availableVersion', { version: availableVersion })
+      : t('updates.status.available')
+    : isReady
+      ? availableVersion
+        ? t('updates.status.readyVersion', { version: availableVersion })
+        : t('updates.status.ready')
+      : phase === 'downloading'
+        ? availableVersion
+          ? t('updates.status.downloadingVersion', { version: availableVersion })
+          : t('updates.status.downloading')
+        : phase === 'restarting'
+          ? t('updates.status.restarting')
+          : phase === 'idle' && updateState.checkedAt
+            ? t('updates.status.upToDate')
+            : phase === 'error'
+              ? (updateState.error ?? t('common.updateOperationFailed'))
+              : null;
+  const action = isReady ? opts.onRelaunch : isAvailable ? opts.onDownload : opts.onCheck;
+  return h.div.class('flex flex-col items-end gap-1').children(
+    button(h, variant, 'xl')
+      .attrs({ 'data-updates-action': 'true', 'data-phase': phase })
+      .disabled(opts.disabled || isBusyPhase)
+      .on('click', () => action)
+      .children(label),
+    h.p
+      .attr('role', 'status')
+      .class(
+        note
+          ? `m-0 max-w-[260px] text-right text-[11px] leading-[1.4] wrap-anywhere ${
+              phase === 'error' ? 'text-mac-red-ink' : 'text-mac-label-secondary'
+            }`
+          : 'sr-only',
+      )
+      .children(note ?? ''),
+  );
 };
 
 export const renderGatewayToggle = <M>(
@@ -232,12 +198,13 @@ export const renderConfigBlockerBar = <M>(
     );
 };
 
-const NAV_TABS: readonly Tab[] = ['overview', 'settings', 'config', 'logs'];
+const NAV_TABS: readonly Tab[] = ['overview', 'settings', 'config', 'logs', 'updates'];
 const NAV_ICONS: Record<Tab, IconName> = {
   overview: 'layoutGrid',
   settings: 'slidersHorizontal',
   config: 'fileCode',
   logs: 'scrollText',
+  updates: 'arrowDownCircle',
 };
 const SOCIAL_LINKS: readonly {
   readonly target: SocialLinkTarget;
@@ -251,7 +218,7 @@ const SOCIAL_LINKS: readonly {
 const NAV_ITEM_BASE =
   'flex w-full cursor-pointer items-center gap-2 rounded-mac-item border border-transparent px-3 py-2 text-left text-[13px] font-medium select-none transition-[background-color,color] duration-120 focus-visible:mac-focus-ring active:bg-mac-control-pressed';
 
-export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
+export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
   h: Html.H<M>,
   opts: {
     readonly tab: Tab;
@@ -260,10 +227,9 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
     readonly snapshot: AppSnapshotRedacted | null;
     readonly locale: Locale;
     readonly socialLinksDisabled: boolean;
-    readonly sidebarUpdates: View.Input<M, R1>;
-    readonly gatewayToggle: View.Input<M, R2>;
-    readonly children: View.Input<M, R3>;
-    readonly dialogs: View.Input<M, R4>;
+    readonly gatewayToggle: View.Input<M, R1>;
+    readonly children: View.Input<M, R2>;
+    readonly dialogs: View.Input<M, R3>;
     readonly onSelectTab: (tab: Tab) => M;
     readonly onOpenSocialLink: (target: SocialLinkTarget) => M;
   },
@@ -271,6 +237,7 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
   const { tab, snapshot } = opts;
   const t = translator(opts.locale);
   const installedVersion = snapshot?.update.installedVersion ?? null;
+  const updateDot = snapshot?.update.supported ? UPDATE_DOT[snapshot.update.phase] : undefined;
   const [networkTitle, networkDetail]: readonly [MessageKey, MessageKey] = !snapshot
     ? ['shell.network.loading', 'shell.network.loadingDetail']
     : snapshot.gateway.network
@@ -326,11 +293,20 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
                     h.span
                       .class('ml-auto size-2 shrink-0 rounded-full bg-mac-orange')
                       .attrs({ title: t('shell.unsavedChanges'), 'aria-hidden': 'true' }),
+                  item === 'updates' &&
+                    updateDot &&
+                    h.span.class('sr-only').children(t(updateDot.labelKey)),
+                  item === 'updates' &&
+                    updateDot &&
+                    h.span.class(`ml-auto size-2 shrink-0 rounded-full ${updateDot.color}`).attrs({
+                      'data-updates-dot': snapshot?.update.phase,
+                      title: t(updateDot.labelKey),
+                      'aria-hidden': 'true',
+                    }),
                 ),
             ),
           ),
         h.div.class('mt-auto pt-4').children(
-          opts.sidebarUpdates,
           h.div
             .class('flex items-start gap-2 px-2 text-[11px] leading-[1.4] text-mac-label-secondary')
             .children(
@@ -379,13 +355,16 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never, R4 = never>(
         h.header
           .class('mb-6 flex items-start justify-between gap-4')
           .children(
-            h.div.children(
-              h.h1.children(t(`shell.title.${tab}`)),
-              h.p
-                .class('mt-1.5 text-[13px] leading-[1.5] text-mac-label-secondary')
-                .children(t(`shell.subtitle.${tab}`)),
-            ),
-            h.div.class('flex shrink-0 items-center gap-2').children(opts.gatewayToggle),
+            h.div
+              .class('min-w-0')
+              .children(
+                h.h1.children(t(`shell.title.${tab}`)),
+                h.p
+                  .class('mt-1.5 text-[13px] leading-[1.5] text-mac-label-secondary')
+                  .children(t(`shell.subtitle.${tab}`)),
+              ),
+            opts.gatewayToggle &&
+              h.div.class('flex shrink-0 items-center gap-2').children(opts.gatewayToggle),
           ),
         opts.children,
       ),

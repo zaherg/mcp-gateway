@@ -113,6 +113,19 @@ export class AppearanceStore {
   }
 }
 
+const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
+
+const isUpgradedVersion = (installed: string, seen: string | undefined): boolean => {
+  if (seen === undefined) return true;
+  if (seen === installed) return false;
+  if (!STABLE_VERSION.test(installed) || !STABLE_VERSION.test(seen)) return false;
+  try {
+    return Bun.semver.order(installed, seen) === 1;
+  } catch {
+    return false;
+  }
+};
+
 export class WhatsNewStore {
   private constructor(
     private readonly path: string,
@@ -138,13 +151,13 @@ export class WhatsNewStore {
   }
 
   get pending() {
-    return this.installedVersion !== null && this.seen !== this.installedVersion
+    return this.installedVersion !== null && isUpgradedVersion(this.installedVersion, this.seen)
       ? this.installedVersion
       : null;
   }
 
   async dismiss() {
-    if (this.installedVersion === null || this.seen === this.installedVersion) return;
+    if (!this.pending || this.installedVersion === null) return;
     this.seen = this.installedVersion;
     await writePrivateJsonAtomic(this.path, { version: this.installedVersion }).catch((error) =>
       console.error(

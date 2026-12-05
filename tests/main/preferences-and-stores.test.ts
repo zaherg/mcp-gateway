@@ -359,6 +359,18 @@ describe('WhatsNewStore', () => {
     await writePrivateJsonAtomic(filePath, { version: '0.9.0' });
     const reopened = await WhatsNewStore.open(upgradeDir, '0.9.0', true);
     expect(reopened.pending).toBeNull();
+
+    // Newer seen-version.json (downgrade or Dev -> Prod switch) does NOT queue pending notes or overwrite the newer version.
+    const downgradeDir = await makeTempDir();
+    const downgradePath = join(downgradeDir, 'seen-version.json');
+    await writePrivateJsonAtomic(downgradePath, { version: '1.2.0' });
+    const downgraded = await WhatsNewStore.open(downgradeDir, '0.9.0', true);
+    expect(downgraded.pending).toBeNull();
+    await downgraded.dismiss();
+    expect(JSON.parse(await readFile(downgradePath, 'utf8'))).toEqual({
+      schema_version: 1,
+      version: '1.2.0',
+    });
   });
 
   test('handles corrupt seen-version.json on existing and fresh installs and preserves pre-existing older seen-version.json on fresh install', async () => {

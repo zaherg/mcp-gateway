@@ -79,7 +79,6 @@ export type SnapshotOverrides = {
   gatewayOverrides?: Partial<GatewaySnapshot>;
   login?: Partial<AppSnapshot['login']>;
   update?: Partial<UpdateStatus>;
-  whatsNew?: string | null;
   keyReminder?: boolean;
   language?: Partial<AppSnapshot['language']>;
   appearance?: AppearancePreference;
@@ -106,7 +105,6 @@ export const makeSnapshot = (overrides: SnapshotOverrides = {}): AppSnapshot => 
     gateway: makeGatewaySnapshot(gatewayPatch),
     login: { enabled: false, supported: true, error: null, ...overrides.login },
     update: makeUpdateStatus(overrides.update),
-    whatsNew: overrides.whatsNew ?? null,
     keyReminder: overrides.keyReminder ?? false,
     language: {
       preference: locale,
@@ -137,7 +135,6 @@ export interface MockClientBundle {
     revealConfig: number;
     openConfigInEditor: number;
     dismissKeyReminder: number;
-    dismissWhatsNew: number;
     setLanguage: Array<{ preference: string }>;
     setAppearance: Array<{ preference: AppearancePreference }>;
     updatesCheck: number;
@@ -168,7 +165,6 @@ export const createMockAppClient = (
     revealConfig: 0,
     openConfigInEditor: 0,
     dismissKeyReminder: 0,
-    dismissWhatsNew: 0,
     setLanguage: [],
     setAppearance: [],
     updatesCheck: 0,
@@ -274,10 +270,6 @@ export const createMockAppClient = (
     },
     openConfigInEditor: async () => {
       calls.openConfigInEditor += 1;
-      return { ok: true, value: null };
-    },
-    dismissWhatsNew: async () => {
-      calls.dismissWhatsNew += 1;
       return { ok: true, value: null };
     },
     updatesCheck: async () => {

@@ -208,11 +208,14 @@ describe('Full-stack E2E: multi-server isolation, Keychain migration, and Logs v
       env: 'beta',
     });
 
-    // Switch to Logs view and verify controller.readLogs entries render
+    // Switch to Logs view and verify controller.readLogs entries render (no gateway toggle on Logs)
     fireEvent.click(view.getByRole('button', { name: 'Logs' }));
     await view.findByText('Configuration loaded.');
+    expect(view.queryByRole('button', { name: 'Stop gateway' })).toBeNull();
 
-    // Stop gateway and verify sleep assertion release and TCP teardown
+    // Return to Overview, stop gateway, and verify sleep assertion release and TCP teardown
+    fireEvent.click(view.getByRole('button', { name: 'Overview' }));
+    await view.findByRole('button', { name: 'Stop gateway' });
     fireEvent.click(view.getByRole('button', { name: 'Stop gateway' }));
     await view.findByRole('button', { name: 'Start gateway' });
     expect(app.sleepAssertions.active).toBe(0);

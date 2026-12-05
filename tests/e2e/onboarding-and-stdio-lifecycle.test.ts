@@ -135,9 +135,11 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
 
     // Enable "Keep the Mac awake while the gateway runs" in Settings and confirm live assertion
     fireEvent.click(view.getByRole('button', { name: 'Settings' }));
-    const keepAwakeText = await view.findByText('Keep the Mac awake while the gateway runs');
-    const keepAwakeControl = keepAwakeText.closest('label')?.querySelector('[role="switch"]');
-    if (!keepAwakeControl) throw new Error('Expected keep-awake switch inside toggle label.');
+    await waitFor(() => {
+      expect(view.container.querySelector('#settings-switch-keep-awake')).not.toBeNull();
+    });
+    const keepAwakeControl = view.container.querySelector('#settings-switch-keep-awake');
+    if (!keepAwakeControl) throw new Error('Expected #settings-switch-keep-awake control.');
     fireEvent.click(keepAwakeControl);
     await waitFor(() => {
       expect(app.sleepAssertions.active).toBe(1);

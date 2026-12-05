@@ -40,7 +40,6 @@ export interface UpdateRuntime {
   status(): UpdateStatus;
   check(): Promise<UpdateStatus>;
   download(): Promise<UpdateStatus>;
-  installUpdate(): Promise<UpdateStatus>;
   setAutomatic(enabled: boolean): Promise<UpdateStatus>;
   restart(): Promise<QuitStatus>;
   start(): Promise<UpdateStatus>;
@@ -367,8 +366,6 @@ export class AppUpdater implements UpdateRuntime {
   }
 
   status = () => ({ ...this.value });
-  download = () => this.launchDownload(false);
-  installUpdate = () => this.launchDownload(true);
 
   subscribe(listener: (status: UpdateStatus) => void) {
     this.listeners.add(listener);
@@ -408,23 +405,18 @@ export class AppUpdater implements UpdateRuntime {
     return this.performCheck();
   }
 
-  private async launchDownload(restartWhenReady: boolean) {
+  async download() {
     this.assertAvailable();
     const { phase } = this.value;
     if (phase === 'restarting') throw new RequestError('An update restart is already in progress.');
     if (phase === 'checking') throw new RequestError('An update check is already in progress.');
-    if (phase === 'downloading') return this.status();
-    if (phase === 'ready') {
-      if (restartWhenReady) await this.restart();
-      return this.status();
-    }
+    if (phase === 'downloading' || phase === 'ready') return this.status();
     if (!this.eligible(this.value.availableVersion))
       throw new RequestError('No eligible update is available to download.');
     // The download can outlive the window's request limit; its phase is polled.
     void (async () => {
       try {
-        const downloaded = await this.performDownload();
-        if (restartWhenReady && downloaded.phase === 'ready' && !this.stopped) await this.restart();
+        await this.performDownload();
       } catch (error) {
         this.fail(errorMessage(error));
       }

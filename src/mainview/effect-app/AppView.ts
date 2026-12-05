@@ -6,7 +6,7 @@ import {
   renderConfigBlockerBar,
   renderGatewayToggle,
   renderShell,
-  renderSidebarUpdates,
+  renderUpdatesAction,
 } from '@mcp-gateway/mainview/effect-app/chrome';
 import {
   applyIncomingSnapshot,
@@ -16,7 +16,6 @@ import {
   computeDerivedState,
   initialAppModel,
   planServerApply,
-  resolveUpdatesRequest,
 } from '@mcp-gateway/mainview/effect-app/logic';
 import {
   AppearancePreferenceSchema,
@@ -46,7 +45,6 @@ import {
   emptyEditor,
   ServerEditorStateSchema,
 } from '@mcp-gateway/mainview/effect-dialogs/server-editor-logic';
-import { WhatsNewView } from '@mcp-gateway/mainview/effect-dialogs/WhatsNewView';
 import { LogsCommandLayers, LogsView } from '@mcp-gateway/mainview/effect-logs/LogsView';
 import { LogsDom } from '@mcp-gateway/mainview/effect-logs/services';
 import {
@@ -62,13 +60,7 @@ import {
   applyGatewayMutation,
   GatewayMutation,
 } from '@mcp-gateway/mainview/effect-settings/services';
-import {
-  alertClasses,
-  button,
-  icon,
-  PANEL_CLASSES,
-  renderModal,
-} from '@mcp-gateway/mainview/effect-ui';
+import { alertClasses, button, icon, PANEL_CLASSES } from '@mcp-gateway/mainview/effect-ui';
 import { UpdatesView } from '@mcp-gateway/mainview/effect-updates/UpdatesView';
 import {
   CATALOG_LOCALES,
@@ -84,7 +76,6 @@ import {
   needsLoginRetry,
   parseAppearancePreference,
 } from '@mcp-gateway/shared/types';
-import changelog from '../../../CHANGELOG.md?raw';
 
 const RedactedStr = S.Redacted(S.String);
 const OptSnap = S.NullOr(AppSnapshotRedactedSchema);
@@ -173,10 +164,8 @@ export const AppMessage = UiSchema.TaggedEnum({
   OpenedKeyMigration: {},
   SubmittedKeyMigration: { slots: KeyMigrationSchema },
   KeptKeysInFile: {},
-  OpenedUpdatesModal: {},
   RequestedUpdateOp: { action: UpdateOpActionSchema },
   RequestedUpdateRestart: {},
-  ClosedWhatsNew: {},
   ToggledServer: { name: S.String, disabled: S.Boolean },
   RequestedDeleteServer: { name: S.String },
   ChangedLanguage: { preference: S.String },
@@ -346,7 +335,6 @@ export class SyncSideEffect extends Command.Service<SyncSideEffect>()(
       langTag: S.NullOr(S.String),
       appearance: S.NullOr(AppearancePreferenceSchema),
       scrollTop: S.Boolean,
-      dismissWhatsNew: S.Boolean,
     },
   },
 ) {
@@ -354,13 +342,12 @@ export class SyncSideEffect extends Command.Service<SyncSideEffect>()(
     Effect.gen(function* () {
       const rpc = yield* GatewayRpc;
       const env = yield* WindowEnv;
-      return ({ unsavedDirty, langTag, appearance, scrollTop, dismissWhatsNew }) =>
+      return ({ unsavedDirty, langTag, appearance, scrollTop }) =>
         Effect.gen(function* () {
           if (unsavedDirty !== null) yield* rpc.setUnsavedRawConfigChecker(() => unsavedDirty);
           if (langTag !== null) yield* env.syncLang(langTag);
           if (appearance !== null) yield* env.syncAppearance(appearance);
           if (scrollTop) yield* env.scrollMainTop();
-          if (dismissWhatsNew) yield* rpc.dismissWhatsNew();
         });
     }),
   );
@@ -371,7 +358,6 @@ const EMPTY_SYNC = {
   langTag: null as string | null,
   appearance: null as AppearancePreference | null,
   scrollTop: false,
-  dismissWhatsNew: false,
 };
 const syncEffect = (opts: Partial<typeof EMPTY_SYNC>) =>
   SyncSideEffect.make({ ...EMPTY_SYNC, ...opts });
@@ -394,19 +380,18 @@ export const AppLiveLayers = Layer.mergeAll(
 
 const finishTransition = (
   prev: AppModelValue,
-  nextModel: AppModelValue,
-  options: { scrollTop?: boolean; dismissWhatsNew?: boolean } = {},
+  model: AppModelValue,
+  options: { scrollTop?: boolean } = {},
 ) => {
-  const model = resolveUpdatesRequest(nextModel, changelog);
   const nextDirty = model.doc?.dirty ?? false;
   const unsavedDirty = (prev.doc?.dirty ?? false) !== nextDirty ? nextDirty : null;
   const langTag = prev.locale !== model.locale ? localeTag(model.locale) : null;
   const nextApp = model.snapshot?.appearance ?? 'system';
   const appearance = (prev.snapshot?.appearance ?? 'system') !== nextApp ? nextApp : null;
-  const { scrollTop = false, dismissWhatsNew = false } = options;
+  const { scrollTop = false } = options;
   const sideEffect =
-    unsavedDirty !== null || langTag !== null || appearance !== null || scrollTop || dismissWhatsNew
-      ? syncEffect({ unsavedDirty, langTag, appearance, scrollTop, dismissWhatsNew })
+    unsavedDirty !== null || langTag !== null || appearance !== null || scrollTop
+      ? syncEffect({ unsavedDirty, langTag, appearance, scrollTop })
       : null;
   return { model, sideEffect };
 };
@@ -419,23 +404,22 @@ const on =
   <M>(fn: () => M) =>
   () =>
     fn();
-const derivedOf = ($: AppUpdate) => computeDerivedState($.model, changelog);
+const derivedOf = ($: AppUpdate) => computeDerivedState($.model);
 const runQuery = ($: AppUpdate, query: typeof RpcQuerySchema.Type) =>
   $.run(RunRpcQuery.make({ query }));
 const rpcErrorText = ($: AppUpdate, error: RpcFailure, fallbackKey: MessageKey) =>
   error?.kind === 'rpc' ? error.message : translator($.model.locale)(fallbackKey);
 
-const commit = (
-  $: AppUpdate,
-  nextModel: AppModelValue,
-  options?: { scrollTop?: boolean; dismissWhatsNew?: boolean },
-) => {
+const commit = ($: AppUpdate, nextModel: AppModelValue, options?: { scrollTop?: boolean }) => {
   const { model, sideEffect } = finishTransition($.model, nextModel, options);
   return sideEffect ? $.set(model).run(sideEffect) : $.set(model);
 };
 
 const switchTab = ($: AppUpdate, tab: Tab, extra?: Partial<AppModelValue>) =>
   commit($, { ...$.model, ...extra, tab }, { scrollTop: $.model.tab !== tab });
+
+const openUpdatesSection = ($: AppUpdate) =>
+  derivedOf($).updateRestarting ? $.model : switchTab($, 'updates');
 
 const launchOp = (
   $: AppUpdate,
@@ -512,11 +496,8 @@ const resetCleanDoc = ($: AppUpdate, snapshot: RedactedSnapshot) =>
 const canRestartUpdate = ($: AppUpdate) =>
   !$.model.busy && !derivedOf($).updateRestarting && $.model.snapshot?.update.phase === 'ready';
 
-const startUpdateRestart = ($: AppUpdate) => {
-  if (!canRestartUpdate($)) return $.model;
-  const activeModal = $.model.activeModal?.kind === 'updates' ? null : $.model.activeModal;
-  return launchOp($, { ...$.model, activeModal }, GatewayOpActionSchema.UpdatesRestart());
-};
+const startUpdateRestart = ($: AppUpdate) =>
+  !canRestartUpdate($) ? $.model : launchOp($, $.model, GatewayOpActionSchema.UpdatesRestart());
 
 const launchUnlockedOp = ($: AppUpdate, action: typeof GatewayOpActionSchema.Type) =>
   $.model.busy || derivedOf($).configurationLocked ? $.model : launchOp($, $.model, action);
@@ -563,6 +544,7 @@ const MENU_TAB_MAP: Partial<Record<typeof MenuCommandSchema.Type, { tab: Tab }>>
   'tab:logs': { tab: 'logs' },
   'tab:settings': { tab: 'settings' },
   'tab:raw-config': { tab: 'config' },
+  'tab:updates': { tab: 'updates' },
 };
 
 export const AppProps = S.Struct({});
@@ -619,7 +601,7 @@ export const AppView = Html.component({
           ? $.model
           : openEditorModal($, emptyEditor(), 'overview');
       }
-      if (command === 'updates:open') return commit($, { ...$.model, updatesRequested: true });
+      if (command === 'updates:open') return openUpdatesSection($);
       return runQuery(
         $,
         $.model.doc?.dirty
@@ -773,7 +755,6 @@ export const AppView = Html.component({
         ? commit($, closed)
         : launchOp($, closed, GatewayOpActionSchema.DismissKeyReminder());
     },
-    OpenedUpdatesModal: ($) => commit($, { ...$.model, updatesRequested: true }),
     RequestedUpdateOp: ($, { action }) =>
       $.model.updateBusy
         ? $.model
@@ -784,8 +765,6 @@ export const AppView = Html.component({
         : $.model.doc?.dirty
           ? runQuery($, RpcQuerySchema.ConfirmDiscard({ purpose: 'updateRestart' }))
           : startUpdateRestart($),
-    ClosedWhatsNew: ($) =>
-      commit($, { ...$.model, whatsNewClosed: true }, { dismissWhatsNew: true }),
     ToggledServer: ($, { name, disabled }) =>
       editable($, (d, config) => {
         const server = config.mcpServers[name];
@@ -817,8 +796,8 @@ export const AppView = Html.component({
   view: (h, model) => {
     const { locale, busy, error, doc, snapshot, tab, showToken } = model;
     const t = translator(locale);
-    const d = computeDerivedState(model, changelog);
-    const { gateway, config, dirty, configurationLocked, updateState, updateRestarting } = d;
+    const d = computeDerivedState(model);
+    const { gateway, config, dirty, configurationLocked, updateState } = d;
     const opErrorProp = d.operationalError
       ? { code: d.operationalError.code, message: d.operationalError.message }
       : null;
@@ -867,45 +846,7 @@ export const AppView = Html.component({
                 RequestedClose: on(AppMessage.ClosedModal),
               },
             })
-          : modal?.kind === 'updates'
-            ? updateState?.supported &&
-              !updateRestarting &&
-              renderModal(h, {
-                titleId: 'updates-modal-title',
-                title: t('common.updates'),
-                closeLabel: t('common.closeDialog'),
-                busy: busy || model.updateBusy,
-                restoreFocusSelector: '[data-sidebar-updates-trigger]',
-                onClose: AppMessage.ClosedModal(),
-                body: [
-                  UpdatesView(h, {
-                    key: 'updates',
-                    props: {
-                      locale,
-                      updateState,
-                      busy,
-                      updateBusy: model.updateBusy,
-                      configurationLocked,
-                      error,
-                    },
-                    onEmit: {
-                      RequestedDismissError: on(AppMessage.DismissedError),
-                      RequestedCheck: () => onUpdateOp(UpdateOpActionSchema.Check()),
-                      RequestedInstall: () => onUpdateOp(UpdateOpActionSchema.Install()),
-                      RequestedRestart: on(AppMessage.RequestedUpdateRestart),
-                      RequestedToggleAutomatic: ({ automatic }) =>
-                        onUpdateOp(UpdateOpActionSchema.SetAutomatic({ automatic })),
-                    },
-                  }),
-                ],
-              })
-            : d.whatsNewPending && snapshot?.whatsNew
-              ? WhatsNewView(h, {
-                  key: 'whats-new',
-                  props: { locale, version: snapshot.whatsNew },
-                  onEmit: { Closed: on(AppMessage.ClosedWhatsNew) },
-                })
-              : null;
+          : null;
 
     const gw = config?.gateway;
     const activeTab =
@@ -984,56 +925,81 @@ export const AppView = Html.component({
                   DismissedOperationalError: on(AppMessage.DismissedOperationalError),
                 },
               })
-            : snapshot &&
-              SettingsView(h, {
-                key: 'settings',
-                props: {
-                  locale,
-                  filename: d.filename,
-                  hasSnapshot: true,
-                  busy,
-                  configurationLocked,
-                  showToken,
-                  error,
-                  operationalError: opErrorProp,
-                  revision: gateway?.revision ?? null,
-                  appearance: snapshot.appearance,
-                  languagePreference: snapshot.language.preference,
-                  availableLanguages: [...snapshot.language.available],
-                  login: snapshot.login,
-                  retryLogin: Boolean(
-                    gw &&
-                      !gateway?.configError &&
-                      needsLoginRetry(snapshot.login, gw.launchAtLogin ?? false),
-                  ),
-                  interfaces: gateway
-                    ? gateway.interfaces.map(({ name, address, kind }) => ({ name, address, kind }))
-                    : [],
-                  hasMovableKeys: Boolean(
-                    gateway?.keyMigration &&
-                      (gateway.keyMigration.gateway || gateway.keyMigration.servers.length > 0),
-                  ),
-                  savedConfig: gw
-                    ? {
-                        host: gw.host,
-                        port: gw.port,
-                        allowedPeers: gw.allowedPeers ? [...gw.allowedPeers] : null,
-                        token: gw.token !== undefined ? Redacted.make(gw.token) : null,
-                        tokenRef: gw.tokenRef ?? null,
-                        launchAtLogin: Boolean(gw.launchAtLogin),
-                        autoStart: Boolean(gw.autoStart),
-                        keepAwake: Boolean(gw.keepAwake),
-                      }
-                    : null,
-                },
-                onEmit: {
-                  ...sharedAlertEmits,
-                  CommittedGatewayMutation: AppMessage.CommittedGatewayMutation,
-                  ToggledShowToken: AppMessage.ToggledShowToken,
-                  ChangedAppearance: AppMessage.ChangedAppearance,
-                  ChangedLanguage: AppMessage.ChangedLanguage,
-                },
-              });
+            : tab === 'updates'
+              ? updateState &&
+                h.section.class(`${PANEL_CLASSES} p-5`).children(
+                  UpdatesView(h, {
+                    key: 'updates-tab',
+                    props: {
+                      locale,
+                      updateState,
+                      error,
+                    },
+                    onEmit: {
+                      RequestedDismissError: on(AppMessage.DismissedError),
+                    },
+                  }),
+                )
+              : snapshot &&
+                SettingsView(h, {
+                  key: 'settings',
+                  props: {
+                    locale,
+                    filename: d.filename,
+                    hasSnapshot: true,
+                    busy,
+                    configurationLocked,
+                    showToken,
+                    error,
+                    operationalError: opErrorProp,
+                    revision: gateway?.revision ?? null,
+                    appearance: snapshot.appearance,
+                    languagePreference: snapshot.language.preference,
+                    availableLanguages: [...snapshot.language.available],
+                    login: snapshot.login,
+                    retryLogin: Boolean(
+                      gw &&
+                        !gateway?.configError &&
+                        needsLoginRetry(snapshot.login, gw.launchAtLogin ?? false),
+                    ),
+                    interfaces: gateway
+                      ? gateway.interfaces.map(({ name, address, kind }) => ({
+                          name,
+                          address,
+                          kind,
+                        }))
+                      : [],
+                    hasMovableKeys: Boolean(
+                      gateway?.keyMigration &&
+                        (gateway.keyMigration.gateway || gateway.keyMigration.servers.length > 0),
+                    ),
+                    savedConfig: gw
+                      ? {
+                          host: gw.host,
+                          port: gw.port,
+                          allowedPeers: gw.allowedPeers ? [...gw.allowedPeers] : null,
+                          token: gw.token !== undefined ? Redacted.make(gw.token) : null,
+                          tokenRef: gw.tokenRef ?? null,
+                          launchAtLogin: Boolean(gw.launchAtLogin),
+                          autoStart: Boolean(gw.autoStart),
+                          keepAwake: Boolean(gw.keepAwake),
+                        }
+                      : null,
+                    automaticUpdates: updateState?.supported
+                      ? updateState.automaticUpdates
+                      : undefined,
+                    automaticUpdatesDisabled: busy || model.updateBusy || configurationLocked,
+                  },
+                  onEmit: {
+                    ...sharedAlertEmits,
+                    CommittedGatewayMutation: AppMessage.CommittedGatewayMutation,
+                    ToggledShowToken: AppMessage.ToggledShowToken,
+                    ChangedAppearance: AppMessage.ChangedAppearance,
+                    ChangedLanguage: AppMessage.ChangedLanguage,
+                    RequestedToggleAutomaticUpdates: ({ automatic }) =>
+                      onUpdateOp(UpdateOpActionSchema.SetAutomatic({ automatic })),
+                  },
+                });
 
     const mainBody =
       !snapshot || !doc
@@ -1065,15 +1031,8 @@ export const AppView = Html.component({
       socialLinksDisabled: busy || configurationLocked,
       onSelectTab: (next) => AppMessage.SelectedTab({ tab: next }),
       onOpenSocialLink: (target) => AppMessage.RequestedOpenSocialLink({ target }),
-      sidebarUpdates: renderSidebarUpdates(h, {
-        updateState,
-        disabled: d.updatesTriggerDisabled,
-        locale,
-        onOpen: AppMessage.OpenedUpdatesModal(),
-        onRestart: AppMessage.RequestedUpdateRestart(),
-      }),
       gatewayToggle:
-        snapshot && doc
+        tab === 'overview' && snapshot && doc
           ? renderGatewayToggle(h, {
               gateway,
               dirty,
@@ -1082,7 +1041,16 @@ export const AppView = Html.component({
               onStart: AppMessage.RequestedStartGateway(),
               onStop: AppMessage.RequestedStopGateway(),
             })
-          : null,
+          : tab === 'updates' && snapshot
+            ? renderUpdatesAction(h, {
+                updateState,
+                disabled: busy || model.updateBusy || configurationLocked,
+                locale,
+                onCheck: onUpdateOp(UpdateOpActionSchema.Check()),
+                onDownload: onUpdateOp(UpdateOpActionSchema.Install()),
+                onRelaunch: AppMessage.RequestedUpdateRestart(),
+              })
+            : null,
       dialogs: activeDialog,
       children: [
         renderConfigBlockerBar(h, {

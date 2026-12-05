@@ -104,8 +104,7 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
         });
         return { ...status };
       },
-      download: async () => ({ ...status }),
-      installUpdate: async () => {
+      download: async () => {
         installCalls += 1;
         emitUpdate({
           phase: 'downloading',
@@ -146,22 +145,13 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
     try {
       const app = await bootFullStackApp({
         initialConfigText,
-        whatsNew: { version: '1.0.0', existingInstall: true },
         updates: mockUpdates,
       });
       const { view } = app;
 
-      // 1. What's New dialog appears on upgrade (existingInstall: true) and dismisses cleanly
-      await view.findByText("What's new in 1.0.0");
-      fireEvent.click(view.getByRole('button', { name: 'Done' }));
-      await waitFor(() => {
-        expect(view.queryByText("What's new in 1.0.0") === null).toBe(true);
-        expect(app.service.currentSnapshot().whatsNew === null).toBe(true);
-      });
-      const seenVersion = JSON.parse(
-        await readFile(join(app.dataDirectory, 'seen-version.json'), 'utf8'),
-      ) as { schema_version: number; version: string };
-      expect(seenVersion).toEqual({ schema_version: 1, version: '1.0.0' });
+      // 1. No What's New modal covers Overview on startup
+      await view.findByRole('heading', { level: 1, name: 'MCP server connections' });
+      expect(view.queryByRole('dialog')).toBeNull();
 
       // 2. Menu commands navigate tabs, open Config, and open ServerEditorView
       app.emitMenuCommand('tab:logs');
@@ -201,33 +191,48 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
         expect(view.queryByRole('button', { name: 'Apply to draft' }) === null).toBe(true);
       });
 
-      // 3. Updater modal E2E: updates:open -> auto check -> available -> install (progress bar) -> ready -> dirty confirmDiscard gate -> restart
+      // 3. Dedicated Updates tab E2E (no modal): Check for Updates -> Download Update -> Downloading… (45%) -> Relaunch (100% stopped) -> dirty confirmDiscard gate -> restart
       app.emitMenuCommand('updates:open');
       await waitFor(() => {
+        expect(view.container.querySelector('main[data-tab="updates"]') !== null).toBe(true);
+        expect(view.queryByRole('dialog') === null).toBe(true);
+      });
+      expect(view.queryByText("What's new in 1.0.0") !== null).toBe(true);
+      // No auto-check on mount; explicit Check for Updates triggers check()
+      expect(checkCalls).toBe(0);
+      fireEvent.click(view.getByRole('button', { name: 'Check for Updates' }));
+      await waitFor(() => {
         expect(checkCalls).toBe(1);
-        expect(view.queryByRole('button', { name: 'Install and Relaunch' }) !== null).toBe(true);
+        expect(view.queryByRole('button', { name: 'Download Update' }) !== null).toBe(true);
+        expect(view.queryByText('Version 1.1.0 available') !== null).toBe(true);
       });
 
-      fireEvent.click(view.getByRole('button', { name: 'Install and Relaunch' }));
+      fireEvent.click(view.getByRole('button', { name: 'Download Update' }));
       await waitFor(() => {
         expect(installCalls).toBe(1);
+        expect(
+          (view.getByRole('button', { name: 'Downloading…' }) as HTMLButtonElement).disabled,
+        ).toBe(true);
         const progress = view.container.querySelector('[role="progressbar"]');
         expect(progress !== null).toBe(true);
         expect(progress?.getAttribute('aria-valuenow')).toBe('45');
+        expect(progress?.getAttribute('data-indeterminate')).toBeNull();
+        expect(progress?.getAttribute('aria-busy')).toBe('true');
       });
 
-      // Let install finish -> transitions to ready
+      // Let download finish -> transitions to ready (progressbar clears, restart note renders, Relaunch is enabled)
       installGate.resolve();
       await waitFor(() => {
         expect(status.phase).toBe('ready');
+        expect(view.container.querySelector('[role="progressbar"]')).toBeNull();
+        expect(view.getByText(/A download installs only when the app restarts\./)).toBeTruthy();
         const btn = view.getByRole('button', {
-          name: 'Install and Relaunch',
+          name: 'Relaunch',
         }) as HTMLButtonElement;
         expect(btn.disabled).toBe(false);
       });
 
-      // Close modal, dirty raw config, reopen modal to verify confirmDiscard gate on restart
-      fireEvent.click(view.getByRole('button', { name: 'Close dialog' }));
+      // Dirty raw config, navigate back via updates:open to verify confirmDiscard gate on restart
       app.emitMenuCommand('tab:raw-config');
       await waitFor(() => {
         expect(view.container.querySelector('.raw-code-editor .cm-editor') !== null).toBe(true);
@@ -240,15 +245,16 @@ describe("Full-stack E2E: updater, rename/preset/cancel-delete, key keep, logs, 
       await flushDom();
 
       app.emitMenuCommand('updates:open');
-      await view.findByRole('button', { name: 'Install and Relaunch' });
+      await view.findByRole('button', { name: 'Relaunch' });
+      expect(view.queryByRole('dialog')).toBeNull();
 
       app.setConfirmDiscard(false);
-      fireEvent.click(view.getByRole('button', { name: 'Install and Relaunch' }));
+      fireEvent.click(view.getByRole('button', { name: 'Relaunch' }));
       await flushDom();
       expect(restartCalls).toBe(0);
 
       app.setConfirmDiscard(true);
-      fireEvent.click(view.getByRole('button', { name: 'Install and Relaunch' }));
+      fireEvent.click(view.getByRole('button', { name: 'Relaunch' }));
       await waitFor(() => {
         expect(restartCalls).toBe(1);
       });

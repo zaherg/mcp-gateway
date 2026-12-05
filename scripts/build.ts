@@ -114,6 +114,8 @@ if (plan.signed) {
   try {
     await server.listen();
     server.printUrls();
+    // Pre-warm the renderer entry so Vite dep optimization finishes before the window reveals.
+    await server.transformRequest('/main.ts').catch(() => undefined);
     await runElectrobun({ MCP_GATEWAY_DEV_SERVER_URL: server.resolvedUrls?.local[0] });
   } finally {
     await server.close();

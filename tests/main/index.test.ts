@@ -59,6 +59,7 @@ const setupAppRuntime = async (options: {
   identifier?: typeof PRODUCTION_IDENTIFIER | typeof TEST_IDENTIFIER;
   devUrl?: string;
   configJson?: string;
+  seenVersion?: string | null;
   preferredLanguages?: string;
   loginStatus?: number;
   backgroundArg?: boolean;
@@ -92,6 +93,14 @@ const setupAppRuntime = async (options: {
     const cfgPath = join(dataDir, 'mcp.json');
     await writeFile(cfgPath, options.configJson, { mode: 0o600 });
     await chmod(cfgPath, 0o600);
+    const seen = options.seenVersion === undefined ? '0.9.0' : options.seenVersion;
+    if (seen !== null) {
+      const seenPath = join(dataDir, 'seen-version.json');
+      await writeFile(seenPath, JSON.stringify({ schema_version: 1, version: seen }), {
+        mode: 0o600,
+      });
+      await chmod(seenPath, 0o600);
+    }
   }
 
   resetElectrobunState();
@@ -393,12 +402,9 @@ describe('src/main/index.ts desktop entrypoint', () => {
       await flushMicrotasks();
       app.state.openExternalResult = true;
 
-      // Wrapped RPC handlers: openConfigInEditor, dismissWhatsNew, dismissKeyReminder, confirmDiscard, confirmDeleteServer, setLanguage, setAppearance.
+      // Wrapped RPC handlers: openConfigInEditor, dismissKeyReminder, confirmDiscard, confirmDeleteServer, setLanguage, setAppearance.
       expect(await rpc.handlers.requests.openConfigInEditor?.()).toEqual({ ok: true, value: null });
       expect(app.state.openPathCalls).toEqual([app.configPath]);
-      expect(
-        (await rpc.handlers.requests.dismissWhatsNew?.()) as AppResult<AppSnapshot>,
-      ).toMatchObject({ ok: true });
       expect(
         (await rpc.handlers.requests.dismissKeyReminder?.()) as AppResult<AppSnapshot>,
       ).toMatchObject({ ok: true });
@@ -692,13 +698,14 @@ describe('src/main/index.ts desktop entrypoint', () => {
       submenu?: Array<{ label?: string; action?: string; accelerator?: string }>;
     };
     const viewItemsOf = (menu: unknown) =>
-      ((menu as MenuEntry[]).find((item) => item.label === 'View')?.submenu ?? []).slice(0, 4);
+      ((menu as MenuEntry[]).find((item) => item.label === 'View')?.submenu ?? []).slice(0, 5);
 
     expect(viewItemsOf(app.state.appMenus.at(-1))).toEqual([
       { label: 'Übersicht', action: 'menu:tab:overview', accelerator: 'Cmd+1' },
       { label: 'Einstellungen', action: 'menu:tab:settings', accelerator: 'Cmd+2' },
       { label: 'Konfiguration', action: 'menu:tab:raw-config', accelerator: 'Cmd+3' },
       { label: 'Protokolle', action: 'menu:tab:logs', accelerator: 'Cmd+4' },
+      { label: 'Updates', action: 'menu:tab:updates', accelerator: 'Cmd+5' },
     ]);
 
     const rpc = requireValue(app.state.rpcs[0], 'rpc');
@@ -711,8 +718,70 @@ describe('src/main/index.ts desktop entrypoint', () => {
       { label: 'Settings', action: 'menu:tab:settings', accelerator: 'Cmd+2' },
       { label: 'Config', action: 'menu:tab:raw-config', accelerator: 'Cmd+3' },
       { label: 'Logs', action: 'menu:tab:logs', accelerator: 'Cmd+4' },
+      { label: 'Updates', action: 'menu:tab:updates', accelerator: 'Cmd+5' },
     ]);
 
     await app.shutdown();
+  });
+
+  test('opens window directly to Updates card on first launch after an update even with launchAtLogin enabled, then minimizes to tray on subsequent launches', async () => {
+    const loginConfig = JSON.stringify({
+      gateway: {
+        host: '127.0.0.1',
+        port: getFreePort(),
+        token: 't'.repeat(40),
+        autoStart: false,
+        launchAtLogin: true,
+      },
+      mcpServers: {},
+    });
+
+    // 1. First launch after update (seen-version.json is older): reveals window, defers seen-version.json update until snapshot() delivers updates:open
+    const upgraded = await setupAppRuntime({
+      caseId: 'post-update-reveal',
+      channel: 'stable',
+      configJson: loginConfig,
+      seenVersion: '0.8.0',
+      loginStatus: 1,
+    });
+    expect(upgraded.state.windows).toHaveLength(1);
+    const seenBeforeSnapshot = JSON.parse(
+      await readFile(join(upgraded.dataDir, 'seen-version.json'), 'utf8'),
+    ) as { schema_version: number; version: string };
+    expect(seenBeforeSnapshot).toEqual({ schema_version: 1, version: '0.8.0' });
+
+    const rpc = requireValue(upgraded.state.rpcs[0], 'rpc');
+    const snap = (await rpc.handlers.requests.snapshot?.()) as AppResult<AppSnapshot>;
+    expect(snap.ok).toBe(true);
+    await flushMicrotasks();
+    expect(rpc.sentMenuCommands).toEqual([{ command: 'updates:open' }]);
+
+    const persistedSeen = JSON.parse(
+      await readFile(join(upgraded.dataDir, 'seen-version.json'), 'utf8'),
+    ) as { schema_version: number; version: string };
+    expect(persistedSeen).toEqual({ schema_version: 1, version: '0.9.0' });
+    await upgraded.shutdown();
+
+    // 2. Subsequent launch on same version with launchAtLogin enabled: stays minimized in tray
+    const steady = await setupAppRuntime({
+      caseId: 'steady-tray-start',
+      channel: 'stable',
+      configJson: loginConfig,
+      seenVersion: '0.9.0',
+      loginStatus: 1,
+    });
+    expect(steady.state.windows).toHaveLength(0);
+    await steady.shutdown();
+
+    // 3. Downgrade / newer seen-version.json with launchAtLogin enabled: stays minimized in tray
+    const downgraded = await setupAppRuntime({
+      caseId: 'downgrade-tray-start',
+      channel: 'stable',
+      configJson: loginConfig,
+      seenVersion: '1.0.0',
+      loginStatus: 1,
+    });
+    expect(downgraded.state.windows).toHaveLength(0);
+    await downgraded.shutdown();
   });
 });

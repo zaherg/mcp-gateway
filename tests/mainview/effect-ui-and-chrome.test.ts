@@ -9,14 +9,13 @@ import {
   renderConfigBlockerBar,
   renderGatewayToggle,
   renderShell,
-  renderSidebarUpdates,
+  renderUpdatesAction,
 } from '@mcp-gateway/mainview/effect-app/chrome';
 import {
   type AppSnapshotRedacted,
   type GatewaySnapshotRedacted,
   type Tab,
   toRedactedSnapshot,
-  type UpdateStatusValue,
   type VisibleErrorValue,
 } from '@mcp-gateway/mainview/effect-app/schemas';
 import {
@@ -759,202 +758,212 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     expect(isWindowDragTarget(innerLabel)).toBe(true);
   });
 
-  test('renderSidebarUpdates covers undefined/unsupported, all update phases, aria-haspopup, restart fallback, and click routing', async () => {
-    const Msg = UiSchema.TaggedEnum({ Open: {}, Restart: {} });
+  test('renderShell shows a status dot on the Updates nav tab for active update phases and hides it when idle, checking, restarting, or unsupported', async () => {
+    const Msg = UiSchema.TaggedEnum({
+      SelectTab: { tab: S.String },
+      OpenSocialLink: { target: S.String },
+    });
 
-    const renderUpdates = (
-      updateState: UpdateStatusValue | undefined,
-      opts: { disabled?: boolean; withRestart?: boolean } = {},
+    const expectedColor: Partial<Record<(typeof UPDATE_PHASES)[number], string>> = {
+      available: 'bg-mac-blue',
+      downloading: 'bg-mac-blue',
+      ready: 'bg-mac-green',
+      error: 'bg-mac-red',
+    };
+
+    expect(UPDATE_PHASES).toHaveLength(7);
+    for (const phase of UPDATE_PHASES) {
+      const view = await renderView<typeof Msg.Type>((h) =>
+        renderShell(h, {
+          tab: 'overview',
+          dirty: false,
+          title: 'MCP Gateway',
+          snapshot: toRedactedSnapshot(
+            makeSnapshot({
+              update: makeUpdateStatus({
+                supported: true,
+                phase,
+                availableVersion: phase === 'available' || phase === 'ready' ? '1.2.3' : null,
+              }),
+            }),
+          ),
+          locale: 'en_US',
+          socialLinksDisabled: false,
+          gatewayToggle: null,
+          children: h.div.children('Body'),
+          dialogs: null,
+          onSelectTab: (next) => Msg.SelectTab({ tab: next }),
+          onOpenSocialLink: (target) => Msg.OpenSocialLink({ target }),
+        }),
+      );
+      const dot = view.container.querySelector('[data-updates-dot]');
+      const color = expectedColor[phase];
+      if (color) {
+        const resolvedDot = must(dot, `dot for ${phase}`);
+        expect(resolvedDot.getAttribute('data-updates-dot')).toBe(phase);
+        expect(resolvedDot.className).toContain(color);
+        expect(isWindowDragTarget(resolvedDot)).toBe(false);
+      } else {
+        expect(dot).toBeNull();
+      }
+      await view.unmount();
+    }
+
+    // Unsupported builds never show an update dot even if phase were non-idle.
+    const unsupView = await renderView<typeof Msg.Type>((h) =>
+      renderShell(h, {
+        tab: 'overview',
+        dirty: false,
+        title: 'MCP Gateway',
+        snapshot: toRedactedSnapshot(
+          makeSnapshot({
+            update: makeUpdateStatus({ supported: false, phase: 'available' }),
+          }),
+        ),
+        locale: 'en_US',
+        socialLinksDisabled: false,
+        gatewayToggle: null,
+        children: h.div.children('Body'),
+        dialogs: null,
+        onSelectTab: (next) => Msg.SelectTab({ tab: next }),
+        onOpenSocialLink: (target) => Msg.OpenSocialLink({ target }),
+      }),
+    );
+    expect(unsupView.container.querySelector('[data-updates-dot]')).toBeNull();
+    await unsupView.unmount();
+  });
+
+  test('renderUpdatesAction morphs a single header button across check -> download -> downloading -> relaunch -> restarting and hides when unsupported', async () => {
+    const Msg = UiSchema.TaggedEnum({ Check: {}, Download: {}, Relaunch: {} });
+
+    const renderAction = (
+      updateState: ReturnType<typeof makeUpdateStatus> | undefined,
+      disabled = false,
     ) => {
       const events: string[] = [];
       return renderView<typeof Msg.Type>(
         (h) =>
           h.div.children(
-            renderSidebarUpdates(h, {
+            renderUpdatesAction(h, {
               updateState,
-              disabled: opts.disabled ?? false,
+              disabled,
               locale: 'en_US',
-              onOpen: Msg.Open(),
-              ...(opts.withRestart !== false ? { onRestart: Msg.Restart() } : {}),
+              onCheck: Msg.Check(),
+              onDownload: Msg.Download(),
+              onRelaunch: Msg.Relaunch(),
             }),
           ),
         (m) => events.push(m._tag),
       ).then((view) => ({ view, events }));
     };
 
-    // undefined and supported=false render null.
-    const undefRes = await renderUpdates(undefined);
-    expect(undefRes.view.container.querySelector('[data-sidebar-updates-trigger]')).toBeNull();
-    await undefRes.view.unmount();
+    const undef = await renderAction(undefined);
+    expect(undef.view.container.querySelector('[data-updates-action]')).toBeNull();
+    await undef.view.unmount();
 
-    const unsupRes = await renderUpdates(makeUpdateStatus({ supported: false }));
-    expect(unsupRes.view.container.querySelector('[data-sidebar-updates-trigger]')).toBeNull();
-    await unsupRes.view.unmount();
+    const unsup = await renderAction(makeUpdateStatus({ supported: false }));
+    const unsupBtn = must(
+      unsup.view.container.querySelector<HTMLButtonElement>('[data-updates-action]'),
+      'unsupported button',
+    );
+    expect(unsupBtn.textContent).toBe(t('updates.check'));
+    expect(unsupBtn.disabled).toBe(true);
+    expect(unsupBtn.getAttribute('data-phase')).toBe('unsupported');
+    expect(unsup.view.container.querySelector('[role="status"]')?.className).toBe('sr-only');
+    await unsup.view.unmount();
 
-    // All phase variations + versioned/unversioned describeUpdate branches.
-    const cases: Array<{
-      name: string;
-      status: UpdateStatusValue;
-      withRestart?: boolean;
-      expectedAria: string;
-      expectedAnnounce: string;
-      expectedDetail: string | null;
-      expectedHasPopup: string | null;
-      expectedDisabled: boolean;
-      expectedClickEvent?: 'Open' | 'Restart';
-    }> = [
+    const cases = [
       {
-        name: 'idle unchecked',
         status: makeUpdateStatus({ phase: 'idle', checkedAt: null }),
-        expectedAria: t('sidebarUpdates.notCheckedAria'),
-        expectedAnnounce: '',
-        expectedDetail: null,
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
-        expectedClickEvent: 'Open',
+        label: t('updates.check'),
+        note: null,
+        disabled: false,
+        event: 'Check',
       },
       {
-        name: 'idle checked',
-        status: makeUpdateStatus({ phase: 'idle', checkedAt: '2026-11-29T10:00:00Z' }),
-        expectedAria: t('sidebarUpdates.upToDateAria'),
-        expectedAnnounce: t('sidebarUpdates.upToDateAnnounce'),
-        expectedDetail: null,
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
+        status: makeUpdateStatus({ phase: 'idle', checkedAt: '2026-12-05T08:00:00Z' }),
+        label: t('updates.check'),
+        note: t('updates.status.upToDate'),
+        disabled: false,
+        event: 'Check',
       },
       {
-        name: 'checking',
         status: makeUpdateStatus({ phase: 'checking' }),
-        expectedAria: t('sidebarUpdates.aria', { title: t('sidebarUpdates.checking') }),
-        expectedAnnounce: t('sidebarUpdates.checking'),
-        expectedDetail: null,
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
+        label: t('updates.checkingButton'),
+        note: null,
+        disabled: true,
+        event: null,
       },
       {
-        name: 'available with version',
-        status: makeUpdateStatus({ phase: 'available', availableVersion: '1.2.0' }),
-        expectedAria: t('sidebarUpdates.ariaWithDetail', {
-          title: t('sidebarUpdates.available'),
-          detail: '1.2.0',
+        status: makeUpdateStatus({ phase: 'available', availableVersion: '1.3.0' }),
+        label: t('updates.downloadButton'),
+        note: t('updates.status.availableVersion', { version: '1.3.0' }),
+        disabled: false,
+        event: 'Download',
+      },
+      {
+        status: makeUpdateStatus({
+          phase: 'downloading',
+          availableVersion: '1.3.0',
+          progressPercent: 45,
+          downloadedBytes: 512 * 1024,
+          totalBytes: 2 * 1024 * 1024,
         }),
-        expectedAnnounce: t('sidebarUpdates.announceVersion', {
-          title: t('sidebarUpdates.available'),
-          version: '1.2.0',
+        label: t('updates.downloadingButton'),
+        note: t('updates.status.downloadingVersion', { version: '1.3.0' }),
+        disabled: true,
+        event: null,
+      },
+      {
+        status: makeUpdateStatus({
+          phase: 'ready',
+          availableVersion: '1.3.0',
+          progressPercent: 100,
         }),
-        expectedDetail: '1.2.0',
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
-        expectedClickEvent: 'Open',
+        label: t('updates.relaunchButton'),
+        note: t('updates.status.readyVersion', { version: '1.3.0' }),
+        disabled: false,
+        event: 'Relaunch',
       },
       {
-        name: 'available without version',
-        status: makeUpdateStatus({ phase: 'available', availableVersion: null }),
-        expectedAria: t('sidebarUpdates.ariaWithDetail', {
-          title: t('sidebarUpdates.available'),
-          detail: t('sidebarUpdates.openDetails'),
-        }),
-        expectedAnnounce: t('sidebarUpdates.available'),
-        expectedDetail: t('sidebarUpdates.openDetails'),
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
-      },
-      {
-        name: 'downloading with version',
-        status: makeUpdateStatus({ phase: 'downloading', availableVersion: '1.2.0' }),
-        expectedAria: t('sidebarUpdates.ariaWithDetail', {
-          title: t('sidebarUpdates.downloading'),
-          detail: '1.2.0',
-        }),
-        expectedAnnounce: t('sidebarUpdates.announceVersion', {
-          title: t('sidebarUpdates.downloading').replace('…', ''),
-          version: '1.2.0',
-        }),
-        expectedDetail: '1.2.0',
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
-      },
-      {
-        name: 'downloading without version',
-        status: makeUpdateStatus({ phase: 'downloading', availableVersion: null }),
-        expectedAria: t('sidebarUpdates.aria', { title: t('sidebarUpdates.downloading') }),
-        expectedAnnounce: t('sidebarUpdates.downloading'),
-        expectedDetail: null,
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
-      },
-      {
-        name: 'ready with version and onRestart',
-        status: makeUpdateStatus({ phase: 'ready', availableVersion: '1.2.0' }),
-        withRestart: true,
-        expectedAria: t('sidebarUpdates.readyAriaVersion', { version: '1.2.0' }),
-        expectedAnnounce: t('sidebarUpdates.readyAnnounceVersion', { version: '1.2.0' }),
-        expectedDetail: t('sidebarUpdates.restartToInstall'),
-        expectedHasPopup: null,
-        expectedDisabled: false,
-        expectedClickEvent: 'Restart',
-      },
-      {
-        name: 'ready without version and without onRestart falls back to onOpen',
-        status: makeUpdateStatus({ phase: 'ready', availableVersion: null }),
-        withRestart: false,
-        expectedAria: t('sidebarUpdates.readyAria'),
-        expectedAnnounce: t('sidebarUpdates.readyAnnounce'),
-        expectedDetail: t('sidebarUpdates.restartToInstall'),
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
-        expectedClickEvent: 'Open',
-      },
-      {
-        name: 'restarting disables trigger',
         status: makeUpdateStatus({ phase: 'restarting' }),
-        expectedAria: t('sidebarUpdates.aria', { title: t('sidebarUpdates.restarting') }),
-        expectedAnnounce: t('sidebarUpdates.restarting'),
-        expectedDetail: null,
-        expectedHasPopup: 'dialog',
-        expectedDisabled: true,
+        label: t('updates.restartingButton'),
+        note: t('updates.status.restarting'),
+        disabled: true,
+        event: null,
       },
       {
-        name: 'error',
-        status: makeUpdateStatus({ phase: 'error', error: 'Network down' }),
-        expectedAria: t('sidebarUpdates.ariaWithDetail', {
-          title: t('sidebarUpdates.attention'),
-          detail: t('sidebarUpdates.openDetails'),
-        }),
-        expectedAnnounce: t('sidebarUpdates.attention'),
-        expectedDetail: t('sidebarUpdates.openDetails'),
-        expectedHasPopup: 'dialog',
-        expectedDisabled: false,
-        expectedClickEvent: 'Open',
+        status: makeUpdateStatus({ phase: 'error', error: 'Offline' }),
+        label: t('updates.check'),
+        note: 'Offline',
+        disabled: false,
+        event: 'Check',
       },
-    ];
+    ] as const;
 
     for (const c of cases) {
-      const { view, events } = await renderUpdates(c.status, { withRestart: c.withRestart });
-      const trigger = must(
-        view.container.querySelector<HTMLButtonElement>('[data-sidebar-updates-trigger]'),
-        c.name,
+      const { view, events } = await renderAction(c.status);
+      const btn = must(
+        view.container.querySelector<HTMLButtonElement>('[data-updates-action]'),
+        c.status.phase,
       );
-      const status = must(view.container.querySelector('[role="status"]'), `${c.name} status`);
-      expect(trigger.getAttribute('aria-label')).toBe(c.expectedAria);
-      expect(status.textContent).toBe(c.expectedAnnounce);
-      expect(trigger.getAttribute('aria-haspopup')).toBe(c.expectedHasPopup);
-      expect(trigger.disabled).toBe(c.expectedDisabled);
-
-      const spans = trigger.querySelectorAll('span');
-      if (c.expectedDetail) {
-        expect(spans).toHaveLength(3);
-        expect(spans[2]?.textContent).toBe(c.expectedDetail);
+      expect(btn.textContent).toBe(c.label);
+      expect(btn.disabled).toBe(c.disabled);
+      const statusEl = must(view.container.querySelector('[role="status"]'), 'role=status');
+      if (c.note) {
+        expect(statusEl.textContent).toBe(c.note);
+        if (c.status.phase === 'error') {
+          expect(statusEl.className).toContain('text-mac-red-ink');
+        }
       } else {
-        expect(spans).toHaveLength(2);
+        expect(statusEl.className).toBe('sr-only');
+        expect(statusEl.textContent).toBe('');
       }
-
-      if (c.expectedClickEvent) {
-        fireEvent.click(trigger);
+      if (c.event) {
+        fireEvent.click(btn);
         await flushDom();
-        expect(events).toEqual([c.expectedClickEvent]);
+        expect(events).toEqual([c.event]);
       }
-
       await view.unmount();
     }
   });
@@ -1161,7 +1170,6 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
             snapshot,
             locale: 'en_US',
             socialLinksDisabled,
-            sidebarUpdates: null,
             gatewayToggle: null,
             children: h.div.children('Body'),
             dialogs: null,
@@ -1318,7 +1326,6 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     const Msg = UiSchema.TaggedEnum({
       SelectTab: { tab: S.String },
       OpenSocialLink: { target: S.String },
-      OpenUpdates: {},
     });
 
     const view = await renderView<typeof Msg.Type>((h) =>
@@ -1328,17 +1335,11 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
         title: 'MCP Gateway',
         snapshot: toRedactedSnapshot(
           makeSnapshot({
-            update: { supported: true, phase: 'idle', availableVersion: null },
+            update: { supported: true, phase: 'available', availableVersion: '1.2.0' },
           }),
         ),
         locale: 'en_US',
         socialLinksDisabled: false,
-        sidebarUpdates: renderSidebarUpdates(h, {
-          updateState: makeUpdateStatus({ supported: true, phase: 'idle' }),
-          disabled: false,
-          locale: 'en_US',
-          onOpen: Msg.OpenUpdates(),
-        }),
         gatewayToggle: null,
         children: h.div.children('Body'),
         dialogs: null,
@@ -1368,12 +1369,13 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
 
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
     const navButtons = Array.from(nav.querySelectorAll('button'));
-    expect(navButtons).toHaveLength(4);
+    expect(navButtons).toHaveLength(5);
     for (const key of [
       'shell.tab.overview',
       'shell.tab.settings',
       'shell.tab.config',
       'shell.tab.logs',
+      'shell.tab.updates',
     ] as const) {
       const btn = navButtons.find((b) => b.textContent?.includes(t(key)));
       const resolvedBtn = must(btn, key);
@@ -1390,11 +1392,9 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     const dirtyDot = must(nav.querySelector('.bg-mac-orange'), 'dirty dot');
     expect(isWindowDragTarget(dirtyDot)).toBe(false);
 
-    const updatesTrigger = must(
-      view.container.querySelector('[data-sidebar-updates-trigger]'),
-      '[data-sidebar-updates-trigger]',
-    );
-    expect(isWindowDragTarget(updatesTrigger)).toBe(false);
+    const updatesDot = must(nav.querySelector('[data-updates-dot="available"]'), 'updates dot');
+    expect(isWindowDragTarget(updatesDot)).toBe(false);
+    expect(view.container.querySelector('[data-sidebar-version-updates]')).toBeNull();
 
     const socialButtons = Array.from(
       view.container.querySelectorAll('.sidebar-social-links button'),
@@ -1405,35 +1405,5 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     }
 
     await view.unmount();
-  });
-
-  test('renderSidebarUpdates renders arrowDownCircle <svg> icon across all 7 UpdateStatusValue phases', async () => {
-    const Msg = UiSchema.TaggedEnum({ Open: {}, Restart: {} });
-    expect(UPDATE_PHASES).toHaveLength(7);
-
-    for (const phase of UPDATE_PHASES) {
-      const view = await renderView<typeof Msg.Type>((h) =>
-        h.div.children(
-          renderSidebarUpdates(h, {
-            updateState: makeUpdateStatus({
-              supported: true,
-              phase,
-              availableVersion: phase === 'available' || phase === 'ready' ? '1.2.3' : null,
-            }),
-            disabled: false,
-            locale: 'en_US',
-            onOpen: Msg.Open(),
-            onRestart: Msg.Restart(),
-          }),
-        ),
-      );
-      const trigger = must(
-        view.container.querySelector('[data-sidebar-updates-trigger]'),
-        `trigger for ${phase}`,
-      );
-      const svg = must(trigger.querySelector('svg[aria-hidden="true"]'), `svg for ${phase}`);
-      expect(svg.querySelectorAll('path')).toHaveLength(3);
-      await view.unmount();
-    }
   });
 });

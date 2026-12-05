@@ -434,10 +434,9 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     expect(view.queryByRole('alert') === null).toBe(true);
   });
 
-  test('arbitrates single active modal across WhatsNew, Updates, KeyMigration, and ServerEditor, and restores native <dialog> focus', async () => {
+  test('arbitrates single active modal across KeyMigration and ServerEditor without What’s New or Updates modals, and restores native <dialog> focus', async () => {
     const mockBundle = createMockAppClient(
       makeSnapshot({
-        whatsNew: '0.9.0',
         keyReminder: true,
         gateway: {
           keyMigration: { gateway: true, servers: [] },
@@ -451,42 +450,11 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     );
 
     const view = await mountApp(mockBundle.client);
-
-    // 1. WhatsNew opens automatically while no other modal is active, and disables SidebarUpdates.
-    await view.findByRole('dialog', { name: t('whatsNew.title', { version: '0.9.0' }) });
-    const sidebarUpdateBtn = view.container.querySelector(
-      'button.sidebar-updates-button',
-    ) as HTMLButtonElement;
-    expect(sidebarUpdateBtn.disabled).toBe(true);
-
-    // 2. Requesting Updates via menu while WhatsNew is open defers Updates until WhatsNew closes.
-    mockBundle.emitMenuCommand('updates:open');
-    await flushDom();
-    expect(view.getAllByRole('dialog')).toHaveLength(1);
-    expect(
-      view.getByRole('dialog', { name: t('whatsNew.title', { version: '0.9.0' }) }),
-    ).toBeTruthy();
-
-    // Closing WhatsNew calls dismissWhatsNew() and immediately promotes the queued Updates modal.
-    fireEvent.click(view.getByRole('button', { name: t('whatsNew.done') }));
-    await view.findByRole('dialog', { name: t('common.updates') });
-    await waitFor(() => {
-      expect(mockBundle.calls.dismissWhatsNew).toBe(1);
-    });
-    expect(view.getAllByRole('dialog')).toHaveLength(1);
-
-    // Close Updates modal via Escape cancel event -> restores focus to [data-sidebar-updates-trigger].
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+    expect(view.queryByRole('dialog')).toBeNull();
     const fallbackNavButton = view.container.querySelector('[data-fallback-focus="true"]');
-    const updatesDialog = view.getByRole('dialog', { name: t('common.updates') });
-    updatesDialog.dispatchEvent(new Event('cancel', { cancelable: true }));
-    await waitFor(() => {
-      expect(view.queryByRole('dialog') === null).toBe(true);
-    });
-    await waitFor(() => {
-      expect(document.activeElement === sidebarUpdateBtn).toBe(true);
-    });
 
-    // 3. Opening KeyMigration from focused Review keys button restores focus to opener on close.
+    // 1. Opening KeyMigration opens one dialog and restores focus to opener on close.
     const reviewKeysBtn = view.getByRole('button', { name: t('keys.review') }) as HTMLButtonElement;
     reviewKeysBtn.focus();
     fireEvent.click(reviewKeysBtn);
@@ -647,18 +615,18 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     });
     await flushDom();
 
-    // Cancel discard keeps draft and does not call updatesRestart
-    const restartBtn = must(
-      view.container.querySelector('[data-sidebar-updates-trigger]') as HTMLButtonElement | null,
-      '[data-sidebar-updates-trigger]',
-    );
+    // Switch to Updates tab while RawConfig is dirty -> cancel discard keeps draft and does not call updatesRestart
+    fireEvent.click(within(nav).getByRole('button', { name: new RegExp(t('shell.tab.updates')) }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+    const restartBtn = view.getByRole('button', {
+      name: t('updates.relaunchButton'),
+    }) as HTMLButtonElement;
     fireEvent.click(restartBtn);
     await waitFor(() => {
       expect(mockBundle.calls.confirmDiscard).toBe(1);
     });
     await flushDom();
     expect(mockBundle.calls.updatesRestart).toBe(0);
-    expect(cmView.state.doc.toString()).toBe(dirtyText);
 
     // Confirm discard triggers updatesRestart
     confirmResult = true;
@@ -821,7 +789,74 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     assertValidLabelsAndDescribedBy(kcView.container);
   });
 
-  test('restores focus to [data-sidebar-updates-trigger] when UpdatesView closes after menu open, and falls back when trigger is disabled', async () => {
+  test('shows status dot on Updates tab for available updates and navigates to Updates via tab, footer version, or updates:open without modals', async () => {
+    const mockBundle = createMockAppClient(
+      makeSnapshot({
+        update: {
+          supported: true,
+          installedVersion: '1.2.0',
+          phase: 'idle',
+          availableVersion: null,
+        },
+      }),
+    );
+
+    const view = await mountApp(mockBundle.client);
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+    // 1. When idle, no update dot or sidebar update note renders, version is a plain label, and Updates tab opens changelog.
+    expect(view.container.querySelector('[data-updates-dot]')).toBeNull();
+    expect(view.container.querySelector('[data-sidebar-version-updates]')).toBeNull();
+    expect(view.getByText('v1.2.0')).toBeTruthy();
+    const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.updates') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+    expect(view.queryByRole('dialog')).toBeNull();
+    expect(view.container.querySelector('main[data-tab="updates"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-updates-action]')).not.toBeNull();
+    expect(view.container.querySelector('[data-updates-changelog="1.2.0"]')).not.toBeNull();
+
+    // 2. Automatically check and download updates lives in Settings -> Preferences, and Updates tab opens with no modal.
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+    expect(view.container.querySelector('#updates-automatic')).not.toBeNull();
+
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.updates') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+    expect(view.container.querySelector('#updates-automatic')).toBeNull();
+    expect(view.container.querySelector('[data-updates-action]')).not.toBeNull();
+
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.overview') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+    mockBundle.emitMenuCommand('updates:open');
+    await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+    expect(view.queryByRole('dialog')).toBeNull();
+
+    // 3. When an update is available, a status dot appears on the Updates nav tab (no sidebar note).
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.overview') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
+
+    mockBundle.emitSnapshot(
+      makeSnapshot({
+        update: {
+          supported: true,
+          installedVersion: '1.2.0',
+          phase: 'available',
+          availableVersion: '1.3.0',
+        },
+      }),
+    );
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-updates-dot="available"]')).not.toBeNull();
+    });
+    expect(view.container.querySelector('.sidebar-updates')).toBeNull();
+    fireEvent.click(within(nav).getByRole('button', { name: new RegExp(t('shell.tab.updates')) }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+    expect(view.queryByRole('dialog')).toBeNull();
+    expect(view.container.querySelector('main[data-tab="updates"]')).not.toBeNull();
+  });
+
+  test('shell marks titlebar and sidebar with native drag attributes without Electrobun drag classes', async () => {
     const mockBundle = createMockAppClient(
       makeSnapshot({
         update: {
@@ -831,50 +866,6 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
         },
       }),
     );
-
-    const view = await mountApp(mockBundle.client);
-    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
-
-    const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
-    const settingsTabBtn = within(nav).getByRole('button', {
-      name: t('shell.tab.settings'),
-    }) as HTMLButtonElement;
-    const sidebarUpdateBtn = must(
-      view.container.querySelector('[data-sidebar-updates-trigger]') as HTMLButtonElement | null,
-      '[data-sidebar-updates-trigger]',
-    );
-
-    // 1. Focus another button, open updates via menu, close -> focus moves to sidebar updates trigger
-    settingsTabBtn.focus();
-    expect(document.activeElement === settingsTabBtn).toBe(true);
-    mockBundle.emitMenuCommand('updates:open');
-    await view.findByRole('dialog', { name: t('common.updates') });
-
-    fireEvent.click(view.getByRole('button', { name: t('common.closeDialog') }));
-    await waitFor(() => {
-      expect(view.queryByRole('dialog') === null).toBe(true);
-    });
-    await waitFor(() => {
-      expect(document.activeElement === sidebarUpdateBtn).toBe(true);
-    });
-
-    // 2. If [data-sidebar-updates-trigger] is disabled when Updates closes, fall back to opener
-    settingsTabBtn.focus();
-    mockBundle.emitMenuCommand('updates:open');
-    await view.findByRole('dialog', { name: t('common.updates') });
-    sidebarUpdateBtn.disabled = true;
-
-    fireEvent.click(view.getByRole('button', { name: t('common.closeDialog') }));
-    await waitFor(() => {
-      expect(view.queryByRole('dialog') === null).toBe(true);
-    });
-    await waitFor(() => {
-      expect(document.activeElement === settingsTabBtn).toBe(true);
-    });
-  });
-
-  test('shell marks titlebar and sidebar with native drag attributes without Electrobun drag classes', async () => {
-    const mockBundle = createMockAppClient(makeSnapshot());
     const view = await mountApp(mockBundle.client);
     await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
@@ -889,13 +880,9 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     );
     const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
     const navButton = within(nav).getByRole('button', { name: t('shell.tab.overview') });
-    const updatesWrapper = must(
-      view.container.querySelector('.sidebar-updates'),
-      '.sidebar-updates',
-    );
-    const updatesButton = must(
-      view.container.querySelector('[data-sidebar-updates-trigger]'),
-      '[data-sidebar-updates-trigger]',
+    const updatesDot = must(
+      view.container.querySelector('[data-updates-dot="available"]'),
+      '[data-updates-dot="available"]',
     );
     const main = must(view.container.querySelector('main'), 'main');
 
@@ -904,8 +891,7 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     expect(isWindowDragTarget(brandText)).toBe(true);
     expect(isWindowDragTarget(nav)).toBe(false);
     expect(isWindowDragTarget(navButton)).toBe(false);
-    expect(isWindowDragTarget(updatesWrapper)).toBe(false);
-    expect(isWindowDragTarget(updatesButton)).toBe(false);
+    expect(isWindowDragTarget(updatesDot)).toBe(false);
     expect(isWindowDragTarget(main)).toBe(false);
     expect(isWindowDragTarget(null)).toBe(false);
   });
@@ -1011,12 +997,18 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
         expect(listeners.size).toBe(0);
       });
 
-      // 3. menu-command tab navigation and clean-doc gateway:reload (no confirmDiscard)
+      // 3. menu-command tab navigation hides the Overview-only gateway toggle on non-overview tabs and runs clean-doc gateway:reload
       mockBundle.emitMenuCommand('tab:logs');
       await view.findByRole('heading', { level: 1, name: t('shell.title.logs') });
+      expect(view.queryByRole('button', { name: t('common.stopGateway') })).toBeNull();
 
       mockBundle.emitMenuCommand('tab:settings');
       await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+      expect(view.queryByRole('button', { name: t('common.stopGateway') })).toBeNull();
+
+      mockBundle.emitMenuCommand('tab:updates');
+      await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+      expect(view.queryByRole('button', { name: t('common.stopGateway') })).toBeNull();
 
       mockBundle.emitMenuCommand('tab:raw-config');
       await view.findByRole('heading', { level: 1, name: t('shell.title.config') });
@@ -1063,7 +1055,7 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
           },
         ],
       },
-      update: { supported: true, phase: 'available', availableVersion: '0.11.0' },
+      update: { supported: true, phase: 'idle' },
     });
 
     const mockBundle = createMockAppClient(loadedSnap, {
@@ -1153,34 +1145,32 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
         expect(fieldset?.disabled).toBe(false);
       });
 
-      // Updates modal: updateBusy blocks Escape cancel from closing dialog
+      // Updates tab: updateBusy disables Check button while in flight
       mockBundle.emitMenuCommand('updates:open');
-      const updatesDialog = await view.findByRole('dialog', { name: t('common.updates') });
-      fireEvent.click(within(updatesDialog).getByRole('button', { name: t('updates.check') }));
+      await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+      expect(view.queryByRole('dialog')).toBeNull();
+      const checkBtn = view.getByRole('button', { name: t('updates.check') }) as HTMLButtonElement;
+      fireEvent.click(checkBtn);
       await waitFor(() => {
         expect(mockBundle.calls.updatesCheck).toBe(1);
-        expect(
-          (
-            within(updatesDialog).getByRole('button', {
-              name: t('common.closeDialog'),
-            }) as HTMLButtonElement
-          ).disabled,
-        ).toBe(true);
+        expect(checkBtn.disabled).toBe(true);
       });
-      updatesDialog.dispatchEvent(new Event('cancel', { cancelable: true }));
-      await flushDom();
-      expect(view.queryByRole('dialog', { name: t('common.updates') }) !== null).toBe(true);
 
-      // Resolving updatesCheck with restarting closes Updates modal automatically
+      // Resolving updatesCheck with restarting locks configuration and keeps no modal open
       pendingCheck.resolve({
         ok: true,
         value: { ...loadedSnap.update, phase: 'restarting' },
       });
       await waitFor(() => {
         expect(view.queryByRole('dialog') === null).toBe(true);
+        const actionBtn = view.container.querySelector(
+          '[data-updates-action]',
+        ) as HTMLButtonElement | null;
+        expect(actionBtn?.disabled).toBe(true);
+        expect(actionBtn?.textContent).toBe(t('updates.restartingButton'));
       });
 
-      // Unsupported updates hides Updates modal even when requested via menu
+      // Unsupported updates displays unsupported message inline and disabled Check for Updates button
       mockBundle.emitSnapshot(
         makeSnapshot({
           update: { supported: false, phase: 'idle' },
@@ -1188,8 +1178,15 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
       );
       await flushDom();
       mockBundle.emitMenuCommand('updates:open');
-      await flushDom();
-      expect(view.queryByRole('dialog') === null).toBe(true);
+      await waitFor(() => {
+        expect(view.queryByText(t('updates.unsupported'))).not.toBeNull();
+        expect(view.queryByRole('dialog')).toBeNull();
+        const unsupBtn = view.container.querySelector(
+          '[data-updates-action]',
+        ) as HTMLButtonElement | null;
+        expect(unsupBtn?.disabled).toBe(true);
+        expect(unsupBtn?.textContent).toBe(t('updates.check'));
+      });
     } finally {
       pendingSnapshot.resolve({ ok: true, value: loadedSnap });
       pendingStart.resolve({ ok: true, value: loadedSnap });
@@ -1221,49 +1218,77 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
     const view = await mountApp(mockBundle.client);
     await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
-    // 1. UpdatesView emits: Check (error -> DismissError), ToggleAutomatic, Install, Restart
-    mockBundle.emitMenuCommand('updates:open');
-    const updatesDialog = await view.findByRole('dialog', { name: t('common.updates') });
-    fireEvent.click(within(updatesDialog).getByRole('button', { name: t('updates.check') }));
-    await waitFor(() => {
-      expect(within(updatesDialog).getByRole('alert').textContent).toContain('Offline');
-    });
-    fireEvent.click(
-      within(within(updatesDialog).getByRole('alert')).getByRole('button', {
-        name: t('common.dismissError'),
-      }),
+    // 1. Toggle automatic updates in Settings -> Preferences, then exercise Updates tab header button (Check -> Download -> Relaunch)
+    const nav = view.getByRole('navigation', { name: t('shell.mainNavigation') });
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.settings') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.settings') });
+    const autoSwitch = must(
+      view.container.querySelector('#updates-automatic') as HTMLElement | null,
+      '#updates-automatic',
     );
-    await waitFor(() => {
-      expect(within(updatesDialog).queryByRole('alert') === null).toBe(true);
-    });
-
-    // Toggle automatic updates
-    const autoSwitch = within(updatesDialog).getByRole('switch');
     fireEvent.click(autoSwitch);
     await waitFor(() => {
       expect(mockBundle.calls.updatesSetAutomatic).toEqual([{ automatic: false }]);
     });
 
-    // Install (available -> ready), wait until phase is ready & button re-enabled, then Restart
-    fireEvent.click(within(updatesDialog).getByRole('button', { name: 'Install and Relaunch' }));
+    // Switch to Updates tab: available -> Download Update -> ready -> Relaunch
+    mockBundle.emitMenuCommand('updates:open');
+    await view.findByRole('heading', { level: 1, name: t('shell.title.updates') });
+    expect(view.queryByRole('dialog')).toBeNull();
+    const updatesMain = must(view.container.querySelector('main'), 'updates main');
+
+    // Trigger error via updatesCheck when phase is idle/error -> DismissError
+    mockBundle.emitSnapshot({
+      ...initialSnap,
+      update: { ...initialSnap.update, phase: 'idle', availableVersion: null },
+    });
+    await waitFor(() => {
+      expect(
+        within(updatesMain).queryByRole('button', { name: t('updates.check') }),
+      ).not.toBeNull();
+    });
+    fireEvent.click(within(updatesMain).getByRole('button', { name: t('updates.check') }));
+    await waitFor(() => {
+      expect(within(updatesMain).getByRole('alert').textContent).toContain('Offline');
+    });
+    fireEvent.click(
+      within(within(updatesMain).getByRole('alert')).getByRole('button', {
+        name: t('common.dismissError'),
+      }),
+    );
+    await waitFor(() => {
+      expect(within(updatesMain).queryByRole('alert') === null).toBe(true);
+    });
+
+    // Restore available phase -> Download Update -> ready -> Relaunch
+    mockBundle.emitSnapshot(initialSnap);
+    await waitFor(() => {
+      expect(
+        within(updatesMain).queryByRole('button', { name: t('updates.downloadButton') }),
+      ).not.toBeNull();
+    });
+    fireEvent.click(within(updatesMain).getByRole('button', { name: t('updates.downloadButton') }));
     await waitFor(() => {
       expect(mockBundle.calls.updatesInstall).toBe(1);
-      expect(within(updatesDialog).getByRole('status').textContent).toBe(
-        t('updates.status.readyVersion', { version: '1.2.0' }),
-      );
+      expect(
+        within(updatesMain).getByText(t('updates.status.readyVersion', { version: '1.2.0' })),
+      ).toBeTruthy();
       expect(
         (
-          within(updatesDialog).getByRole('button', {
-            name: 'Install and Relaunch',
+          within(updatesMain).getByRole('button', {
+            name: t('updates.relaunchButton'),
           }) as HTMLButtonElement
         ).disabled,
       ).toBe(false);
     });
-    fireEvent.click(within(updatesDialog).getByRole('button', { name: 'Install and Relaunch' }));
+    fireEvent.click(within(updatesMain).getByRole('button', { name: t('updates.relaunchButton') }));
     await waitFor(() => {
       expect(mockBundle.calls.updatesRestart).toBe(1);
-      expect(view.queryByRole('dialog') === null).toBe(true);
     });
+
+    // Return to Overview for KeyMigration and ServerEditor modal wiring checks
+    fireEvent.click(within(nav).getByRole('button', { name: t('shell.tab.overview') }));
+    await view.findByRole('heading', { level: 1, name: t('shell.title.overview') });
 
     // 2. KeyMigrationView emits: Continue -> Move -> Done, then Keep keys in file
     fireEvent.click(view.getByRole('button', { name: t('keys.review') }));
