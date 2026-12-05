@@ -1281,6 +1281,13 @@ describe('AppView subscriptions, view branches, and child onEmit DOM wiring', ()
         ).disabled,
       ).toBe(false);
     });
+    fireEvent.click(
+      within(updatesMain).getByRole('button', { name: t('updates.viewFullChangelog') }),
+    );
+    await waitFor(() => {
+      expect(mockBundle.calls.openSocialLink).toContainEqual({ target: 'changelog' });
+    });
+
     fireEvent.click(within(updatesMain).getByRole('button', { name: t('updates.relaunchButton') }));
     await waitFor(() => {
       expect(mockBundle.calls.updatesRestart).toBe(1);

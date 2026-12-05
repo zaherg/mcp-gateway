@@ -43,6 +43,7 @@ export const renderUpdatesAction = <M>(
   opts: {
     readonly updateState: UpdateStatusValue | undefined;
     readonly disabled: boolean;
+    readonly showUpToDate?: boolean;
     readonly locale: Locale;
     readonly onCheck: M;
     readonly onDownload: M;
@@ -53,7 +54,7 @@ export const renderUpdatesAction = <M>(
   if (!updateState) return null;
   const t = translator(opts.locale);
   if (!updateState.supported) {
-    return h.div.class('flex flex-col items-end gap-1').children(
+    return h.div.class('flex flex-col items-center gap-1').children(
       button(h, 'secondary', 'xl')
         .attrs({
           'data-updates-action': 'true',
@@ -96,13 +97,13 @@ export const renderUpdatesAction = <M>(
           : t('updates.status.downloading')
         : phase === 'restarting'
           ? t('updates.status.restarting')
-          : phase === 'idle' && updateState.checkedAt
+          : phase === 'idle' && updateState.checkedAt && (opts.showUpToDate ?? true)
             ? t('updates.status.upToDate')
             : phase === 'error'
               ? (updateState.error ?? t('common.updateOperationFailed'))
               : null;
   const action = isReady ? opts.onRelaunch : isAvailable ? opts.onDownload : opts.onCheck;
-  return h.div.class('flex flex-col items-end gap-1').children(
+  return h.div.class('flex flex-col items-center gap-1').children(
     button(h, variant, 'xl')
       .attrs({ 'data-updates-action': 'true', 'data-phase': phase })
       .disabled(opts.disabled || isBusyPhase)
@@ -112,7 +113,7 @@ export const renderUpdatesAction = <M>(
       .attr('role', 'status')
       .class(
         note
-          ? `m-0 max-w-[260px] text-right text-[11px] leading-[1.4] wrap-anywhere ${
+          ? `m-0 max-w-[260px] text-center text-[11px] leading-[1.4] wrap-anywhere ${
               phase === 'error' ? 'text-mac-red-ink' : 'text-mac-label-secondary'
             }`
           : 'sr-only',

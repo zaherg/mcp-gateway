@@ -7,7 +7,7 @@ import {
   UpdateStatusSchema,
   type UpdateStatusValue,
 } from '@mcp-gateway/mainview/effect-app/schemas';
-import { icon, renderAlert } from '@mcp-gateway/mainview/effect-ui';
+import { button, icon, renderAlert } from '@mcp-gateway/mainview/effect-ui';
 import { changelogBlocks, changelogSection } from '@mcp-gateway/shared/changelog';
 import { type MessageKey, type Translate, translator } from '@mcp-gateway/shared/i18n';
 import bundledChangelog from '../../../CHANGELOG.md?raw';
@@ -72,13 +72,16 @@ export const UpdatesProps = S.Struct({
   updateState: UpdateStatusSchema,
   error: S.NullOr(S.String),
   changelogText: S.optional(S.String),
+  linkDisabled: S.optional(S.Boolean),
 });
 export const UpdatesModel = S.Struct({});
 export const UpdatesMessage = UiSchema.TaggedEnum({
   DismissedError: {},
+  ClickedFullChangelog: {},
 });
 export const UpdatesEvent = UiSchema.TaggedEnum({
   RequestedDismissError: {},
+  RequestedOpenChangelog: {},
 });
 
 export const UpdatesView = Html.component({
@@ -91,6 +94,7 @@ export const UpdatesView = Html.component({
   init: ($) => $.set({}),
   update: {
     DismissedError: ($) => $.emit(UpdatesEvent.RequestedDismissError()),
+    ClickedFullChangelog: ($) => $.emit(UpdatesEvent.RequestedOpenChangelog()),
   },
   view: (h) => {
     const { updateState, error } = h.props;
@@ -257,6 +261,12 @@ export const UpdatesView = Html.component({
         ),
       incomingReleaseNotesSection,
       releaseNotesSection,
+      h.div.class('flex justify-start').children(
+        button(h, 'link', 'lg', 'text-[12px]')
+          .disabled(Boolean(h.props.linkDisabled))
+          .on('click', () => UpdatesMessage.ClickedFullChangelog())
+          .children(t('updates.viewFullChangelog')),
+      ),
     );
   },
 });

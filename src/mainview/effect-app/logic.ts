@@ -30,6 +30,7 @@ export const initialAppModel = (
   dismissedOpErrorId: null,
   busy: false,
   updateBusy: false,
+  showUpToDateNote: false,
   activeModal: null,
   serverEditorOpenSeq: 0,
   editorError: null,

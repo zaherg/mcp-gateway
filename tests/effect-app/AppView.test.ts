@@ -7,6 +7,7 @@ import {
   AppMessage,
   AppView,
   BootstrapWindow,
+  ExpireUpToDateNote,
   GatewayOpActionSchema,
   RpcQuerySchema,
   RunGatewayOperation,
@@ -356,12 +357,19 @@ describe('AppView command service layers', () => {
         invokeCommand(RunUpdateOperation, { action }, okLayer);
 
       const checkMsg = yield* runOk(UpdateOpActionSchema.Check());
-      assert.deepStrictEqual(checkMsg, AppMessage.UpdateOpFinished({ update, error: null }));
+      assert.deepStrictEqual(
+        checkMsg,
+        AppMessage.UpdateOpFinished({ update, error: null, checked: true }),
+      );
 
       const installMsg = yield* runOk(UpdateOpActionSchema.Install());
       assert.deepStrictEqual(
         installMsg,
-        AppMessage.UpdateOpFinished({ update: { ...update, phase: 'downloading' }, error: null }),
+        AppMessage.UpdateOpFinished({
+          update: { ...update, phase: 'downloading' },
+          error: null,
+          checked: false,
+        }),
       );
 
       const autoMsg = yield* runOk(UpdateOpActionSchema.SetAutomatic({ automatic: false }));
@@ -371,6 +379,7 @@ describe('AppView command service layers', () => {
         AppMessage.UpdateOpFinished({
           update: { ...update, automaticUpdates: false },
           error: null,
+          checked: false,
         }),
       );
 
@@ -392,6 +401,7 @@ describe('AppView command service layers', () => {
         AppMessage.UpdateOpFinished({
           update: null,
           error: { kind: 'rpc', message: 'RpcError: Update feed unreachable' },
+          checked: true,
         }),
       );
 
@@ -405,6 +415,7 @@ describe('AppView command service layers', () => {
         AppMessage.UpdateOpFinished({
           update: null,
           error: { kind: 'bridge', message: 'Native crash' },
+          checked: false,
         }),
       );
     }),
@@ -936,6 +947,26 @@ describe('AppView Story tests', () => {
     story.send(AppMessage.UpdateOpFinished({ update: nextUpdate, error: null }));
     assert.strictEqual(story.model.snapshot?.update.availableVersion, '2.0.0');
     assert.isNull(story.model.activeModal);
+
+    // Check finishing with up-to-date shows transient note and clears it when ExpireUpToDateNote resolves
+    story.send(
+      AppMessage.UpdateOpFinished({
+        update: {
+          ...snap.update,
+          phase: 'idle',
+          availableVersion: null,
+          checkedAt: '2026-12-05T09:15:00.000Z',
+        },
+        error: null,
+        checked: true,
+      }),
+    );
+    assert.isTrue(story.model.showUpToDateNote);
+    story.resolve(ExpireUpToDateNote, AppMessage.UpToDateNoteExpired());
+    assert.isFalse(story.model.showUpToDateNote);
+
+    // Restore ready phase for clean-doc RequestedUpdateRestart below
+    story.send(AppMessage.UpdateOpFinished({ update: nextUpdate, error: null }));
 
     // Clean-doc RequestedUpdateRestart launches UpdatesRestart directly
     story.send(AppMessage.RequestedUpdateRestart());

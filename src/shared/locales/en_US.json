@@ -86,6 +86,7 @@
     "updates.noReleaseNotes": "No release notes are available for this version.",
     "updates.newVersionBadge": "New version",
     "updates.installedReleaseNotes": "Currently installed (v{version})",
+    "updates.viewFullChangelog": "View full changelog",
     "updates.progress": "Update progress",
     "updates.automatic": "Automatically check and download updates",
     "updates.automaticDescription": "After launch, then daily. A newer stable version downloads on its own; installing waits for your confirmation.",

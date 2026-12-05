@@ -123,7 +123,7 @@ describe('UpdatesView', () => {
     story.emitted(UpdatesEvent.RequestedDismissError());
   });
 
-  it.effect('renders and dismisses error alert', () =>
+  it.effect('renders and dismisses error alert and emits RequestedOpenChangelog', () =>
     Effect.gen(function* () {
       const play = yield* HtmlPlay.make(
         UpdatesView,
@@ -131,7 +131,11 @@ describe('UpdatesView', () => {
       );
       yield* play.expect(HtmlLocator.role('alert')).toHaveText('Could not reach update feed');
       yield* play.click(HtmlLocator.role('button', { name: t('common.dismissError') }));
-      assert.deepStrictEqual(play.root.emitted, [UpdatesEvent.RequestedDismissError()]);
+      yield* play.click(HtmlLocator.role('button', { name: t('updates.viewFullChangelog') }));
+      assert.deepStrictEqual(play.root.emitted, [
+        UpdatesEvent.RequestedDismissError(),
+        UpdatesEvent.RequestedOpenChangelog(),
+      ]);
     }).pipe(Effect.provide(TestHost.layer())),
   );
 

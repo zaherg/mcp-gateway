@@ -86,6 +86,7 @@
     "updates.noReleaseNotes": "Für diese Version sind keine Versionshinweise verfügbar.",
     "updates.newVersionBadge": "Neue Version",
     "updates.installedReleaseNotes": "Derzeit installiert (v{version})",
+    "updates.viewFullChangelog": "Vollständiges Änderungsprotokoll anzeigen",
     "updates.progress": "Update-Fortschritt",
     "updates.automatic": "Updates automatisch suchen und laden",
     "updates.automaticDescription": "Nach dem Start, danach täglich. Eine neuere stabile Version wird selbstständig geladen; die Installation wartet auf Ihre Bestätigung.",

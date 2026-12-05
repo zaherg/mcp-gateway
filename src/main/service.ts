@@ -58,6 +58,7 @@ const SOCIAL_LINKS: Record<SocialLinkTarget, string> = {
   docs: 'https://github.com/zaherg/mcp-gateway/blob/main/docs/README.md',
   github: 'https://github.com/zaherg/mcp-gateway',
   x: 'https://x.com/zaherg',
+  changelog: 'https://github.com/zaherg/mcp-gateway/blob/main/CHANGELOG.md',
 };
 
 interface DesktopActions {

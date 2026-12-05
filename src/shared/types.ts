@@ -187,7 +187,7 @@ export interface AppSnapshot {
   appearance: AppearancePreference;
 }
 
-export const SOCIAL_LINK_TARGETS = ['docs', 'github', 'x'] as const;
+export const SOCIAL_LINK_TARGETS = ['docs', 'github', 'x', 'changelog'] as const;
 export type SocialLinkTarget = (typeof SOCIAL_LINK_TARGETS)[number];
 export type AppResult<T> =
   | { ok: true; value: T }

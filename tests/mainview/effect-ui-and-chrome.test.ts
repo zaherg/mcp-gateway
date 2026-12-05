@@ -839,6 +839,7 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     const renderAction = (
       updateState: ReturnType<typeof makeUpdateStatus> | undefined,
       disabled = false,
+      showUpToDate?: boolean,
     ) => {
       const events: string[] = [];
       return renderView<typeof Msg.Type>(
@@ -847,6 +848,7 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
             renderUpdatesAction(h, {
               updateState,
               disabled,
+              showUpToDate,
               locale: 'en_US',
               onCheck: Msg.Check(),
               onDownload: Msg.Download(),
@@ -949,9 +951,11 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       );
       expect(btn.textContent).toBe(c.label);
       expect(btn.disabled).toBe(c.disabled);
+      expect(btn.parentElement?.className).toContain('items-center');
       const statusEl = must(view.container.querySelector('[role="status"]'), 'role=status');
       if (c.note) {
         expect(statusEl.textContent).toBe(c.note);
+        expect(statusEl.className).toContain('text-center');
         if (c.status.phase === 'error') {
           expect(statusEl.className).toContain('text-mac-red-ink');
         }
@@ -966,6 +970,20 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       }
       await view.unmount();
     }
+
+    // Transient up-to-date note hides when showUpToDate is false.
+    const hiddenUpToDate = await renderAction(
+      makeUpdateStatus({ phase: 'idle', checkedAt: '2026-12-05T08:00:00Z' }),
+      false,
+      false,
+    );
+    const hiddenStatus = must(
+      hiddenUpToDate.view.container.querySelector('[role="status"]'),
+      'hidden role=status',
+    );
+    expect(hiddenStatus.className).toBe('sr-only');
+    expect(hiddenStatus.textContent).toBe('');
+    await hiddenUpToDate.view.unmount();
   });
 
   test('renderGatewayToggle covers undefined gateway, dirty/configError blocking, KeyUnavailable allowed, running always enabled, configurationLocked, and sr-only status', async () => {

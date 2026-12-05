@@ -727,13 +727,14 @@ describe('AppService — saveConfig, launchAtLogin, keychain migration, and file
     const linkFile = join(dir, 'link.json');
     state.snapshot = { ...state.snapshot, configPath };
 
-    for (const target of ['docs', 'github', 'x'] as const) {
+    for (const target of ['docs', 'github', 'x', 'changelog'] as const) {
       expect((await h.openSocialLink({ target })).ok).toBe(true);
     }
     expect(desktop.openExternal.mock.calls.map((c) => c[0])).toEqual([
       'https://github.com/zaherg/mcp-gateway/blob/main/docs/README.md',
       'https://github.com/zaherg/mcp-gateway',
       'https://x.com/zaherg',
+      'https://github.com/zaherg/mcp-gateway/blob/main/CHANGELOG.md',
     ]);
     desktop.openExternal.mockReturnValueOnce(false);
     expect((await h.openSocialLink({ target: 'github' })).ok).toBe(false);

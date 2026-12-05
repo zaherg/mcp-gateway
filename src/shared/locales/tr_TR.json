@@ -86,6 +86,7 @@
     "updates.noReleaseNotes": "Bu sürüm için sürüm notu bulunmuyor.",
     "updates.newVersionBadge": "Yeni sürüm",
     "updates.installedReleaseNotes": "Şu anda yüklü (v{version})",
+    "updates.viewFullChangelog": "Tam değişiklik günlüğünü görüntüle",
     "updates.progress": "Güncelleme ilerlemesi",
     "updates.automatic": "Güncellemeleri otomatik denetle ve indir",
     "updates.automaticDescription": "Açılıştan sonra, ardından her gün. Daha yeni bir kararlı sürüm kendiliğinden indirilir; yükleme onayınızı bekler.",

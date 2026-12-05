@@ -135,7 +135,12 @@ export const AppMessage = UiSchema.TaggedEnum({
     keyMigrationOp: S.Boolean,
     error: RpcFailureSchema,
   },
-  UpdateOpFinished: { update: S.NullOr(UpdateStatusSchema), error: RpcFailureSchema },
+  UpdateOpFinished: {
+    update: S.NullOr(UpdateStatusSchema),
+    error: RpcFailureSchema,
+    checked: S.optional(S.Boolean),
+  },
+  UpToDateNoteExpired: {},
   DiscardConfirmed: {
     purpose: DiscardPurposeSchema,
     confirmed: S.Boolean,
@@ -284,11 +289,21 @@ export class RunUpdateOperation extends Command.Service<RunUpdateOperation>()(
                 ? rpc.updatesInstall()
                 : rpc.updatesSetAutomatic(omitTag(action)),
             (o) =>
-              AppMessage.UpdateOpFinished({ update: o.ok ? o.value : null, error: failureOf(o) }),
+              AppMessage.UpdateOpFinished({
+                update: o.ok ? o.value : null,
+                error: failureOf(o),
+                checked: action._tag === 'Check',
+              }),
           ),
     ),
   );
 }
+
+export const ExpireUpToDateNote = Command.make(
+  'mcp-gateway/app/ExpireUpToDateNote',
+  { mode: 'switch' },
+  () => Effect.sleep('4000 millis').pipe(Effect.as(AppMessage.UpToDateNoteExpired())),
+);
 
 export class RunRpcQuery extends Command.Service<RunRpcQuery>()('mcp-gateway/app/RunRpcQuery', {
   args: { query: RpcQuerySchema },
@@ -590,7 +605,22 @@ export const AppView = Html.component({
         : error || !snapshot
           ? $.evolve({ error: rpcErrorText($, error, 'app.statusUnavailable') })
           : commit($, applyIncomingSnapshot($.model, snapshot, startedEditSeq)),
-    SnapshotReceived: ($, { snapshot }) => commit($, applyIncomingSnapshot($.model, snapshot)),
+    SnapshotReceived: ($, { snapshot }) => {
+      const becameUpToDate =
+        $.model.snapshot?.update.phase === 'checking' &&
+        snapshot.update.phase === 'idle' &&
+        snapshot.update.checkedAt !== null;
+      const showUpToDateNote = becameUpToDate
+        ? true
+        : snapshot.update.phase === 'idle'
+          ? $.model.showUpToDateNote
+          : false;
+      const transition = commit($, {
+        ...applyIncomingSnapshot($.model, snapshot),
+        showUpToDateNote,
+      });
+      return becameUpToDate ? transition.run(ExpireUpToDateNote.make()) : transition;
+    },
     SystemAppearanceChanged: ($) => $.run(syncEffect({ appearance: 'system' })),
     MenuCommandReceived: ($, { command }) => {
       const tabTarget = MENU_TAB_MAP[command];
@@ -638,14 +668,25 @@ export const AppView = Html.component({
         keyMigrationStatus: msg.keyMigrationOp ? 'done' : next.keyMigrationStatus,
       });
     },
-    UpdateOpFinished: ($, { update, error }) =>
-      commit($, {
+    UpdateOpFinished: ($, { update, error, checked }) => {
+      const becameUpToDate =
+        !error && Boolean(checked) && update?.phase === 'idle' && update.checkedAt !== null;
+      const showUpToDateNote = becameUpToDate
+        ? true
+        : update && update.phase !== 'idle'
+          ? false
+          : $.model.showUpToDateNote;
+      const transition = commit($, {
         ...$.model,
         updateBusy: false,
+        showUpToDateNote,
         ...(error || !update
           ? { error: rpcErrorText($, error, 'operations.updateFailed') }
           : { snapshot: $.model.snapshot ? { ...$.model.snapshot, update } : $.model.snapshot }),
-      }),
+      });
+      return becameUpToDate ? transition.run(ExpireUpToDateNote.make()) : transition;
+    },
+    UpToDateNoteExpired: ($) => $.evolve({ showUpToDateNote: false }),
     DiscardConfirmed: ($, { purpose, confirmed, error }) => {
       if (error) return $.evolve({ error: rpcErrorText($, error, 'app.confirmUnavailable') });
       if (!confirmed) return $.model;
@@ -758,7 +799,11 @@ export const AppView = Html.component({
     RequestedUpdateOp: ($, { action }) =>
       $.model.updateBusy
         ? $.model
-        : $.evolve({ updateBusy: true, error: null }).run(RunUpdateOperation.make({ action })),
+        : $.evolve({
+            updateBusy: true,
+            error: null,
+            ...(action._tag === 'Check' ? { showUpToDateNote: false } : {}),
+          }).run(RunUpdateOperation.make({ action })),
     RequestedUpdateRestart: ($) =>
       !canRestartUpdate($)
         ? $.model
@@ -934,9 +979,12 @@ export const AppView = Html.component({
                       locale,
                       updateState,
                       error,
+                      linkDisabled: busy || configurationLocked,
                     },
                     onEmit: {
                       RequestedDismissError: on(AppMessage.DismissedError),
+                      RequestedOpenChangelog: () =>
+                        AppMessage.RequestedOpenSocialLink({ target: 'changelog' }),
                     },
                   }),
                 )
@@ -1045,6 +1093,7 @@ export const AppView = Html.component({
             ? renderUpdatesAction(h, {
                 updateState,
                 disabled: busy || model.updateBusy || configurationLocked,
+                showUpToDate: model.showUpToDateNote,
                 locale,
                 onCheck: onUpdateOp(UpdateOpActionSchema.Check()),
                 onDownload: onUpdateOp(UpdateOpActionSchema.Install()),

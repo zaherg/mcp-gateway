@@ -124,6 +124,7 @@ export const AppModel = S.Struct({
   dismissedOpErrorId: NullStr,
   busy: S.Boolean,
   updateBusy: S.Boolean,
+  showUpToDateNote: S.Boolean,
   activeModal: ActiveModalSchema,
   serverEditorOpenSeq: S.Number,
   editorError: NullStr,
