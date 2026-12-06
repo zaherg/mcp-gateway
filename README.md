@@ -50,7 +50,7 @@ Read [Keys in Keychain](docs/configuration.md#keys-in-keychain) for migration de
 
 | Settings | Diagnostic logs |
 | --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png"><img alt="MCP Gateway Settings showing General, Appearance, Language, and Network preferences" src="docs/images/settings-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/logs-light.png"><img alt="MCP Gateway Diagnostic logs with filters, Follow Tail switch, and Clear logs icon" src="docs/images/logs-dark.png"></picture> |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png"><img alt="MCP Gateway Settings showing Preferences and Network & Security tabs with General, Appearance, and Language options" src="docs/images/settings-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/logs-light.png"><img alt="MCP Gateway Diagnostic logs with filters, Follow Tail switch, and Clear logs icon" src="docs/images/logs-dark.png"></picture> |
 
 ## Documentation
 
