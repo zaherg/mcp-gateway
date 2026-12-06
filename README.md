@@ -48,9 +48,9 @@ Read [Keys in Keychain](docs/configuration.md#keys-in-keychain) for migration de
 
 ## Screenshots
 
-| Settings | Diagnostic logs |
-| --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png"><img alt="MCP Gateway Settings showing Preferences and Network & Security tabs with General, Appearance, and Language options" src="docs/images/settings-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/logs-light.png"><img alt="MCP Gateway Diagnostic logs with filters, Follow Tail switch, and Clear logs icon" src="docs/images/logs-dark.png"></picture> |
+| Settings | Diagnostic logs | Updates |
+| --- | --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png"><img alt="MCP Gateway Settings showing Preferences and Network & Security tabs with General, Appearance, and Language options" src="docs/images/settings-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/logs-light.png"><img alt="MCP Gateway Diagnostic logs with filters, Follow Tail switch, and Clear logs icon" src="docs/images/logs-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/updates-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/updates-light.png"><img alt="MCP Gateway Updates tab showing Check for Updates button and v1.3.1 release notes" src="docs/images/updates-dark.png"></picture> |
 
 ## Documentation
 
