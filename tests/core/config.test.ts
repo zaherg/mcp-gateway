@@ -471,6 +471,24 @@ describe('parseConfig and parseConfigWithSlots', () => {
       gateway: true,
       servers: [],
     });
+
+    const envAndArgsSecretText = makeConfig(
+      { token: GW_TOKEN },
+      {
+        env_only: {
+          command: '/bin/echo',
+          env: { OPENAI_API_KEY: 'sk-1234567890abcdef' },
+        },
+        args_only: {
+          command: '/bin/echo',
+          args: ['--api-key=secretval'],
+        },
+      },
+    );
+    expect(parseConfigWithSlots(envAndArgsSecretText, {}).slots).toEqual({
+      gateway: true,
+      servers: [],
+    });
   });
 });
 

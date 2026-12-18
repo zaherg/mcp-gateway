@@ -444,6 +444,7 @@ export class McpGatewayController implements GatewayController {
       if (
         (!slots.gateway && slots.servers.length === 0) ||
         (slots.gateway && !eligible.gateway) ||
+        new Set(slots.servers).size !== slots.servers.length ||
         slots.servers.some((name) => !eligible.servers.includes(name))
       )
         throw failure('InvalidConfig', 'These keys can no longer be moved; review them again.');
@@ -451,14 +452,17 @@ export class McpGatewayController implements GatewayController {
       if (!isRecord(file) || !isRecord(file.mcpServers))
         throw failure('InvalidConfig', 'Configuration does not match the supported schema.');
       const servers = file.mcpServers;
-      const chosen = [
+      const chosen: Array<{ slot: Record<string, unknown>; token: string }> = [];
+      for (const slot of [
         ...(slots.gateway ? [file.gateway] : []),
         ...slots.servers.map((name) => servers[name]),
-      ];
-      for (const slot of chosen) {
+      ]) {
         if (!isRecord(slot) || typeof slot.token !== 'string')
           throw failure('InvalidConfig', 'These keys can no longer be moved; review them again.');
-        slot.tokenRef = await createKeyRef(this.keys, slot.token);
+        chosen.push({ slot, token: slot.token });
+      }
+      for (const { slot, token } of chosen) {
+        slot.tokenRef = await createKeyRef(this.keys, token);
         delete slot.token;
       }
       const text = editConfigDocument(this.document.text, file, this.store.format);

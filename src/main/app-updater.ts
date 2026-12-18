@@ -157,9 +157,25 @@ const readBoundedResponseText = async (res: Response, maxBytes: number) => {
     await res.body?.cancel().catch(() => undefined);
     throw new Error('Update integrity manifest exceeds size limit.');
   }
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes.byteLength > maxBytes) throw new Error('Update integrity manifest exceeds size limit.');
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error('Update integrity manifest exceeds size limit.');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
 };
 
 const fetchUpdateManifest = async (baseUrl: string) => {

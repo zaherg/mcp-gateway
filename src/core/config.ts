@@ -17,8 +17,8 @@ import {
   type ConfigFormat,
   configFormat,
   configRange,
-  hasUnmigratedSecretLiterals,
   isRecord,
+  literalTokenSlots,
   MAX_CONFIG_BYTES,
   parseConfigTree,
   SAFE_NAME,
@@ -295,10 +295,8 @@ export const resolveKeys = (config: ConfigFile, keys: ReadonlyMap<string, string
   };
 };
 
-export const literalKeySlots = (source: string | Node, format: ConfigFormat = 'json') => {
-  const { gateway, servers } = hasUnmigratedSecretLiterals(source, format);
-  return { gateway, servers };
-};
+export const literalKeySlots = (source: string | Node, format: ConfigFormat = 'json') =>
+  literalTokenSlots(source, format);
 
 export const effectiveServerToken = (
   gateway: GatewayConfig['gateway'],

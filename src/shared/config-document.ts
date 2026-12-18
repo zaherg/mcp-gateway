@@ -82,16 +82,34 @@ const hasArgsLiteralSecret = (args: unknown) => {
   return false;
 };
 
+const configObjectValue = (source: string | Node, format: ConfigFormat) => {
+  const parsed = typeof source === 'string' ? parseConfigTree(source, format) : undefined;
+  const root = typeof source === 'string' ? (parsed?.ok ? parsed.root : undefined) : source;
+  const value: unknown = root ? getNodeValue(root) : undefined;
+  return isRecord(value) && isRecord(value.mcpServers)
+    ? (value as Record<string, unknown> & { mcpServers: Record<string, unknown> })
+    : undefined;
+};
+
+/** Identifies unexpanded literal bearer token slots eligible for Keychain migration. */
+export const literalTokenSlots = (source: string | Node, format: ConfigFormat = 'json') => {
+  const value = configObjectValue(source, format);
+  if (!value) return { gateway: false, servers: [] as string[] };
+  return {
+    gateway: isLiteralTokenSlot(value.gateway),
+    servers: Object.entries(value.mcpServers).flatMap(([name, server]) =>
+      isLiteralTokenSlot(server) ? [name] : [],
+    ),
+  };
+};
+
 /** Inspects unexpanded configuration text or a pre-parsed syntax tree for literal tokens and embedded secret values. */
 export const hasUnmigratedSecretLiterals = (
   source: string | Node,
   format: ConfigFormat = 'json',
 ) => {
-  const parsed = typeof source === 'string' ? parseConfigTree(source, format) : undefined;
-  const root = typeof source === 'string' ? (parsed?.ok ? parsed.root : undefined) : source;
-  const value: unknown = root ? getNodeValue(root) : undefined;
-  if (!isRecord(value) || !isRecord(value.mcpServers))
-    return { gateway: false, servers: [], warnings: [] };
+  const value = configObjectValue(source, format);
+  if (!value) return { gateway: false, servers: [], warnings: [] };
   const gateway = isLiteralTokenSlot(value.gateway);
   const servers: string[] = [];
   const warnings: string[] = gateway ? ['gateway.token'] : [];

@@ -1361,6 +1361,55 @@ describe('McpGatewayController lifecycle and invariants', () => {
     );
   });
 
+  test('migrateKeys ignores servers whose only secrets are in env or args and writes no Keychain items if validation fails', async () => {
+    const port = await reservePort();
+    const configPath = await createTempConfigPath();
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          gateway: { host: '127.0.0.1', port, token: GLOBAL_TOKEN },
+          mcpServers: {
+            openai: {
+              command: process.execPath,
+              args: ['--api-key=secret-arg-value'],
+              env: { OPENAI_API_KEY: 'sk-1234567890abcdef' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    const { store, entries } = createMemoryKeyStore();
+    const controller = await McpGatewayController.open(configPath, undefined, store, port);
+    activeControllers.push(controller);
+
+    const snap = controller.snapshot();
+    expect(snap.keyMigration).toEqual({ gateway: true, servers: [] });
+
+    await expectAsyncGatewayError(
+      () => controller.migrateKeys({ gateway: true, servers: ['openai'] }, snap.revision),
+      'InvalidConfig',
+    );
+    expect(entries.size).toBe(0);
+
+    const migrated = await controller.migrateKeys(snap.keyMigration, snap.revision);
+    expect(migrated.keyMigration).toEqual({ gateway: false, servers: [] });
+    expect(entries.size).toBe(1);
+
+    const onDisk = JSON.parse(await fs.readFile(configPath, 'utf8')) as {
+      gateway: { token?: string; tokenRef?: string };
+      mcpServers: { openai: { args: string[]; env: Record<string, string> } };
+    };
+    expect(onDisk.gateway.token).toBeUndefined();
+    expect(entries.get(onDisk.gateway.tokenRef as string)).toBe(GLOBAL_TOKEN);
+    expect(onDisk.mcpServers.openai.env.OPENAI_API_KEY).toBe('sk-1234567890abcdef');
+    expect(onDisk.mcpServers.openai.args).toEqual(['--api-key=secret-arg-value']);
+  });
+
   test('live ConfigDirectoryWatch hot-reloads valid external config edits and stops listener on invalid external config', async () => {
     const port = await reservePort();
     const configPath = await createTempConfigPath();
@@ -1919,6 +1968,77 @@ describe('GatewayIngress extended edge cases', () => {
       headers: { authorization: `Bearer ${GLOBAL_TOKEN}` },
     });
     expect(throttledAuth.status).toBe(429);
+  });
+
+  test('isolates auth-failure throttling per peer IP, canonicalizes IPv4-mapped IPv6, retains throttled peers under noise, and resets after 60s', async () => {
+    const realDateNow = Date.now;
+    let offsetMs = 0;
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => realDateNow() + offsetMs);
+
+    try {
+      const port = await reservePort();
+      const ingress = await GatewayIngress.open(buildConfig(port), () => {});
+      activeIngresses.push(ingress);
+
+      let currentPeer = '127.0.0.2';
+      const rawServer = (ingress as unknown as { server: Server }).server;
+      rawServer.prependListener('connection', (socket) => {
+        Object.defineProperty(socket, 'remoteAddress', { value: currentPeer, configurable: true });
+      });
+
+      const sendFrom = (peer: string, authorization: string, contentType?: string) => {
+        currentPeer = peer;
+        return fetch(`http://127.0.0.1:${port}/mcp/alpha`, {
+          method: 'POST',
+          headers: {
+            authorization,
+            connection: 'close',
+            ...(contentType ? { 'content-type': contentType } : {}),
+          },
+          ...(contentType ? { body: 'x' } : {}),
+        });
+      };
+
+      // Peer A exhausts its 60/min auth-failure budget.
+      for (let i = 0; i < 60; i++) {
+        const res = await sendFrom('127.0.0.2', 'Bearer bad-token');
+        expect(res.status).toBe(401);
+      }
+
+      // Peer A is now throttled (429), including under its IPv4-mapped IPv6 form.
+      expect((await sendFrom('127.0.0.2', `Bearer ${GLOBAL_TOKEN}`, 'text/plain')).status).toBe(
+        429,
+      );
+      expect(
+        (await sendFrom('::ffff:127.0.0.2', `Bearer ${GLOBAL_TOKEN}`, 'text/plain')).status,
+      ).toBe(429);
+
+      // Legitimate Peer B is unaffected and passes auth (reaching 415 on text/plain body check).
+      expect((await sendFrom('127.0.0.1', `Bearer ${GLOBAL_TOKEN}`, 'text/plain')).status).toBe(
+        415,
+      );
+      expect((await sendFrom('127.0.0.1', 'Bearer bad-token')).status).toBe(401);
+
+      // Single failures from 300 distinct other peers do not evict actively throttled Peer A.
+      for (let i = 0; i < 300; i++) {
+        const peer = `127.0.${Math.floor(i / 250) + 1}.${(i % 250) + 1}`;
+        expect((await sendFrom(peer, 'Bearer bad-token')).status).toBe(401);
+      }
+      expect((await sendFrom('127.0.0.2', `Bearer ${GLOBAL_TOKEN}`, 'text/plain')).status).toBe(
+        429,
+      );
+      expect((await sendFrom('127.0.0.1', `Bearer ${GLOBAL_TOKEN}`, 'text/plain')).status).toBe(
+        415,
+      );
+
+      // Advancing past the 60s window clears Peer A's throttle.
+      offsetMs = 60_001;
+      expect((await sendFrom('127.0.0.2', `Bearer ${GLOBAL_TOKEN}`, 'text/plain')).status).toBe(
+        415,
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   test('accepts Content-Encoding: identity, rejects malformed JSON (400) and >4 MiB chunked body (413), handles mount errors (502/destroy), request timeouts, unmount during body read, and post-bind server error', async () => {

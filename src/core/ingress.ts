@@ -10,6 +10,7 @@ import {
 } from '@mcp-gateway/core/adapter';
 import { effectiveServerToken, serverFingerprint } from '@mcp-gateway/core/config';
 import { failure, visible } from '@mcp-gateway/core/errors';
+import { ipv4Number } from '@mcp-gateway/core/ipv4';
 import {
   BackendCalls,
   MAX_BACKEND_CALLS,
@@ -42,7 +43,12 @@ const REQUEST_DEADLINE_MS = 30_000;
 const MAX_REQUESTS_PER_MINUTE = 240;
 const MAX_DELETE_RATE_HEADROOM = 16;
 const MAX_AUTH_FAILURES_PER_MINUTE = 60;
+const MAX_AUTH_FAILURE_PEERS = 256;
 const MAX_SOCKETS_PER_PEER = 36;
+
+type PeerKey = number | string;
+type AuthFailureWindow = { start: number; count: number };
+const peerKey = (address: string): PeerKey => ipv4Number(address) ?? address;
 
 type Endpoint = {
   mount: GatewayMount;
@@ -67,7 +73,8 @@ const rawHttpReply = (status: string) =>
 export class GatewayIngress {
   private readonly server: Server;
   private readonly sockets = new Set<Socket>();
-  private readonly socketsByPeer = new Map<string, number>();
+  private readonly socketsByPeer = new Map<PeerKey, number>();
+  private readonly authFailuresByPeer = new Map<PeerKey, AuthFailureWindow>();
   private readonly endpoints = new Map<string, Endpoint>();
   private readonly backendErrors = new Map<string, VisibleError>();
   private readonly closingMounts = new Map<string, GatewayMount>();
@@ -79,8 +86,6 @@ export class GatewayIngress {
   private active = 0;
   private rateStart = Date.now();
   private rateCount = 0;
-  private authFailStart = Date.now();
-  private authFailCount = 0;
   private closed = false;
   private closePromise: Promise<void> | undefined;
   private listenerStopped: Promise<void> | undefined;
@@ -114,18 +119,19 @@ export class GatewayIngress {
           socket.destroy();
           return;
         }
-        const peerCount = this.socketsByPeer.get(peer) ?? 0;
+        const key = peerKey(peer);
+        const peerCount = this.socketsByPeer.get(key) ?? 0;
         if (peerCount >= MAX_SOCKETS_PER_PEER) {
           socket.destroy();
           return;
         }
-        this.socketsByPeer.set(peer, peerCount + 1);
+        this.socketsByPeer.set(key, peerCount + 1);
         this.sockets.add(socket);
         socket.once('close', () => {
           this.sockets.delete(socket);
-          const remaining = (this.socketsByPeer.get(peer) ?? 1) - 1;
-          if (remaining <= 0) this.socketsByPeer.delete(peer);
-          else this.socketsByPeer.set(peer, remaining);
+          const remaining = (this.socketsByPeer.get(key) ?? 1) - 1;
+          if (remaining <= 0) this.socketsByPeer.delete(key);
+          else this.socketsByPeer.set(key, remaining);
         });
       })
       .on('upgrade', (req, socket) => {
@@ -359,6 +365,42 @@ export class GatewayIngress {
     return null;
   }
 
+  private isAuthThrottled(peer: PeerKey, now: number) {
+    const failures = this.authFailuresByPeer.get(peer);
+    if (!failures) return false;
+    if (now - failures.start >= 60_000) {
+      this.authFailuresByPeer.delete(peer);
+      return false;
+    }
+    return failures.count >= MAX_AUTH_FAILURES_PER_MINUTE;
+  }
+
+  private recordAuthFailure(peer: PeerKey, now: number) {
+    const existing = this.authFailuresByPeer.get(peer);
+    if (existing && now - existing.start < 60_000) {
+      existing.count++;
+      return;
+    }
+    if (existing) this.authFailuresByPeer.delete(peer);
+    if (this.authFailuresByPeer.size >= MAX_AUTH_FAILURE_PEERS) {
+      for (const [key, entry] of this.authFailuresByPeer) {
+        if (now - entry.start >= 60_000) this.authFailuresByPeer.delete(key);
+      }
+      if (this.authFailuresByPeer.size >= MAX_AUTH_FAILURE_PEERS) {
+        let victim: PeerKey | undefined;
+        for (const [key, entry] of this.authFailuresByPeer) {
+          if (entry.count < MAX_AUTH_FAILURES_PER_MINUTE) {
+            victim = key;
+            break;
+          }
+        }
+        const drop = victim ?? this.authFailuresByPeer.keys().next().value;
+        if (drop !== undefined) this.authFailuresByPeer.delete(drop);
+      }
+    }
+    this.authFailuresByPeer.set(peer, { start: now, count: 1 });
+  }
+
   private admitRequest(req: IncomingMessage, res: ServerResponse) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -372,18 +414,16 @@ export class GatewayIngress {
       return null;
     }
     const { host, port } = this.config.gateway;
+    const peer = req.socket.remoteAddress ?? '';
     if (
-      !peerAllowed(req.socket.remoteAddress ?? '', this.selected, this.allowedPeerRanges) ||
+      !peerAllowed(peer, this.selected, this.allowedPeerRanges) ||
       !validateHostHeader(req.headers.host, host, port) ||
       !validateOriginHeader(req.headers.origin, host, port)
     )
       return this.rejectRequest(res, 403);
+    const peerId = peerKey(peer);
     const now = Date.now();
-    if (now - this.authFailStart >= 60_000) {
-      this.authFailStart = now;
-      this.authFailCount = 0;
-    }
-    if (this.authFailCount >= MAX_AUTH_FAILURES_PER_MINUTE) return this.rejectRequest(res, 429);
+    if (this.isAuthThrottled(peerId, now)) return this.rejectRequest(res, 429);
     const auth = req.headers.authorization;
     const presented = typeof auth === 'string' && /^Bearer /i.test(auth) ? auth.slice(7) : '';
     const name = req.url?.startsWith('/mcp/') ? req.url.slice(5) : '';
@@ -393,7 +433,7 @@ export class GatewayIngress {
       ? effectiveServerToken(this.config.gateway, activeTarget)
       : this.config.gateway.token;
     if (!tokenMatches(presented, expected)) {
-      this.authFailCount++;
+      this.recordAuthFailure(peerId, now);
       return this.rejectRequest(res, 401);
     }
     const endpoint = SAFE_NAME.test(name) ? this.endpoints.get(name) : undefined;
@@ -491,6 +531,7 @@ export class GatewayIngress {
       this.server.listening ? this.server.close(() => resolve()) : resolve(),
     );
     for (const socket of this.sockets) socket.destroy();
+    this.authFailuresByPeer.clear();
     const names = new Set([...this.endpoints.keys(), ...this.closingMounts.keys()]);
     const results = await Promise.allSettled([...names].map((name) => this.remove(name)));
     await this.listenerStopped;

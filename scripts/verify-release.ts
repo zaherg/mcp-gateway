@@ -288,7 +288,13 @@ try {
     for (const name of required)
       if (!checks.some((item) => item.name === name && item.exitCode === 0))
         throw new Error(`Missing required production release check: ${name}.`);
-    const keychainProfile = process.env.APPLE_KEYCHAIN_PROFILE;
+    const keychainProfile = process.env.APPLE_KEYCHAIN_PROFILE?.trim();
+    if (
+      keychainProfile &&
+      (keychainProfile.startsWith('-') ||
+        [...keychainProfile].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))
+    )
+      throw new Error('Invalid APPLE_KEYCHAIN_PROFILE.');
     const configuredKeys = APPLE_SECRET_ENV_NAMES.filter((key) => Boolean(process.env[key]));
     if (
       !keychainProfile &&
@@ -298,29 +304,16 @@ try {
       throw new Error(
         `Incomplete Apple notarization credentials; missing ${APPLE_SECRET_ENV_NAMES.find((k) => !process.env[k])}.`,
       );
-    if (keychainProfile || configuredKeys.length === APPLE_SECRET_ENV_NAMES.length) {
-      const notaryArgs = keychainProfile
-        ? [
-            'notarytool',
-            'history',
-            '--output-format',
-            'json',
-            '--keychain-profile',
-            keychainProfile,
-          ]
-        : [
-            'notarytool',
-            'history',
-            '--output-format',
-            'json',
-            '--apple-id',
-            process.env.APPLE_ID ?? '',
-            '--team-id',
-            process.env.APPLE_TEAM_ID ?? '',
-            '--password',
-            process.env.APPLE_APP_PASSWORD ?? '',
-          ];
-      const notary = await captureCommand(['/usr/bin/xcrun', ...notaryArgs]);
+    if (keychainProfile) {
+      const notary = await captureCommand([
+        '/usr/bin/xcrun',
+        'notarytool',
+        'history',
+        '--output-format',
+        'json',
+        '--keychain-profile',
+        keychainProfile,
+      ]);
       if (notary.exitCode !== 0)
         throw new Error(
           `Apple notarization history failed: ${redactSecrets(`${notary.stdout}\n${notary.stderr}`).trim()}`,
@@ -330,6 +323,9 @@ try {
         .filter((e) => e.name === 'MCP Gateway.app.zip' || e.name === 'MCPGateway.dmg')
         .slice(0, 3)
         .map(({ id, name, status, createdDate }) => ({ id, name, status, createdDate }));
+    } else {
+      evidence.notarizationHistorySkipped =
+        'Set APPLE_KEYCHAIN_PROFILE to query notarytool history without passing passwords on the command line.';
     }
   }
   cancellation.signal.throwIfAborted();

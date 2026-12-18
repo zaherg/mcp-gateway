@@ -1062,6 +1062,29 @@ describe('app-updater — support resolution & verification helpers', () => {
       'Update integrity manifest exceeds size limit.',
     );
 
+    // Oversized chunked response without Content-Length stops streaming and cancels once 64 KiB is exceeded.
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksPulled >= 20) {
+          controller.close();
+          return;
+        }
+        chunksPulled++;
+        controller.enqueue(new Uint8Array(16 * 1024));
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    fetchSpy.mockResolvedValueOnce(new Response(oversizedStream, { status: 200 }));
+    await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(
+      'Update integrity manifest exceeds size limit.',
+    );
+    expect(streamCancelled).toBe(true);
+    expect(chunksPulled).toBeLessThan(10);
+
     // Staging container with 2 .app bundles, 0 bundles, symlinked nested .app, or symlinked container is rejected.
     await mkdir(join(stagingContainer, 'Two.app'), { recursive: true });
     await expect(verifyDownloadedUpdate(expectedUpdate, installedApp)).rejects.toThrow(

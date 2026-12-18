@@ -1075,10 +1075,12 @@ exit 0
 `,
     );
 
+    const notaryArgLog = join(scratch, 'notary-args.log');
     await writeExecutable(
       join(binDir, 'xcrun'),
       `#!/bin/sh
 if [ "$1" = "notarytool" ]; then
+  printf '%s\\n' "$*" >> ${JSON.stringify(notaryArgLog)}
   printf '{"history":[{"id":"sub-1","name":"MCPGateway.dmg","status":"Accepted","createdDate":"2026-11-28T00:00:00Z"}]}\\n'
   exit 0
 fi
@@ -1151,7 +1153,7 @@ process.exit(1);
       APPLE_APP_PASSWORD: secretPassword,
     };
 
-    // 1. Clean release verification passes and writes redacted 0o600 evidence JSON
+    // 1. Clean release verification without APPLE_KEYCHAIN_PROFILE passes, writes redacted 0o600 evidence JSON, and never passes APPLE_APP_PASSWORD on argv
     await buildFixtures(false);
     const cleanRes = await runCli('scripts/verify-release.ts', [], { preload, env: baseEnv });
     expect(cleanRes.exitCode).toBe(0);
@@ -1171,7 +1173,8 @@ process.exit(1);
       notarizationAndGatekeeperChecked: boolean;
       dmgApp: { inventoryMatched: boolean; payloadMatched: boolean };
       credentialScan: { performed: boolean; accountPasswordMatches: number; files: number };
-      notarization: Array<{ id: string; name: string; status: string }>;
+      notarization?: Array<{ id: string; name: string; status: string }>;
+      notarizationHistorySkipped?: string;
     };
     expect(cleanEvidence.ok).toBe(true);
     expect(cleanEvidence.notarizationAndGatekeeperChecked).toBe(true);
@@ -1180,11 +1183,40 @@ process.exit(1);
     expect(cleanEvidence.credentialScan.performed).toBe(true);
     expect(cleanEvidence.credentialScan.accountPasswordMatches).toBe(0);
     expect(cleanEvidence.credentialScan.files).toBeGreaterThanOrEqual(3);
-    expect(cleanEvidence.notarization[0]).toMatchObject({
+    expect(cleanEvidence.notarization).toBeUndefined();
+    expect(cleanEvidence.notarizationHistorySkipped).toContain('APPLE_KEYCHAIN_PROFILE');
+
+    const notaryLogWithoutProfile = await readFile(notaryArgLog, 'utf8').catch(() => '');
+    expect(notaryLogWithoutProfile).not.toContain('--password');
+    expect(notaryLogWithoutProfile).not.toContain(secretPassword);
+    expect(notaryLogWithoutProfile).toBe('');
+
+    // 1b. With APPLE_KEYCHAIN_PROFILE set, notarytool history runs via --keychain-profile without raw passwords on argv
+    const profileRes = await runCli('scripts/verify-release.ts', [], {
+      preload,
+      env: { ...baseEnv, APPLE_KEYCHAIN_PROFILE: 'notary-test-profile' },
+    });
+    expect(profileRes.exitCode).toBe(0);
+    const profileEvidence = JSON.parse(await readFile(verificationFile, 'utf8')) as {
+      notarization: Array<{ id: string; name: string; status: string }>;
+    };
+    expect(profileEvidence.notarization[0]).toMatchObject({
       id: 'sub-1',
       name: 'MCPGateway.dmg',
       status: 'Accepted',
     });
+    const notaryLogWithProfile = await readFile(notaryArgLog, 'utf8');
+    expect(notaryLogWithProfile).toContain('--keychain-profile notary-test-profile');
+    expect(notaryLogWithProfile).not.toContain('--password');
+    expect(notaryLogWithProfile).not.toContain(secretPassword);
+
+    // 1c. Leading-dash APPLE_KEYCHAIN_PROFILE is rejected to prevent flag injection
+    const badProfileRes = await runCli('scripts/verify-release.ts', [], {
+      preload,
+      env: { ...baseEnv, APPLE_KEYCHAIN_PROFILE: '--password' },
+    });
+    expect(badProfileRes.exitCode).toBe(1);
+    expect(badProfileRes.stderr).toContain('Invalid APPLE_KEYCHAIN_PROFILE.');
 
     // 2. Credential leak split across 64 KiB stream boundary is caught and record stays redacted
     await buildFixtures(true);
