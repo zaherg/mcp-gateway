@@ -21,7 +21,7 @@ MCP Gateway does not log refused requests, so read the code in the client's own 
 | `401` | Missing or wrong `Authorization: Bearer` key for that endpoint. A server with its own key rejects the global key. |
 | `503` | The gateway is closing, or the configured address is no longer on this Mac. |
 | `403` | The client is outside the allowed clients (the interface subnet, or **Allowed client ranges**); the `Host` header is not exactly `<address>:<port>`, which rejects host names such as MagicDNS names; the `Origin` header does not match; or an HTTP `Upgrade` request had an invalid `Host` or `Origin`. |
-| `404` | No such server, the server is disabled, or it is not mounted, for example a server in **Error**. |
+| `404` | No such server, the server is disabled, or it is not active, for example a server in **Error**. |
 | `405` | A method the endpoint does not accept, such as `GET` or `DELETE` without **Allow session-based clients**, or an HTTP `Upgrade` / WebSocket request. |
 | `406` | Missing `Accept` header containing both `application/json` and `text/event-stream` on a stateless (`2026-07-28`) request. |
 | `400` | Protocol mismatch: an older protocol version or the `initialize` handshake on a stateless endpoint, mismatched `_meta` or `mcp-*` headers, an expired continuation handle, a body on a non-`POST` request, or a request body read that exceeded 30 seconds. |
@@ -36,15 +36,15 @@ Turn on **Allow session-based clients** for that server and try again; see [Prot
 
 ## The server shows an error
 
-A red status light (hover it to read **Error**) means the gateway could not mount the server.
+A red status light (hover it to read **Error**) means the gateway could not activate the server endpoint.
 The detail line below the row shows the error message; open **Logs** and read the last entries for that server.
 
 If the message says that backend cleanup did not complete, a process from that server's previous run is still running.
 Other servers keep working and accept configuration changes, but **Stop gateway** and quit fail until that process exits.
 Quit the process, for example in Activity Monitor, then toggle that server off and back on.
-Cleanup completion alone does not remount the server; a later configuration change may also recover it.
+Cleanup completion alone does not reactivate the server; a later configuration change may also recover it.
 
-**Mounted** with failing tools also points at the backend; check **Logs** for its output.
+**Active** with failing tools also points at the backend; check **Logs** for its output.
 
 ## A command is not found
 

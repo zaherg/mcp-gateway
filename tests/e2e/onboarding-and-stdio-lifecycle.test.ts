@@ -129,7 +129,7 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
     fireEvent.click(view.getByRole('button', { name: 'Start gateway' }));
     await view.findByRole('button', { name: 'Stop gateway' });
     expect(view.getAllByText('Gateway running').length).toBeGreaterThan(0);
-    expect(view.getByTitle('Mounted')).toBeTruthy();
+    expect(view.getByTitle('Active')).toBeTruthy();
     // Default first-run config leaves keepAwake disabled until toggled on in Settings.
     expect(app.sleepAssertions.active).toBe(0);
 
@@ -261,7 +261,7 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
 
     fireEvent.click(view.getByRole('button', { name: 'Start gateway' }));
     await view.findByRole('button', { name: 'Stop gateway' });
-    expect(view.getByTitle('Mounted')).toBeTruthy();
+    expect(view.getByTitle('Active')).toBeTruthy();
 
     // Edit alpha-stdio: switch to custom server key + enable legacyProtocol
     fireEvent.click(view.getByRole('button', { name: 'Edit server' }));
@@ -389,7 +389,7 @@ describe('Full-stack E2E: onboarding & stdio server lifecycle', () => {
     fireEvent.click(view.getByRole('button', { name: 'Start' }));
     await view.findByRole('button', { name: 'Stop' });
     await waitFor(() => {
-      expect(view.getByTitle('Mounted')).toBeTruthy();
+      expect(view.getByTitle('Active')).toBeTruthy();
     });
     const remountedRes = await postModernJsonRpc(endpointUrl, serverHeaders, {
       jsonrpc: '2.0',

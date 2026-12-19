@@ -86,7 +86,7 @@ Every command takes `--run-id <id>` (or uses `MCP_GATEWAY_VERIFY_RUN_ID`) and pr
 
   # Press a tray item by exact title or prefix (AX exposes server items as "<name> (<State>)")
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway tray click "Start gateway" --run-id verify-1
-  .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway tray click "echo (Mounted)" --run-id verify-1
+  .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway tray click "echo (Active)" --run-id verify-1
   .agents/skills/verify-mcp-gateway/scripts/control-mcp-gateway tray click "Stop gateway" --run-id verify-1
   ```
 

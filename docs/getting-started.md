@@ -51,7 +51,7 @@ For keys already saved in a configuration file, see [Keys in Keychain](configura
 
 Choose **Start gateway** in the page heading, or use the menu-bar icon.
 The status pill next to **Servers** on **Overview** reads **Gateway running** with the listening `<address>:<port>`, and the menu-bar icon shows a green dot.
-Each enabled server shows a green status light labeled **Mounted**.
+Each enabled server shows a green status light labeled **Active**.
 [Managing servers](servers.md#managing-servers) explains what each status covers.
 
 ## Test the server

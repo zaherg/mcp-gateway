@@ -39,7 +39,7 @@ The menu-bar icon menu shows:
 - **Start gateway** or **Stop gateway**.
   Both are disabled while the configuration has an error, except when a key stored in the macOS Keychain could not be read; then **Start gateway** reads it again.
 - **Copy Gateway Endpoint URL** (enabled while running), which copies `http://<host>:<port>`.
-- One quick-toggle item per configured server showing its status indicator (`●` mounted, `⚠` error, `○` stopped or disabled), letting you enable or disable a server directly.
+- One quick-toggle item per configured server showing its status indicator (`●` active, `⚠` error, `○` stopped or disabled), letting you enable or disable a server directly.
 - An update item when the app supports updates: **Check for Updates…**, **Update available: `<version>`**, or **Restart to Update (`<version>`)** (which restarts and installs directly when ready).
 - **Open MCP Gateway** (or **Open MCP Gateway Dev** in signed test builds).
 - **Quit MCP Gateway**.

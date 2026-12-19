@@ -971,7 +971,7 @@ export const createMount = (
     };
   } catch (error) {
     diagnostic(error);
-    throw failure('BackendFailure', 'The backend mount could not be created.');
+    throw failure('BackendFailure', 'The backend endpoint could not be created.');
   }
 };
 

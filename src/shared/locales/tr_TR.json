@@ -108,7 +108,7 @@
     "confirm.deleteBody": "{name} yapılandırmadan kaldırılsın mı? Uç noktası, kaydettiğinizde durdurulur. Bu işlem arka uç verilerini silmez.",
     "confirm.deleteAction": "Sunucuyu sil",
     "whatsNew.title": "{version} sürümündeki yenilikler",
-    "overview.status.mounted": "Sunuluyor",
+    "overview.status.mounted": "Etkin",
     "overview.status.error": "Hata",
     "overview.status.disabled": "Devre dışı",
     "overview.status.stopped": "Durduruldu",

@@ -13,7 +13,7 @@ The server dialog asks for:
 - **Command**: "Executable path only. Arguments are passed separately, never through a shell."
 - **Arguments (JSON array)**, **Environment (JSON object)** and **Working directory** ("Optional absolute path.").
 - **Authentication**: **Use global key** or **Use this server's key**.
-- **Allow session-based clients (MCP 2025-11-25 and earlier)** and **Disabled (do not mount this endpoint)**.
+- **Allow session-based clients (MCP 2025-11-25 and earlier)** and **Disabled (do not serve this endpoint)**.
 
 The dialog uses structured row editors instead of raw JSON text boxes:
 
@@ -72,9 +72,9 @@ Each session runs its own backend process, and sessions are limited.
 ## Managing servers
 
 **Overview** lists configured servers in a compact table.
-Each row shows a status light, the status label (**Mounted**, **Error**, **Disabled**, or **Stopped**), the server name, the `/mcp/<name>` path, and the target command.
+Each row shows a status light, the status label (**Active**, **Error**, **Disabled**, or **Stopped**), the server name, the `/mcp/<name>` path, and the target command.
 
-**Mounted** means the endpoint is served, not that the backend handshake succeeded.
+**Active** means the endpoint is served, not that the backend handshake succeeded.
 **Test connection** checks the handshake: it sends the request a client would send to the server's endpoint, with the endpoint's key, and shows the result below the row.
 The test requires no unsaved edits on **Config**, a running gateway, and a started server.
 With **Allow session-based clients** on, it tests the session-based protocol that most desktop clients use.
@@ -85,10 +85,10 @@ The result stays on the row until the configuration changes or the gateway stops
 A passing test does not show that other devices can reach the gateway.
 See [Remote access](remote-access.md) for network reachability checks.
 
-**Error** means the gateway could not mount the server.
+**Error** means the gateway could not activate the server endpoint.
 The detail line under the row shows the error message, and **Logs** has the redacted backend output.
 When the gateway is running, **Start** and **Stop** on the row enable or disable the server immediately.
-You can also toggle individual servers from the menu-bar icon menu, or turn a server off while the gateway is stopped using **Disabled (do not mount this endpoint)** in its edit dialog.
+You can also toggle individual servers from the menu-bar icon menu, or turn a server off while the gateway is stopped using **Disabled (do not serve this endpoint)** in its edit dialog.
 The delete button asks **Delete server?** in a native macOS dialog and saves the removal immediately, stopping the endpoint right away.
 **Copy client configuration** copies the JSON block with the endpoint and key and briefly shows a checkmark.
 
