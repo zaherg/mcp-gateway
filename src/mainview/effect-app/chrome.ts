@@ -211,13 +211,32 @@ const SOCIAL_LINKS: readonly {
   readonly target: SocialLinkTarget;
   readonly icon: IconName;
   readonly labelKey: MessageKey;
+  readonly titleKey: MessageKey;
 }[] = [
-  { target: 'docs', icon: 'bookOpen', labelKey: 'shell.link.docs' },
-  { target: 'github', icon: 'github', labelKey: 'shell.link.github' },
-  { target: 'x', icon: 'xBrand', labelKey: 'shell.link.x' },
+  {
+    target: 'docs',
+    icon: 'bookOpen',
+    labelKey: 'shell.linkLabel.docs',
+    titleKey: 'shell.link.docs',
+  },
+  {
+    target: 'github',
+    icon: 'github',
+    labelKey: 'shell.linkLabel.github',
+    titleKey: 'shell.link.github',
+  },
+  { target: 'x', icon: 'xBrand', labelKey: 'shell.linkLabel.x', titleKey: 'shell.link.x' },
+  {
+    target: 'issues',
+    icon: 'bug',
+    labelKey: 'shell.linkLabel.issues',
+    titleKey: 'shell.link.issues',
+  },
 ];
 const NAV_ITEM_BASE =
   'flex w-full cursor-pointer items-center gap-2 rounded-mac-item border border-transparent px-3 py-2 text-left text-[13px] font-medium select-none transition-[background-color,color] duration-120 focus-visible:mac-focus-ring active:bg-mac-control-pressed';
+const FOOTER_LINK_BASE =
+  'flex w-full cursor-pointer items-center gap-2.5 rounded-mac-control border border-transparent px-2 py-1.5 text-left text-[12px] font-medium text-mac-label-secondary select-none transition-[background-color,color] duration-120 hover:bg-mac-fill-tertiary hover:text-mac-label focus-visible:mac-focus-ring active:bg-mac-control-pressed disabled:pointer-events-none disabled:opacity-50';
 
 export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
   h: Html.H<M>,
@@ -309,41 +328,64 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
           ),
         h.div.class('mt-auto pt-4').children(
           h.div
-            .class('flex items-start gap-2 px-2 text-[11px] leading-[1.4] text-mac-label-secondary')
+            .class(
+              'sidebar-footer-card rounded-mac-group border border-mac-border bg-mac-fill-quaternary',
+            )
             .children(
-              h.span.class(`led mt-1 ${snapshot?.gateway.running ? 'on' : ''}`),
-              h.span.children(
-                t(networkTitle),
-                h.small
-                  .class('mt-0.5 block text-[11px] text-mac-label-secondary')
-                  .children(t(networkDetail)),
+              h.div
+                .class(
+                  'flex items-start gap-2 border-b border-mac-separator px-3.5 py-2.5 text-[11px] leading-[1.4] text-mac-label-secondary',
+                )
+                .children(
+                  h.span.class(`led mt-[5px] ${snapshot?.gateway.running ? 'on' : ''}`),
+                  h.span
+                    .class('min-w-0')
+                    .children(
+                      h.span.class('block font-medium text-mac-label').children(t(networkTitle)),
+                      h.small
+                        .class('mt-0.5 block text-[11px] text-mac-label-secondary')
+                        .children(t(networkDetail)),
+                    ),
+                ),
+              h.div.class('grid gap-0.5 p-1.5').children(
+                h.div
+                  .class('sidebar-social-links grid gap-0.5')
+                  .attrs({
+                    role: 'group',
+                    'aria-label': t('shell.projectLinks'),
+                    'data-window-no-drag': 'true',
+                  })
+                  .children(
+                    ...SOCIAL_LINKS.map((item) =>
+                      h.button
+                        .attrs({
+                          type: 'button',
+                          title: t(item.titleKey),
+                        })
+                        .class(FOOTER_LINK_BASE)
+                        .disabled(opts.socialLinksDisabled)
+                        .on('click', () => opts.onOpenSocialLink(item.target))
+                        .children(
+                          h.span
+                            .class('grid size-4 shrink-0 place-items-center')
+                            .children(icon(h, item.icon)),
+                          h.span.class('truncate').children(t(item.labelKey)),
+                        ),
+                    ),
+                  ),
+                installedVersion &&
+                  h.div
+                    .class(
+                      'flex items-center gap-2.5 px-2 py-1.5 text-[12px] font-medium text-mac-label-secondary tabular-nums',
+                    )
+                    .children(
+                      h.span
+                        .class('grid size-4 shrink-0 place-items-center')
+                        .children(icon(h, 'info')),
+                      h.span.class('truncate').children(`v${installedVersion}`),
+                    ),
               ),
             ),
-          h.div.class('mt-3 flex items-center justify-between gap-2 pr-2 pl-0.5').children(
-            h.div
-              .class('sidebar-social-links flex items-center gap-1')
-              .attrs({
-                role: 'group',
-                'aria-label': t('shell.projectLinks'),
-                'data-window-no-drag': 'true',
-              })
-              .children(
-                ...SOCIAL_LINKS.map((item) =>
-                  button(h, 'ghost', 'icon-lg', 'text-mac-label-secondary hover:text-mac-label')
-                    .attrs({
-                      'aria-label': t(item.labelKey),
-                      title: t(item.labelKey),
-                    })
-                    .disabled(opts.socialLinksDisabled)
-                    .on('click', () => opts.onOpenSocialLink(item.target))
-                    .children(icon(h, item.icon)),
-                ),
-              ),
-            installedVersion &&
-              h.span
-                .class('text-[11px] leading-[14px] text-mac-label-secondary tabular-nums')
-                .children(`v${installedVersion}`),
-          ),
         ),
       ),
     h.main

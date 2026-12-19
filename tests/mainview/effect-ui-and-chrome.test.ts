@@ -1229,7 +1229,12 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     expect(unavailRes.view.queryByText(/^v\d+\.\d+\.\d+$/)).toBeNull();
     const disabledGroup = unavailRes.view.getByRole('group', { name: t('shell.projectLinks') });
     expect(disabledGroup.getAttribute('data-window-no-drag')).toBe('true');
-    for (const key of ['shell.link.docs', 'shell.link.github', 'shell.link.x'] as const) {
+    for (const key of [
+      'shell.linkLabel.docs',
+      'shell.linkLabel.github',
+      'shell.linkLabel.x',
+      'shell.linkLabel.issues',
+    ] as const) {
       const btn = unavailRes.view.getByRole('button', { name: t(key) }) as HTMLButtonElement;
       expect(btn.disabled).toBe(true);
     }
@@ -1239,19 +1244,28 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       'overview',
       toRedactedSnapshot(makeSnapshot({ update: { installedVersion: '1.2.3' } })),
     );
-    expect(socialRes.view.getByText('v1.2.3')).toBeTruthy();
-    for (const [key, expected] of [
-      ['shell.link.docs', 'docs'],
-      ['shell.link.github', 'github'],
-      ['shell.link.x', 'x'],
+    const socialCard = must(
+      socialRes.view.container.querySelector('.sidebar-footer-card'),
+      '.sidebar-footer-card',
+    );
+    const versionEl = socialRes.view.getByText('v1.2.3');
+    expect(socialCard.contains(versionEl)).toBe(true);
+    expect(
+      must(socialCard.querySelector('.sidebar-social-links')?.parentElement).contains(versionEl),
+    ).toBe(true);
+    for (const [labelKey, titleKey, expected] of [
+      ['shell.linkLabel.docs', 'shell.link.docs', 'docs'],
+      ['shell.linkLabel.github', 'shell.link.github', 'github'],
+      ['shell.linkLabel.x', 'shell.link.x', 'x'],
+      ['shell.linkLabel.issues', 'shell.link.issues', 'issues'],
     ] as const) {
-      const btn = socialRes.view.getByRole('button', { name: t(key) });
-      expect(btn.getAttribute('title')).toBe(t(key));
+      const btn = socialRes.view.getByRole('button', { name: t(labelKey) });
+      expect(btn.getAttribute('title')).toBe(t(titleKey));
       fireEvent.click(btn);
       await flushDom();
       expect(socialRes.socialLinks.at(-1)).toBe(expected);
     }
-    expect(socialRes.socialLinks).toEqual(['docs', 'github', 'x']);
+    expect(socialRes.socialLinks).toEqual(['docs', 'github', 'x', 'issues']);
     await socialRes.view.unmount();
 
     const networkCases: Array<{
@@ -1414,12 +1428,27 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     expect(isWindowDragTarget(updatesDot)).toBe(false);
     expect(view.container.querySelector('[data-sidebar-version-updates]')).toBeNull();
 
-    const socialButtons = Array.from(
-      view.container.querySelectorAll('.sidebar-social-links button'),
+    const footerCard = must(
+      view.container.querySelector('.sidebar-footer-card'),
+      '.sidebar-footer-card',
     );
-    expect(socialButtons).toHaveLength(3);
+    const networkHeading = must(footerCard.firstElementChild, 'network heading');
+    expect(isWindowDragTarget(networkHeading)).toBe(true);
+
+    const socialGroup = must(
+      footerCard.querySelector('.sidebar-social-links'),
+      '.sidebar-social-links',
+    );
+    expect(isWindowDragTarget(socialGroup)).toBe(false);
+
+    const socialButtons = Array.from(socialGroup.querySelectorAll('button'));
+    expect(socialButtons).toHaveLength(4);
     for (const btn of socialButtons) {
+      const svg = must(btn.querySelector('svg[aria-hidden="true"]'), 'social link svg');
+      const labelSpan = must(btn.querySelector('span.truncate'), 'social link label');
       expect(isWindowDragTarget(btn)).toBe(false);
+      expect(isWindowDragTarget(svg)).toBe(false);
+      expect(isWindowDragTarget(labelSpan)).toBe(false);
     }
 
     await view.unmount();
