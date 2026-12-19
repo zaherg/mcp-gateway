@@ -40,7 +40,7 @@ Builds share these folders, so use a separate checkout for each build that runs 
 
 ## Toolchain
 
-`hutch.config.ts` pins Electrobun 2.0.6 and the matching Hutch 0.29.0.
+`hutch.config.ts` and `scripts/toolchain.ts` pin Electrobun 2.0.6 and Hutch 0.29.0 in `.hutch/dependencies.lock`, while `package.json` installs the `electrobun` CLI package (`^2.0.8`).
 `bun run prepare:sdk` verifies that `node_modules/electrobun/bin/electrobun.cjs` is installed as a regular file, then uses it to download and verify that toolchain under `.hutch-home/`.
 It then copies the SDK into `.hutch/devkit/`.
 You do not need a global `hutch` installation.
@@ -73,13 +73,16 @@ bun run typecheck
 bun run lint
 bun run test:effect
 bun run test
+bun run verify:security
 ```
 
 `bun run format` formats `src`, `tests`, `scripts`, root `*.ts` and `*.json` files with Biome.
 
-`bun run test:effect` runs Vitest (`vitest.effect.config.ts`) across 18 test files in `tests/effect-*/` (`effect-app`, `effect-overview`, `effect-settings`, `effect-logs`, `effect-raw-config`, `effect-dialogs` and `effect-updates`) using `@effect/vitest`, `TestClock` and Effect UI's Story/Scene/Play harnesses.
+`bun run verify:security` runs static security checks across `.hutch/dependencies.lock`, build entitlements, native Keychain hardening, linear-time log redaction, and the targeted security unit test suite.
 
-`bun run test` runs the Bun test suite (`bun test`, excluding `tests/effect-*/**`), covering 18 test files across six areas:
+`bun run test:effect` runs Vitest (`vitest.effect.config.ts`) across 21 test files in `tests/effect-*/` (`effect-app`, `effect-overview`, `effect-settings`, `effect-logs`, `effect-raw-config`, `effect-dialogs`, and `effect-updates`) using `@effect/vitest`, `TestClock`, and Effect UI's Story, Scene, and Play harnesses.
+
+`bun run test` runs the Bun test suite (`bun test`, excluding `tests/effect-*/**`), covering 25 test files across six areas:
 
 - `tests/core/`: stateless `2026-07-28` and session-based MCP adapters, config validation and locking, ingress, `test-server`, controller lifecycle, IPv4/network checks, child process isolation, limits and log redaction.
 - `tests/shared/`: configuration document editing and secret detection, i18n formatting, identity, changelog parsing and RPC schemas.
@@ -118,7 +121,8 @@ To add a locale:
 Current locales: `en_US`, `fr_FR`, `de_DE` and `tr_TR`.
 When no catalog matches a region exactly, the first listed catalog in the same language is used, so list the preferred regional variant first.
 The app picks the first macOS language that matches a locale, by language and region and then by language alone, and falls back to `en_US`.
-**Settings → General** shows the language picker; the choice is stored in `language.json` next to `mcp.json`.
+**Settings → Preferences → General** shows the language picker.
+The choice is stored in `language.json` next to `mcp.json`.
 Messages from the gateway, servers and logs are not translated.
 Right-to-left languages are not supported yet.
 

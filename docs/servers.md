@@ -72,27 +72,28 @@ Each session runs its own backend process, and sessions are limited.
 ## Managing servers
 
 **Overview** lists configured servers in a compact table.
-Each row shows a status light (hover it to read **Mounted**, **Error**, **Disabled** or **Stopped**), the server name, the `/mcp/<name>` path and target command.
+Each row shows a status light, the status label (**Mounted**, **Error**, **Disabled**, or **Stopped**), the server name, the `/mcp/<name>` path, and the target command.
 
 **Mounted** means the endpoint is served, not that the backend handshake succeeded.
 **Test connection** checks the handshake: it sends the request a client would send to the server's endpoint, with the endpoint's key, and shows the result below the row.
-The test needs no unsaved raw edits, a running gateway and a started server.
+The test requires no unsaved edits on **Config**, a running gateway, and a started server.
 With **Allow session-based clients** on, it tests the session-based protocol that most desktop clients use.
 It starts the command, but calls no tool and changes no setting.
 One test runs at a time, and it stops after 30 seconds.
-When the button is unavailable, the detail line under the row says why.
+When the button is unavailable, hover it to read why.
 The result stays on the row until the configuration changes or the gateway stops.
-A passing test does not show that other devices can reach the gateway; see [Remote access](remote-access.md).
+A passing test does not show that other devices can reach the gateway.
+See [Remote access](remote-access.md) for network reachability checks.
 
-**Error** means the gateway could not mount the server; the detail line shows the error message, and **Logs** has the redacted backend output.
-The enable/disable switch saves the server's enabled state immediately; the gateway starts separately.
-You can also toggle individual servers from the menu-bar icon menu.
+**Error** means the gateway could not mount the server.
+The detail line under the row shows the error message, and **Logs** has the redacted backend output.
+When the gateway is running, **Start** and **Stop** on the row enable or disable the server immediately.
+You can also toggle individual servers from the menu-bar icon menu, or turn a server off while the gateway is stopped using **Disabled (do not mount this endpoint)** in its edit dialog.
 The delete button asks **Delete server?** in a native macOS dialog and saves the removal immediately, stopping the endpoint right away.
-The copy icon next to `/mcp/<name>` copies only the endpoint URL; **Copy client configuration** copies the JSON block with the endpoint and key and briefly displays **Copied**.
+**Copy client configuration** copies the JSON block with the endpoint and key and briefly shows a checkmark.
 
-Both copy buttons are disabled while **Authoritative configuration** has unsaved edits, and they work while the gateway is stopped.
-**Copy client configuration** refuses while the configuration has an error.
-The enable/disable switch and **Test connection** are disabled while **Authoritative configuration** has unsaved edits or there is a configuration error.
+**Copy client configuration** works while the gateway is stopped, and is disabled while **Config** has unsaved edits or when the server configuration is not loaded.
+**Start**, **Stop**, and **Test connection** are disabled while **Config** has unsaved edits or there is a configuration error.
 
 ## The Bear preset
 

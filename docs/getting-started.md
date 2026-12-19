@@ -15,7 +15,7 @@
 3. Open the app.
    A window opens, and an icon appears in the menu bar.
 
-The window has three tabs: **Overview**, **Settings** and **Logs**.
+The window has five tabs: **Overview**, **Settings**, **Config**, **Logs**, and **Updates**.
 After you close the window, choose **Open MCP Gateway** from the menu-bar icon, or open the app again, to bring it back.
 
 ## Add your first server
@@ -24,7 +24,8 @@ After you close the window, choose **Open MCP Gateway** from the menu-bar icon, 
 2. Enter a **Server name**.
    It becomes part of the endpoint, as in `/mcp/server-name`.
 3. Enter the executable path in **Command**.
-   The command is an executable path only; add each argument as a row under **Arguments (JSON array)** with **Add Argument**.
+   The command is an executable path only.
+   Add each argument as a row under **Arguments (JSON array)** with **Add Argument**.
 4. Optionally add **Environment (JSON object)** rows, a **Working directory**, or a per-server key.
 5. Submit the dialog (**Apply to draft**).
 
@@ -35,28 +36,31 @@ See [The Bear preset](servers.md#the-bear-preset) for what it fills in.
 
 ## Choose who can connect
 
-Open **Settings** and set:
+Open **Settings** and select **Network & Security**, then set:
 
-- **Network → Interface / address**: start with `127.0.0.1` to allow this Mac only, then pick a LAN, Tailscale or WireGuard address when another device needs access.
+- **Network → Interface / address**: start with `127.0.0.1` to allow this Mac only, then pick a LAN, Tailscale, or WireGuard address when another device needs access.
 - **Network → Port**: any port from 1 to 65535 that is free on this Mac.
 - **Security → Global bearer token**: on a fresh install this shows **Stored in Keychain**.
   Keep that key unless you want to replace it.
 
-Text fields in **Settings** save when you leave the field or press `Return`; switches and key-generation buttons save right away.
+Text fields in **Settings** save when you leave the field or press `Return`.
+Switches and key-generation buttons save right away.
 For keys already saved in a configuration file, see [Keys in Keychain](configuration.md#keys-in-keychain).
 
 ## Start the gateway
 
 Choose **Start gateway** in the page heading, or use the menu-bar icon.
 The status pill next to **Servers** on **Overview** reads **Gateway running** with the listening `<address>:<port>`, and the menu-bar icon shows a green dot.
-Each enabled server shows a green status light (hover it to see **Mounted**); [Managing servers](servers.md#managing-servers) explains what the status covers.
+Each enabled server shows a green status light labeled **Mounted**.
+[Managing servers](servers.md#managing-servers) explains what each status covers.
 
 ## Test the server
 
 Choose **Test connection** on the server row.
 The gateway starts the server and waits for the MCP handshake a client would send.
 A result such as "Server answered through the gateway (MCP 2026-07-28)." means the server works through its endpoint on this Mac.
-If the test fails, the row says what to change; [A server test fails](troubleshooting.md#a-server-test-fails) has examples.
+If the test fails, the row says what to change.
+[A server test fails](troubleshooting.md#a-server-test-fails) has examples.
 
 ## Connect a client
 
@@ -65,7 +69,8 @@ The copied configuration holds the server's endpoint and its key.
 Follow [Connect a client](clients.md) for the format each client expects.
 
 Most desktop clients still use an older MCP protocol.
-Turn on **Allow session-based clients (MCP 2025-11-25 and earlier)** for a server before connecting one of them; [Protocol compatibility](clients.md#protocol-compatibility) explains the details.
+Turn on **Allow session-based clients (MCP 2025-11-25 and earlier)** for a server before connecting one of them.
+[Protocol compatibility](clients.md#protocol-compatibility) explains the details.
 
 ## Next steps
 

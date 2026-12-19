@@ -31,7 +31,7 @@ Follow these steps to install MCP Gateway:
 Complete these steps to serve your first local MCP server:
 
 1. In **Overview**, choose **Add server** to add a local stdio MCP server.
-2. In **Settings**, select **Network** and choose a private IPv4 address and a port.
+2. In **Settings**, select **Network & Security** and choose a private IPv4 address and a port.
 3. If a server needs its own key, set **Server key** in the server dialog.
    Otherwise, the server uses the **Global bearer token**.
    On a fresh install, signed MCP Gateway builds generate this key and store it in the macOS Keychain.
@@ -42,7 +42,7 @@ Complete these steps to serve your first local MCP server:
 Each server gets its own Streamable HTTP endpoint, such as `http://192.168.1.120:8765/mcp/bear`.
 Read [Getting started](docs/getting-started.md) for the full steps and field descriptions.
 
-If an existing configuration file contains plaintext keys, open **Settings**, select **Security**, and choose **Move keys to Keychain**.
+If an existing configuration file contains plaintext keys, open **Settings**, select **Network & Security**, and choose **Move keys to Keychain**.
 The key values stay the same for your clients.
 Read [Keys in Keychain](docs/configuration.md#keys-in-keychain) for migration details.
 

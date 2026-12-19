@@ -8,8 +8,8 @@ Check these first:
   **Overview** shows **Gateway running** next to **Servers**, and the menu-bar icon shows a green dot.
 - The Mac is awake.
   Sleep takes the endpoints offline.
-- The endpoint uses the address currently saved in **Settings → Network**, not an older DHCP address.
-- The port in the client matches the port in **Settings → Network**.
+- The endpoint uses the address currently saved in **Settings → Network & Security**, not an older DHCP address.
+- The port in the client matches the port in **Settings → Network & Security**.
 
 ## Status codes
 
@@ -96,7 +96,7 @@ The listener does not start, and no other key is used instead.
 The form in **Settings** stays editable, unlike other configuration errors.
 
 - Unlock the login Keychain, then choose **Start gateway**, which reads the key again.
-- If the item is gone, choose **Generate secure token** in **Settings → Security** (which saves immediately) or **Generate secure key** in the server dialog and submit, then update your clients.
+- If the item is gone, choose **Generate secure token** in **Settings → Network & Security → Security** (which saves immediately) or **Generate secure key** in the server dialog and submit, then update your clients.
 - An unsigned development build never reads Keychain; it shows "Keys stored in Keychain need the signed MCP Gateway app. Generate a new key to use this build."
 
 See [Keys in Keychain](configuration.md#keys-in-keychain).
@@ -104,15 +104,16 @@ See [Keys in Keychain](configuration.md#keys-in-keychain).
 ## Start gateway is disabled
 
 Hover the button to read the reason.
-Unsaved edits in **Authoritative configuration** show "Save or discard the unsaved changes first."
+Unsaved edits on **Config** (**Authoritative configuration**) show "Save or discard the unsaved changes first."
 A configuration error shows "Repair the configuration first."
 An unreadable Keychain key is the exception: **Start gateway** stays available so it can read the key again.
 
 ## Configuration errors
 
 A configuration error pauses structured editing and shows a red blocker bar above the workspace with an **Authoritative configuration** button.
-Open **Authoritative configuration** in **Settings** (`Cmd+4`) to repair the file; your original text stays available there, and validation errors include a **Line N** button to jump to the problem line.
-To repair it in another editor, choose **Open in External Editor** or **Show in Finder** in **Settings → Advanced**, or **Help → Show Configuration in Finder**.
+Open **Config** (`Cmd+3`) to repair the file.
+Your original text stays available there, and validation errors include a **Line N** button to jump to the problem line.
+To repair it in another editor, choose **Open in External Editor** or **Show in Finder** on **Config**, or **Help → Show Configuration in Finder**.
 
 Common causes:
 

@@ -18,7 +18,7 @@
 
 ## Rotating a key
 
-1. Open **Settings → Security** and choose **Generate secure token** for the global key (which saves immediately), or open a server dialog, choose **Generate secure key** and submit the dialog.
+1. Open **Settings → Network & Security → Security** and choose **Generate secure token** for the global key (which saves immediately), or open a server dialog, choose **Generate secure key** and submit the dialog.
 2. Update the clients that use the old key.
 
 The old server key stops working at once, and that endpoint's open requests and sessions close.
@@ -33,7 +33,7 @@ Move it to Keychain again afterwards if you want; the old item stays in Keychain
 A client with a valid key can call every tool that server offers; the gateway does not filter tools.
 A local command runs as your user account, so its tools can do what you can do.
 With the Bear preset, a client can change notes, not just read them.
-Disable a server you do not need with its switch on **Overview** (or **Disabled (do not mount this endpoint)** in the server dialog), or delete it from the configuration.
+Disable a server you do not need with **Stop** on **Overview** while the gateway runs, turn on **Disabled (do not mount this endpoint)** in the server dialog, or delete it from the configuration.
 
 ## Rules the gateway enforces
 

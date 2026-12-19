@@ -6,7 +6,7 @@ The sidebar has five tabs: **Overview**, **Settings**, **Config**, **Logs**, and
 The page heading shows the tab title. On **Overview**, once the configuration has loaded, it shows **Start gateway** or **Stop gateway**; on **Updates**, it shows the update action button (**Check for Updates**, **Download Update**, **Downloading…**, or **Relaunch**, disabled on unsupported builds).
 **Overview** shows a gateway status pill next to **Servers** with **Gateway running** or **Gateway stopped** and the configured `<address>:<port>`.
 When the build supports updates and an update is available, downloading, ready, or needs attention, a colored status dot appears next to **Updates** in the sidebar.
-The sidebar footer names the network of the saved address and shows the installed app version.
+The sidebar footer card shows the network of the saved address, links to **Docs**, **GitHub**, **@zaherg**, and **Report a Bug**, and the installed app version.
 Drag the titlebar or empty sidebar area to move the window; macOS remembers its size and position automatically between launches.
 Release builds disable the WebKit right-click context menu.
 
@@ -14,18 +14,18 @@ Release builds disable the WebKit right-click context menu.
 
 Structured edits save immediately:
 
-- Switches, server toggles, **Generate secure token**, server creation or edits and server deletion save right away.
-- Text fields in **Settings** (**Interface / address**, **Port**, **Allowed client ranges**, **Global bearer token**) save when you leave the field or press `Return`.
+- Switches, server actions, **Generate secure token**, server creation or edits, and server deletion save right away.
+- Text fields in **Settings** (**Interface / address**, **Port**, **Allowed client ranges**, and **Global bearer token**) save when you leave the field or press `Return`.
 
-Draft mode applies only to **Authoritative configuration** in **Settings**.
-While you have unsaved raw edits there, **Start gateway**, copy buttons, server toggles and **Test connection** stay disabled until you save or reset them.
-When a configuration error occurs, or when the configuration file changes on disk while you have unsaved raw edits, a red blocker bar appears above the workspace with a button to open **Authoritative configuration** or **Reset**.
-When macOS login registration does not match the saved setting, **Retry login registration** appears under **Settings → General**.
+Draft mode applies only to **Config** (**Authoritative configuration**).
+While you have unsaved edits there, **Start gateway**, **Copy client configuration**, server **Start** and **Stop** buttons, and **Test connection** stay disabled until you save or reset your changes.
+When a configuration error occurs, or when the configuration file changes on disk while you have unsaved edits on **Config**, a red blocker bar appears above the workspace with a button to open **Authoritative configuration** or **Reset**.
+When macOS login registration does not match the saved setting, **Retry login registration** appears under **Settings → Preferences → General**.
 
 ## Keys in Keychain
 
 While the configuration file holds keys that can move to the macOS Keychain, **Overview** shows "You have keys stored in the configuration file." with **Review keys** and a close button.
-**Settings → Security** shows **Move keys to Keychain** for as long as such keys remain.
+**Settings → Network & Security → Security** shows **Move keys to Keychain** for as long as such keys remain.
 Both open the same two-step dialog; closing it changes nothing.
 Step 1 lists each eligible key by name with masked bullets (`••••••••`), never its value.
 A moved key shows **Stored in Keychain** instead of its value.
@@ -57,14 +57,14 @@ When the window is closed, the app posts native macOS notifications for backgrou
 
 ## Appearance
 
-Choose **System default**, **Light** or **Dark** from **Appearance** in **Settings → General**.
+Choose **System default**, **Light**, or **Dark** from **Appearance** in **Settings → Preferences → General**.
 The change applies right away to the window and is stored in `appearance.json`, next to `mcp.json`.
 If that file is unreadable or holds an unknown value, the app follows the macOS appearance.
 
 ## Language
 
-The app is available in English (United States), French (France), German (Germany) and Turkish (Turkey).
-Choose one from the **Language** dropdown in **Settings → General**.
+The app is available in English (United States), French (France), German (Germany), and Turkish (Turkey).
+Choose one from the **Language** dropdown in **Settings → Preferences → General**.
 The default, **System default**, follows the first language in your macOS preferred-language list that the app has.
 A regional variant without its own translation uses the same language, so Belgian French shows French (France) and Austrian German shows German.
 If none of your languages is available, the app shows English.
@@ -86,11 +86,11 @@ When you have unsaved edits in **Authoritative configuration**, macOS shows a na
 
 ## Starting automatically
 
-**Launch app at login** (in **Settings → General**) is off by default.
+**Launch app at login** (in **Settings → Preferences → General**) is off by default.
 When it is on, the app starts in the background, and you open the window from the menu-bar icon.
 Background launches stay hidden even when release notes are pending; those notes appear the next time you open the app in the foreground.
 If a configuration or operational error occurs during a background start, the app posts a native macOS notification instead of opening the window.
-**Settings → General** shows the registration macOS has in effect: "macOS login item: Enabled", "Disabled" or "Unsupported", along with **Retry login registration** when it does not match the saved setting.
+**Settings → Preferences → General** shows the registration macOS has in effect: "macOS login item: Enabled", "Disabled", or "Unsupported", along with **Retry login registration** when it does not match the saved setting.
 The setting above that line is a request; the status line is what macOS reports.
 
 **Start gateway when the app opens** begins listening automatically, independently of login startup.
@@ -109,7 +109,7 @@ The single-row toolbar provides:
 - An eraser **Clear logs** icon button (clearing the list does not fix the failure behind an entry).
 - A **`?`** info button that shows the sensitive-data warning and retention limits (500 entries, 4 MiB total, 32 KiB per entry, with oversized entries marked `truncated`).
 
-Entries display as single-line rows with timestamp, color-coded level pill, server name (or `App`), message and a per-row copy button.
+Entries show the timestamp, color-coded level pill, server name (or `App`), and a copy button on the top line, with the message below.
 The tab says when earlier entries were removed by retention limits.
 If reading the logs fails, the tab shows an error and retries every 2 seconds; the error clears after the next successful read.
 
@@ -133,7 +133,9 @@ The app offers a release only when its version is higher than the installed one.
 
 Check by hand using **Check for Updates** on the **Updates** tab, or from the menu bar and app menu.
 When a newer version is found, the **Updates** tab displays that version's release notes from the release manifest before you download, and the top-right button changes to **Download Update** with a progress bar while downloading.
-Once verified, the button changes to **Relaunch** and shows a restart warning; clicking **Restart to Update** in the menu-bar icon menu also restarts directly.
+Once verified, the button changes to **Relaunch** and shows a restart warning.
+Clicking **Restart to Update** in the menu-bar icon menu also restarts directly.
+Choose **View full changelog** at the bottom of the **Updates** tab to open `CHANGELOG.md` on GitHub.
 Before applying an update, the app verifies the v2 update manifest metadata when present, resolves the staged `.app` bundle inside Electrobun's staging directory, and checks that its code signature is valid and its Apple `TeamIdentifier` matches the installed app.
 Restarting stops the gateway and discards unsaved edits in **Config** after asking in a native confirmation dialog.
 If the handoff fails, the gateway stays stopped; quit and reopen the app to try again.

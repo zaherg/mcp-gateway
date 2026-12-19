@@ -22,7 +22,6 @@ Client formats change; if a step no longer matches, check the linked source.
 
 The key is in plain text, even when the app keeps it in the macOS Keychain.
 Keep the paste target private.
-The copy icon next to `/mcp/<name>` copies only the URL.
 
 ## Before you connect
 

@@ -65,7 +65,7 @@ Builds share intermediate files, so run only one build per checkout at a time.
 
 - `macos-arm64-MCPGateway.dmg`: the installer for manual installs.
 - `stable-macos-arm64-update.json`: the legacy update manifest.
-- `stable-macos-arm64-update-v2.json`: the manifest with the expanded archive's digest and size, which Electrobun 2.0.6 uses.
+- `stable-macos-arm64-update-v2.json`: the manifest with the expanded archive's digest and size, which Electrobun uses.
 - `stable-macos-arm64-MCPGateway.app.tar.zst`: the update payload.
 - `SHA256SUMS`: checksums of the published files above.
 
@@ -84,7 +84,7 @@ Passing the verifier does not prove that in-app updates work; rehearse them with
 
 ## Testing updates
 
-To rehearse an in-app update with signed, non-notarized test builds (`MCP Gateway Dev.app`, identifier `com.zaherg.mcpgateway.test`, default port `8766`, Keychain service `MCP Gateway APP Test`):
+To rehearse an in-app update with signed, non-notarized test builds (`MCP Gateway Dev.app`, identifier `dev.srvr.mcpgateway.test`, default port `8766`, Keychain service `MCP Gateway APP Test`):
 
 1. Build a signed test release pointing at an HTTPS (or loopback HTTP) feed without a trailing slash:
 
@@ -96,7 +96,7 @@ To rehearse an in-app update with signed, non-notarized test builds (`MCP Gatewa
 2. Verify signatures, manifests and embedded metadata for the test build:
 
    ```sh
-   bun scripts/verify-release.ts --identifier com.zaherg.mcpgateway.test --feed "$MCP_GATEWAY_TEST_FEED"
+   bun scripts/verify-release.ts --identifier dev.srvr.mcpgateway.test --feed "$MCP_GATEWAY_TEST_FEED"
    ```
 
 3. Optionally publish the update artifacts to an S3 `rclone` remote with `MCP_GATEWAY_TEST_FEED`, `MCP_GATEWAY_TEST_FEED_REMOTE` and `MCP_GATEWAY_TEST_FEED_S3_PATH` set:
