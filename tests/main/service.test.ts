@@ -1920,6 +1920,24 @@ describe('AppUpdater', () => {
     expect(fail.failures[0]?.kind).toBe('update');
     fail.updater.stop();
 
+    // Signal quit overriding applyUpdate mid-flight prevents stale update failure reporting.
+    const overridden = await createTestUpdater({
+      dir: ok.dir,
+      installedAppPath: restartInstalledApp,
+    });
+    await overridden.updater.start();
+    sdkState.statusHistory = [];
+    sdkState.applyUpdateImpl = async () => {
+      overridden.coordinator.handle(() => {}, true);
+      await flushMicrotasks();
+      throw new Error('handoff aborted');
+    };
+    const overriddenStatus = await overridden.updater.restart();
+    expect(overriddenStatus.phase).toBe('ready');
+    expect(overridden.failures).toEqual([]);
+    expect(overridden.updater.status().phase).not.toBe('error');
+    overridden.updater.stop();
+
     const { coordinator: quitCoordinator } = makeQuitCoordinator();
     quitCoordinator.armQuit();
     const { updater: blocked } = await createTestUpdater({

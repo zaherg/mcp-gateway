@@ -44,6 +44,7 @@ export class QuitCoordinator {
   }
 
   updateRestartFailed(message: string) {
+    if (this.intent === 'quit' || this.state.phase === 'ready') return;
     this.approved = false;
     this.intent = undefined;
     this.recordFailure(new Error(message), 'update', message);

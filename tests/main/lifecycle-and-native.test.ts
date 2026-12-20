@@ -452,6 +452,62 @@ describe('QuitCoordinator', () => {
     });
     expect(failures).toEqual([{ error: boom, kind: 'update' }]);
   });
+
+  test('updateRestartFailed does not overwrite ready signal quit or failed quit intent', async () => {
+    const failures: Array<{ error: unknown; kind: 'quit' | 'update' }> = [];
+    const coordinator = new QuitCoordinator(
+      async () => {},
+      () => {},
+      (error, kind) => failures.push({ error, kind }),
+    );
+
+    expect(await coordinator.beginUpdateRestart()).toBe(true);
+    coordinator.approveUpdateRestart();
+
+    let signalVeto = 0;
+    coordinator.handle(() => signalVeto++, true);
+    await flushMicrotasks();
+    expect(signalVeto).toBe(1);
+    expect(coordinator.status()).toEqual({ attempt: 2, phase: 'ready', error: null });
+
+    // Stale apply failure arriving after signal quit became ready is ignored.
+    coordinator.updateRestartFailed('Update handoff failed.');
+    expect(coordinator.status()).toEqual({ attempt: 2, phase: 'ready', error: null });
+    expect(failures).toEqual([]);
+
+    let followUpVeto = 0;
+    coordinator.handle(() => followUpVeto++, false);
+    expect(followUpVeto).toBe(0);
+
+    // If quitAgain threw while intent === 'quit', stale updateRestartFailed must not overwrite it.
+    const quitFailEvents: Array<{ error: unknown; kind: 'quit' | 'update' }> = [];
+    const quitFailCoordinator = new QuitCoordinator(
+      async () => {},
+      () => {
+        throw new Error('native quit failed');
+      },
+      (error, kind) => quitFailEvents.push({ error, kind }),
+    );
+    expect(await quitFailCoordinator.beginUpdateRestart()).toBe(true);
+    quitFailCoordinator.approveUpdateRestart();
+    quitFailCoordinator.handle(() => {}, true);
+    await flushMicrotasks();
+    expect(quitFailCoordinator.status()).toEqual({
+      attempt: 2,
+      phase: 'failed',
+      error: 'Quit cleanup failed. The app has not exited. Retry Quit.',
+    });
+    expect(quitFailEvents).toHaveLength(1);
+    expect(quitFailEvents[0]?.kind).toBe('quit');
+
+    quitFailCoordinator.updateRestartFailed('Update handoff failed.');
+    expect(quitFailCoordinator.status()).toEqual({
+      attempt: 2,
+      phase: 'failed',
+      error: 'Quit cleanup failed. The app has not exited. Retry Quit.',
+    });
+    expect(quitFailEvents).toHaveLength(1);
+  });
 });
 
 describe('InteractiveQuitGate', () => {

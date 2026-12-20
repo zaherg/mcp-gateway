@@ -514,13 +514,16 @@ export class AppUpdater implements UpdateRuntime {
     const mark = Updater.getStatusHistory().length;
     this.options.quit.approveUpdateRestart();
     let applyError: string | undefined;
+    let overriddenByQuit = false;
     try {
       await Updater.applyUpdate();
     } catch (error) {
       applyError = errorMessage(error);
     } finally {
+      overriddenByQuit = !this.options.quit.updateRestartActive();
       this.options.quit.clearUpdateRestart();
     }
+    if (overriddenByQuit) return this.options.quit.status();
     const entries = Updater.getStatusHistory().slice(mark);
     if (entries.some((entry) => entry.status === 'launching-new-version'))
       return this.options.quit.status();
