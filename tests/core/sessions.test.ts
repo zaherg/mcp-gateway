@@ -73,6 +73,18 @@ process.stdin.on('data', (chunk) => {
           method: 'notifications/progress',
           params: { progressToken, progress: 1, total: 2 },
         });
+      } else if (name === 'emit_progress_for') {
+        const progressToken = msg.params && msg.params.arguments && msg.params.arguments.progressToken;
+        write({
+          jsonrpc: '2.0',
+          method: 'notifications/progress',
+          params: { progressToken, progress: 2, total: 2 },
+        });
+        write({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: 'emitted' }] },
+        });
       } else if (name === 'progress_and_finish') {
         const progressToken = msg.params && msg.params._meta && msg.params._meta.progressToken;
         const delayMs = Number((msg.params && msg.params.arguments && msg.params.arguments.delayMs) || 30);
@@ -570,6 +582,136 @@ describe('src/core/sessions.ts — Step 2: duplicate ID guard, cancelled-call ov
       >;
       expect(receivedIds['42']).toBe(1);
     } finally {
+      slowAbort.abort();
+      await slowReader?.cancel().catch(() => {});
+      slowReader?.releaseLock();
+    }
+  });
+
+  test('duplicate request id rejection keeps original request in pending and progressOf', async () => {
+    const sent: Array<{ message: unknown; relatedRequestId?: string | number }> = [];
+    const origSend = StreamableHTTPServerTransport.prototype.send;
+    const sendSpy = spyOn(StreamableHTTPServerTransport.prototype, 'send').mockImplementation(
+      function (this: StreamableHTTPServerTransport, message, options) {
+        sent.push({ message, relatedRequestId: options?.relatedRequestId });
+        return origSend.call(this, message, options);
+      },
+    );
+
+    const harness = await createMountHarness({
+      server: {
+        command: process.execPath,
+        args: ['-e', STDIO_FIXTURE_SCRIPT],
+        legacyProtocol: true,
+      },
+      callLimit: 4,
+    });
+
+    const slowAbort = new AbortController();
+    let slowReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const initResponse = await postJson(harness.url, initializeBody(1));
+      expect(initResponse.status).toBe(200);
+      const sessionId = initResponse.headers.get('mcp-session-id') as string;
+      await parseResponseMessages(initResponse);
+
+      const sessionHeaders = {
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': PROTOCOL_VERSION,
+      };
+
+      const slowResponse = await postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id: 42,
+          method: 'tools/call',
+          params: {
+            name: 'slow',
+            arguments: {},
+            _meta: { progressToken: 'tok-42' },
+          },
+        },
+        sessionHeaders,
+        slowAbort.signal,
+      );
+      expect(slowResponse.status).toBe(200);
+      slowReader = slowResponse.body?.getReader();
+      await readUntilSseMessage(slowReader as ReadableStreamDefaultReader<Uint8Array>);
+
+      // Reject duplicate id: 42.
+      const dupResponse = await postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id: 42,
+          method: 'tools/call',
+          params: { name: 'slow', arguments: {} },
+        },
+        sessionHeaders,
+      );
+      expect(dupResponse.status).toBe(200);
+      expect(await parseResponseMessages(dupResponse)).toEqual([
+        {
+          jsonrpc: '2.0',
+          id: 42,
+          error: {
+            code: -32600,
+            message: 'A request with this id is already in flight in this session.',
+          },
+        },
+      ]);
+
+      // Subsequent progress notification for tok-42 must still route to relatedRequestId 42.
+      const progressTrigger = await postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id: 43,
+          method: 'tools/call',
+          params: { name: 'emit_progress_for', arguments: { progressToken: 'tok-42' } },
+        },
+        sessionHeaders,
+      );
+      expect(progressTrigger.status).toBe(200);
+      await parseResponseMessages(progressTrigger);
+
+      const secondProgress = sent.find(
+        (entry) =>
+          typeof entry.message === 'object' &&
+          entry.message !== null &&
+          (entry.message as { method?: string }).method === 'notifications/progress' &&
+          (entry.message as { params?: { progress?: number } }).params?.progress === 2,
+      );
+      expect(secondProgress?.relatedRequestId).toBe(42);
+
+      // Child crash must still send -32603 for original pending request id: 42.
+      const crashResponse = await postJson(
+        harness.url,
+        {
+          jsonrpc: '2.0',
+          id: 44,
+          method: 'tools/call',
+          params: { name: 'crash', arguments: {} },
+        },
+        sessionHeaders,
+      );
+      expect(crashResponse.status).toBe(200);
+      await parseResponseMessages(crashResponse);
+
+      await waitFor(
+        () =>
+          sent.some(
+            (entry) =>
+              typeof entry.message === 'object' &&
+              entry.message !== null &&
+              (entry.message as { id?: number }).id === 42 &&
+              (entry.message as { error?: { code?: number } }).error?.code === -32603,
+          ),
+        'crash error reply for original request id 42',
+      );
+    } finally {
+      sendSpy.mockRestore();
       slowAbort.abort();
       await slowReader?.cancel().catch(() => {});
       slowReader?.releaseLock();

@@ -380,11 +380,9 @@ class Session {
 
   private fromChild(msg: JSONRPCMessage, line: string, fromBackend = true) {
     if (this.logTraffic) this.logger.info('Child → StreamableHttp:', line);
-    if (!('method' in msg) && 'id' in msg && isRequestId(msg.id)) {
-      if (fromBackend) {
-        this.cancelled.delete(msg.id);
-        this.calls.settle(this.work, msg.id);
-      }
+    if (fromBackend && !('method' in msg) && 'id' in msg && isRequestId(msg.id)) {
+      this.cancelled.delete(msg.id);
+      this.calls.settle(this.work, msg.id);
       this.settle(msg.id);
     }
     const own =
