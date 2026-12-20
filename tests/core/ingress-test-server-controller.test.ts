@@ -2925,4 +2925,46 @@ describe('McpGatewayController extended edge cases', () => {
       netSpy.mockRestore();
     }
   });
+
+  test('external config edit followed immediately by stop() still reloads after the 20 ms debounce window', async () => {
+    const port = await reservePort();
+    const configPath = await createTempConfigPath();
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port, token: GLOBAL_TOKEN },
+        mcpServers: {
+          alpha: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const controller = await McpGatewayController.open(configPath, undefined, undefined, port);
+    activeControllers.push(controller);
+    const started = await controller.start();
+    const rev1 = started.revision;
+    expect(started.running).toBe(true);
+
+    // Write rev-2 and stop immediately within the 20 ms fs.watch debounce window.
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        gateway: { host: '127.0.0.1', port, token: GLOBAL_TOKEN },
+        mcpServers: {
+          alpha: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+          beta: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    await controller.stop();
+
+    await waitFor(
+      () => controller.snapshot().revision !== rev1,
+      'debounced watcher reload completing after stop()',
+    );
+    expect(controller.snapshot().running).toBe(false);
+    expect(controller.snapshot().servers.map((s) => s.name)).toContain('beta');
+  });
 });

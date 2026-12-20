@@ -66,6 +66,7 @@ export class McpGatewayController implements GatewayController {
   private closed = false;
   private closing = false;
   private validation = new AbortController();
+  private pendingStops = 0;
   private closePromise: Promise<void> | undefined;
   private interfaceRecovery: ReturnType<typeof setInterval> | undefined;
 
@@ -158,13 +159,12 @@ export class McpGatewayController implements GatewayController {
       };
       this.watcher = watch(directory, () => {
         if (this.closed || this.closing || !this.watchHealthy) return;
-        const signal = this.validationLifetime();
         clearTimeout(this.watchTimer);
         this.watchTimer = setTimeout(() => {
           this.watchTimer = undefined;
-          void this.cancellable(signal, async (activeSignal) => {
+          void this.serial(async () => {
             if (this.closed || this.closing || !this.watchHealthy || !(await verify())) return;
-            await this.refresh(activeSignal);
+            await this.refresh(this.validationLifetime());
           }).catch((e) => !isCancelled(e) && this.report(visible(e)));
         }, 20);
       });
@@ -400,12 +400,17 @@ export class McpGatewayController implements GatewayController {
   }
 
   stop() {
+    this.pendingStops++;
     this.validation.abort();
     this.cancelInterfaceRecovery();
     return this.serial(async () => {
-      this.ensureOpen();
-      await this.stopOwned();
-      return this.snapshot();
+      try {
+        this.ensureOpen();
+        await this.stopOwned();
+        return this.snapshot();
+      } finally {
+        this.pendingStops--;
+      }
     });
   }
 
@@ -478,7 +483,7 @@ export class McpGatewayController implements GatewayController {
     this.document = document;
     this.config = next;
     this.configError = this.watchHealthy ? null : visible(failure('ConfigIO', WATCH_UNAVAILABLE));
-    if (!running) return;
+    if (!running || this.pendingStops > 0) return;
     try {
       const ng = next.gateway;
       if (
