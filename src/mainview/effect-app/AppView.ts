@@ -487,7 +487,12 @@ const commitConfigEdit = (
     errorField?: 'error' | 'editorError';
   } = {},
 ) => {
-  const payload = buildCommitPayload($.model, nextConfig, opts.rename);
+  const payload = buildCommitPayload(
+    $.model,
+    nextConfig,
+    opts.rename,
+    translator($.model.locale)('toggle.saveFirst'),
+  );
   if (!payload) return $.model;
   if (!payload.ok) return $.evolve({ [opts.errorField ?? 'error']: payload.error });
   return saveConfigOp(
@@ -855,7 +860,11 @@ export const AppView = Html.component({
             });
       }),
     RequestedDeleteServer: ($, { name }) =>
-      editable($, () => runQuery($, RpcQuerySchema.ConfirmDeleteServer({ name }))),
+      editable($, (d) =>
+        d.dirty
+          ? $.evolve({ error: translator($.model.locale)('toggle.saveFirst') })
+          : runQuery($, RpcQuerySchema.ConfirmDeleteServer({ name })),
+      ),
     ChangedLanguage: ($, { preference }) =>
       launchUnlockedOp($, GatewayOpActionSchema.SetLanguage({ preference })),
     ChangedAppearance: ($, { preference }) => {

@@ -1769,4 +1769,36 @@ describe('AppView Story tests', () => {
     assert.strictEqual(story.model.doc?.revision, 'rev-2');
     assert.isFalse(story.model.doc?.dirty);
   });
+
+  it('blocks direct structured commits on valid dirty Raw Config drafts (V-02)', () => {
+    const story = startLoadedStory(makeSnapshot({ revision: 'rev-1' }));
+    const draftText = JSON.stringify({
+      gateway: { host: '127.0.0.1', port: 8787, token: 'a'.repeat(32) },
+      mcpServers: {
+        notes: { command: '/usr/bin/bear', args: ['mcp'] },
+        draftSrv: { command: '/usr/bin/draft', args: [] },
+      },
+    });
+    story.send(
+      AppMessage.ChangedDoc({
+        doc: { text: Redacted.make(draftText), revision: 'rev-1', dirty: true },
+      }),
+    );
+    story.resolve(SyncSideEffect, Component.noop);
+
+    // Settings toggle (V-02)
+    story.send(
+      AppMessage.CommittedGatewayMutation({
+        mutation: GatewayMutation.SetAutoStart({ value: true }),
+      }),
+    );
+    assert.strictEqual(story.model.error, t('toggle.saveFirst'));
+    assert.lengthOf(pendingByName(story, 'mcp-gateway/app/RunGatewayOperation'), 0);
+
+    // Delete server confirmation request
+    story.send(AppMessage.DismissedError());
+    story.send(AppMessage.RequestedDeleteServer({ name: 'notes' }));
+    assert.strictEqual(story.model.error, t('toggle.saveFirst'));
+    assert.lengthOf(pendingByName(story, 'mcp-gateway/app/RunRpcQuery'), 0);
+  });
 });

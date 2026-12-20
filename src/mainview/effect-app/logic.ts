@@ -151,11 +151,12 @@ export const buildCommitPayload = (
   model: AppModelValue,
   nextConfig: ConfigFile,
   rename?: Rename,
+  dirtyError = 'Save or discard the unsaved changes first.',
 ): CommitPayloadResult => {
   if (!model.doc) return null;
+  if (model.doc.dirty) return { ok: false, error: dirtyError };
   const gateway = model.snapshot?.gateway;
-  const useDoc = !model.doc.dirty || !gateway;
-  const baseText = Redacted.value(useDoc ? model.doc.text : gateway.configText);
+  const baseText = Redacted.value(model.doc.text);
   try {
     const nextText = editConfigDocument(
       baseText,
@@ -166,7 +167,7 @@ export const buildCommitPayload = (
     return {
       ok: true,
       text: Redacted.make(nextText),
-      expectedRevision: useDoc ? model.doc.revision : gateway.revision,
+      expectedRevision: model.doc.revision,
     };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };

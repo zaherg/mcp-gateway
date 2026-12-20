@@ -607,6 +607,18 @@ describe('effect-app logic', () => {
     if (missingRenameResult && !missingRenameResult.ok) {
       assert.isTrue(missingRenameResult.error.length > 0);
     }
+
+    // Custom dirtyError overrides the default message for gateway settings edits
+    const customDirtyResult = buildCommitPayload(
+      renameModel,
+      {
+        ...validDraftConfig,
+        gateway: { ...validDraftConfig.gateway, autoStart: true },
+      },
+      undefined,
+      'Custom dirty draft warning',
+    );
+    assert.deepStrictEqual(customDirtyResult, { ok: false, error: 'Custom dirty draft warning' });
   });
 
   it('keeps serverEditor commits on model.doc revision after external snapshot and resyncs via syncCleanDoc', () => {
