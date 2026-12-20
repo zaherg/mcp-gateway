@@ -11,6 +11,8 @@ import {
   createMount,
   type GatewayMount,
   MODERN_VERSION,
+  type ModernChild,
+  RetainedChildren,
 } from '@mcp-gateway/core/adapter';
 import { GatewayError } from '@mcp-gateway/core/errors';
 import {
@@ -2411,5 +2413,74 @@ process.stdin.on('data', (chunk) => {
     expect(lease2).toBeTruthy();
     lease1?.release();
     lease2?.release();
+  });
+
+  test('RetainedChildren hands off directly to queued take waiter past maxChildren, handles late abort after handoff, and scopes limit eviction wakes', async () => {
+    const logger = { info() {}, error() {}, debug() {}, warn() {} };
+    const makeFakeChild = () => {
+      let closes = 0;
+      const child: ModernChild = {
+        start: async () => {},
+        send: async () => {},
+        hold: () => {},
+        finish: async () => {},
+        close: async () => {
+          closes++;
+        },
+      };
+      return { child, getCloses: () => closes };
+    };
+
+    // 1. Direct handoff past maxChildren cap + concurrent retain before waiter microtask resumes.
+    const retained = new RetainedChildren({ idleMs: 60_000, limit: 4, maxChildren: 1, logger });
+    const c1 = makeFakeChild();
+    const c2 = makeFakeChild();
+    const c3 = makeFakeChild();
+    try {
+      const h1 = retained.retain('s1', c1.child);
+      const h2 = retained.retain('s2', c2.child);
+      const p1 = retained.take(h1);
+
+      const kept = await retained.release(c1.child);
+      // Concurrent retain pushes activeFlows to 3 before p1's microtask executes.
+      retained.retain('s3', c3.child);
+      expect(kept).toBe(true);
+      expect(c1.getCloses()).toBe(0);
+      expect(await p1).toEqual({ child: c1.child, state: 's1' });
+
+      // Releasing c1 with no remaining waiters now evicts it cleanly.
+      expect(await retained.release(c1.child)).toBe(false);
+      expect(c1.getCloses()).toBe(1);
+
+      // 2. Late abort after synchronous handoff re-releases instead of leaking busy state.
+      const ac = new AbortController();
+      const p2 = retained.take(h2, ac.signal);
+      const releaseC2 = retained.release(c2.child);
+      ac.abort();
+      expect(await p2).toBeUndefined();
+      await releaseC2;
+      // c2 is not stuck busy; over maxChildren(1) with c3 busy, releasing c2 evicts it.
+      expect(c2.getCloses()).toBe(1);
+
+      // 3. Handle-scoped limit eviction wakes only waiters targeting the evicted handle.
+      const scoped = new RetainedChildren({ idleMs: 60_000, limit: 2, maxChildren: 2, logger });
+      const cA = makeFakeChild();
+      try {
+        const hA = scoped.retain('sA', cA.child);
+        const hB = scoped.retain('sB', cA.child);
+        const wA = scoped.take(hA);
+        const wB = scoped.take(hB);
+        // Retaining hC evicts hA (oldest past limit 2) while leaving hB intact.
+        scoped.retain('sC', cA.child);
+        expect(await wA).toBeUndefined();
+        expect(cA.getCloses()).toBe(0);
+        expect(await scoped.release(cA.child)).toBe(true);
+        expect(await wB).toEqual({ child: cA.child, state: 'sB' });
+      } finally {
+        await scoped.close();
+      }
+    } finally {
+      await retained.close();
+    }
   });
 });

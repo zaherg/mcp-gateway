@@ -280,7 +280,7 @@ const admit = (req: GatewayRequest, res: ServerResponse, value: HeaderValue) => 
   return route;
 };
 
-interface ModernChild {
+export interface ModernChild {
   onmessage?: (message: JSONRPCMessage) => void;
   onerror?: (error: Error) => void;
   onclose?: () => void;
@@ -298,15 +298,20 @@ const detachChild = (child: ModernChild) => {
   child.onmessage = child.onerror = child.onclose = undefined;
 };
 
+interface FlowWaiter {
+  readonly handle: string;
+  readonly wake: (result: ReusedChild | undefined) => void;
+}
+
 interface RetainedFlow {
   child: ModernChild;
   handles: Set<string>;
-  waiters: Set<() => void>;
+  waiters: Set<FlowWaiter>;
   busy: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
-class RetainedChildren {
+export class RetainedChildren {
   private readonly entries = new Map<string, { flow: RetainedFlow; state: unknown }>();
   private readonly flows = new WeakMap<ModernChild, RetainedFlow>();
   private readonly activeFlows = new Set<RetainedFlow>();
@@ -322,11 +327,23 @@ class RetainedChildren {
     },
   ) {}
 
+  private claimFlow(handle: string, binding: { flow: RetainedFlow; state: unknown }): ReusedChild {
+    const { flow } = binding;
+    flow.busy = true;
+    clearTimeout(flow.timer);
+    detachChild(flow.child);
+    this.entries.delete(handle);
+    this.entries.set(handle, binding);
+    this.activeFlows.delete(flow);
+    this.activeFlows.add(flow);
+    return { child: flow.child, state: binding.state };
+  }
+
   private evictExcessChildren() {
     if (this.activeFlows.size <= this.options.maxChildren) return;
     for (const flow of [...this.activeFlows]) {
       if (this.activeFlows.size <= this.options.maxChildren) break;
-      if (flow.busy) continue;
+      if (flow.busy || flow.waiters.size > 0) continue;
       this.activeFlows.delete(flow);
       void this.discard(flow.child);
     }
@@ -350,7 +367,12 @@ class RetainedChildren {
       this.entries.delete(oldest);
       if (previous) {
         previous.flow.handles.delete(oldest);
-        for (const done of previous.flow.waiters) done();
+        for (const waiter of [...previous.flow.waiters]) {
+          if (waiter.handle === oldest) {
+            previous.flow.waiters.delete(waiter);
+            waiter.wake(undefined);
+          }
+        }
         if (!previous.flow.busy && previous.flow.handles.size === 0)
           void this.discard(previous.flow.child);
       }
@@ -360,30 +382,31 @@ class RetainedChildren {
   }
 
   async take(handle: string, signal?: AbortSignal) {
-    for (;;) {
-      const binding = this.entries.get(handle);
-      if (!binding || this.closed || signal?.aborted) return undefined;
-      const { flow } = binding;
-      if (!flow.busy) {
-        flow.busy = true;
-        clearTimeout(flow.timer);
-        detachChild(flow.child);
-        this.entries.delete(handle);
-        this.entries.set(handle, binding);
-        this.activeFlows.delete(flow);
-        this.activeFlows.add(flow);
-        return { child: flow.child, state: binding.state };
-      }
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          flow.waiters.delete(done);
-          signal?.removeEventListener('abort', done);
-          resolve();
-        };
-        flow.waiters.add(done);
-        signal?.addEventListener('abort', done, { once: true });
-      });
+    const binding = this.entries.get(handle);
+    if (!binding || this.closed || signal?.aborted) return undefined;
+    const { flow } = binding;
+    if (!flow.busy) return this.claimFlow(handle, binding);
+    const granted = await new Promise<ReusedChild | undefined>((resolve) => {
+      const onAbort = () => {
+        flow.waiters.delete(waiter);
+        resolve(undefined);
+      };
+      const waiter: FlowWaiter = {
+        handle,
+        wake: (result) => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(result);
+        },
+      };
+      flow.waiters.add(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    if (!granted) return undefined;
+    if (this.closed || signal?.aborted) {
+      await this.release(granted.child);
+      return undefined;
     }
+    return granted;
   }
 
   async release(child: ModernChild) {
@@ -392,12 +415,25 @@ class RetainedChildren {
       await this.discard(child);
       return false;
     }
+    while (flow.waiters.size > 0) {
+      const waiter = flow.waiters.values().next().value;
+      if (!waiter) break;
+      flow.waiters.delete(waiter);
+      const binding = this.entries.get(waiter.handle);
+      if (!binding || binding.flow !== flow) {
+        waiter.wake(undefined);
+        continue;
+      }
+      const granted = this.claimFlow(waiter.handle, binding);
+      waiter.wake(granted);
+      this.evictExcessChildren();
+      return true;
+    }
     flow.busy = false;
     clearTimeout(flow.timer);
     child.onmessage = () => {};
     child.onerror = child.onclose = () => void this.discard(child);
     flow.timer = setTimeout(() => void this.discard(child), this.options.idleMs);
-    for (const done of flow.waiters) done();
     this.evictExcessChildren();
     return this.flows.has(child);
   }
@@ -410,7 +446,10 @@ class RetainedChildren {
       flow.handles.clear();
       this.flows.delete(child);
       this.activeFlows.delete(flow);
-      for (const done of flow.waiters) done();
+      for (const waiter of [...flow.waiters]) {
+        flow.waiters.delete(waiter);
+        waiter.wake(undefined);
+      }
     }
     detachChild(child);
     const closing = child
