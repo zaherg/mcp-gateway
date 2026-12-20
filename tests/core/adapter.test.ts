@@ -889,6 +889,72 @@ describe('createMount stateless 2026-07-28 stdio bridging and header validation'
     await harness.waitForIdle();
     expect(harness.diagnostics).toEqual([]);
   });
+
+  test('decodes base64 mcp-protocol-version headers identically to plain headers when _meta is absent', async () => {
+    const harness = await createMountHarness({
+      server: stdioFixtureConfig({ legacyProtocol: false }),
+      trackCleanup,
+    });
+
+    const unsupportedError = {
+      code: -32600,
+      message: 'Only MCP protocol version 2026-07-28 is supported.',
+    };
+    const missingEnvelopeError = {
+      code: -32602,
+      message: 'Modern request requires _meta envelope',
+    };
+
+    // Legacy request: plain vs base64 '2025-11-25' both hit legacy rejection (-32600), not -32602.
+    for (const version of ['2025-11-25', encodeBase64Header('2025-11-25')]) {
+      const reqRes = await harness.post(
+        { jsonrpc: '2.0', id: 30, method: 'ping' },
+        { 'mcp-protocol-version': version },
+      );
+      expect(reqRes.status).toBe(400);
+      expect(await reqRes.json()).toEqual({
+        jsonrpc: '2.0',
+        id: 30,
+        error: unsupportedError,
+      });
+
+      // Legacy notification: plain vs base64 '2025-11-25' both hit legacy rejection (-32600).
+      const notifRes = await harness.post(
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { 'mcp-protocol-version': version },
+      );
+      expect(notifRes.status).toBe(400);
+      expect(await notifRes.json()).toEqual({
+        jsonrpc: '2.0',
+        id: null,
+        error: unsupportedError,
+      });
+    }
+
+    // Modern request without _meta: plain vs base64 MODERN_VERSION both reject with -32602.
+    for (const version of [MODERN_VERSION, encodeBase64Header(MODERN_VERSION)]) {
+      const reqRes = await harness.post(
+        { jsonrpc: '2.0', id: 31, method: 'ping' },
+        { 'mcp-protocol-version': version },
+      );
+      expect(reqRes.status).toBe(400);
+      expect(await reqRes.json()).toEqual({
+        jsonrpc: '2.0',
+        id: 31,
+        error: missingEnvelopeError,
+      });
+
+      // Modern notification without _meta: plain vs base64 MODERN_VERSION both return 202.
+      const notifRes = await harness.post(
+        { jsonrpc: '2.0', method: 'notifications/custom_ok' },
+        { 'mcp-protocol-version': version, 'mcp-method': 'notifications/custom_ok' },
+      );
+      expect(notifRes.status).toBe(202);
+    }
+
+    await harness.waitForIdle();
+    expect(harness.diagnostics).toEqual([]);
+  });
 });
 
 describe('createMount resource and call capacity enforcement', () => {

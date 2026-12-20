@@ -213,6 +213,7 @@ const classifyInbound = (req: GatewayRequest, value: HeaderValue): InboundRoute 
   if (!isReq && !isJSONRPCNotification(body))
     return rejectRoute(-32600, 'Bad Request: the request body is not a valid JSON-RPC message');
   const headerVersion = stripOws(value('mcp-protocol-version'));
+  const decodedVersion = decodedHeader(headerVersion);
   const headerMethod = stripOws(value('mcp-method'));
   const params = isRecord(body.params) ? body.params : undefined;
   const meta = params && isRecord(params._meta) ? params._meta : undefined;
@@ -234,7 +235,7 @@ const classifyInbound = (req: GatewayRequest, value: HeaderValue): InboundRoute 
         -32602,
         'Invalid _meta envelope for protocol revision 2026-07-28: io.modelcontextprotocol/protocolVersion: expected a protocol version string',
       );
-    if (headerVersion !== undefined && decodedHeader(headerVersion) !== claimed)
+    if (headerVersion !== undefined && decodedVersion !== claimed)
       return rejectRoute(
         HEADER_MISMATCH,
         'Request header mcp-protocol-version does not match the request body',
@@ -252,10 +253,10 @@ const classifyInbound = (req: GatewayRequest, value: HeaderValue): InboundRoute 
     }
     return { kind: 'modern', messageKind: 'request', message: body, revision: claimed };
   }
-  if (headerVersion !== undefined && headerVersion >= MODERN_VERSION)
+  if (decodedVersion !== undefined && decodedVersion >= MODERN_VERSION)
     return isReq
       ? rejectRoute(-32602, 'Modern request requires _meta envelope')
-      : checkNotif(headerVersion);
+      : checkNotif(decodedVersion);
   return { kind: 'legacy' };
 };
 
