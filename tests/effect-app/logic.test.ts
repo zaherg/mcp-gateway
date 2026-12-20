@@ -8,6 +8,7 @@ import {
   computeDerivedState,
   initialAppModel,
   planServerApply,
+  syncCleanDoc,
 } from '@mcp-gateway/mainview/effect-app/logic';
 import {
   AppModel,
@@ -606,6 +607,63 @@ describe('effect-app logic', () => {
     if (missingRenameResult && !missingRenameResult.ok) {
       assert.isTrue(missingRenameResult.error.length > 0);
     }
+  });
+
+  it('keeps serverEditor commits on model.doc revision after external snapshot and resyncs via syncCleanDoc', () => {
+    const rev1Config: ConfigFile = {
+      gateway: { host: '127.0.0.1', port: 8787, token: SECRET_SENTINEL },
+      mcpServers: { bear: { command: '/usr/bin/bear' } },
+    };
+    const rev2Config: ConfigFile = {
+      ...rev1Config,
+      mcpServers: {
+        ...rev1Config.mcpServers,
+        external: { command: '/usr/bin/external' },
+      },
+    };
+    const openedModel = {
+      ...applyIncomingSnapshot(
+        initialAppModel(),
+        makeSnapshot({ configText: JSON.stringify(rev1Config), revision: 'rev-1' }),
+      ),
+      activeModal: { kind: 'serverEditor' as const, editor: emptyEditor() },
+    };
+    const afterExternal = applyIncomingSnapshot(
+      openedModel,
+      makeSnapshot({ configText: JSON.stringify(rev2Config), revision: 'rev-2' }),
+    );
+    assert.strictEqual(afterExternal.snapshot?.gateway.revision, 'rev-2');
+    assert.strictEqual(afterExternal.doc?.revision, 'rev-1');
+
+    const derived = computeDerivedState(afterExternal);
+    assert.isNotNull(derived.config);
+    if (!derived.config) return;
+    const plan = planServerApply(
+      { ...emptyEditor(), name: 'local', command: '/usr/bin/local' },
+      derived.config,
+      t,
+    );
+    assert.isTrue(plan.ok);
+    if (!plan.ok) return;
+    const payload = buildCommitPayload(afterExternal, plan.nextConfig, plan.rename);
+    assert.isNotNull(payload);
+    assert.isTrue(payload?.ok);
+    if (payload?.ok) {
+      assert.strictEqual(payload.expectedRevision, 'rev-1');
+      const parsed = JSON.parse(Redacted.value(payload.text)) as ConfigFile;
+      assert.deepStrictEqual(Object.keys(parsed.mcpServers).sort(), ['bear', 'local']);
+    }
+
+    // While serverEditor is open or model is busy, syncCleanDoc leaves doc untouched
+    assert.strictEqual(syncCleanDoc(afterExternal).doc?.revision, 'rev-1');
+    assert.strictEqual(
+      syncCleanDoc({ ...afterExternal, activeModal: null, busy: true }).doc?.revision,
+      'rev-1',
+    );
+    // Once modal closes and model is idle/clean, syncCleanDoc refreshes doc to rev-2
+    const resynced = syncCleanDoc({ ...afterExternal, activeModal: null });
+    assert.strictEqual(resynced.doc?.revision, 'rev-2');
+    assert.isFalse(resynced.doc?.dirty);
   });
 
   it('allows buildCommitPayload to repair KeyUnavailable when on-disk JSON is syntactically valid', () => {

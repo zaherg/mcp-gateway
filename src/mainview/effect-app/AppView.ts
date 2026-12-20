@@ -16,6 +16,7 @@ import {
   computeDerivedState,
   initialAppModel,
   planServerApply,
+  syncCleanDoc,
 } from '@mcp-gateway/mainview/effect-app/logic';
 import {
   AppearancePreferenceSchema,
@@ -472,7 +473,7 @@ const saveConfigOp = (
 ) =>
   launchOp(
     $,
-    $.model,
+    closeEditorOnSuccess ? { ...$.model, editorError: null } : $.model,
     GatewayOpActionSchema.SaveConfig({ text, expectedRevision, closeEditorOnSuccess }),
     { saved: true, draft: true, submittedText },
   );
@@ -543,6 +544,9 @@ const openEditorModal = (
   tab: Tab = $.model.tab,
 ) =>
   switchTab($, tab, {
+    ...(!$.model.busy && !$.model.doc?.dirty && $.model.snapshot
+      ? { doc: cleanDocFromSnapshot($.model.snapshot) }
+      : {}),
     serverEditorOpenSeq: $.model.serverEditorOpenSeq + 1,
     editorError: null,
     activeModal: { kind: 'serverEditor', editor },
@@ -648,25 +652,34 @@ export const AppView = Html.component({
               ? t('operations.saveFailed', { error: msg.error.message })
               : msg.error.message
             : t('operations.nativeFailed');
-        return commit($, {
-          ...$.model,
-          busy: false,
-          generation: $.model.generation + 1,
-          error,
-          keyMigrationStatus: msg.keyMigrationOp ? 'failed' : $.model.keyMigrationStatus,
-        });
+        const inServerEditor =
+          msg.closeEditorOnSuccess && $.model.activeModal?.kind === 'serverEditor';
+        return commit(
+          $,
+          syncCleanDoc({
+            ...$.model,
+            busy: false,
+            generation: $.model.generation + 1,
+            ...(inServerEditor ? { editorError: error } : { error }),
+            keyMigrationStatus: msg.keyMigrationOp ? 'failed' : $.model.keyMigrationStatus,
+          }),
+        );
       }
       const next = msg.snapshot ? applyOperationSuccess($.model, msg.snapshot, msg) : $.model;
-      return commit($, {
-        ...next,
-        busy: false,
-        generation: next.generation + 1,
-        activeModal:
-          msg.closeEditorOnSuccess && next.activeModal?.kind === 'serverEditor'
-            ? null
-            : next.activeModal,
-        keyMigrationStatus: msg.keyMigrationOp ? 'done' : next.keyMigrationStatus,
-      });
+      const activeModal =
+        msg.closeEditorOnSuccess && next.activeModal?.kind === 'serverEditor'
+          ? null
+          : next.activeModal;
+      return commit(
+        $,
+        syncCleanDoc({
+          ...next,
+          busy: false,
+          generation: next.generation + 1,
+          activeModal,
+          keyMigrationStatus: msg.keyMigrationOp ? 'done' : next.keyMigrationStatus,
+        }),
+      );
     },
     UpdateOpFinished: ($, { update, error, checked }) => {
       const becameUpToDate =
@@ -776,9 +789,26 @@ export const AppView = Html.component({
             })
           : $.evolve({ editorError: plan.error });
       }),
-    ClosedModal: ($) => commit($, { ...$.model, activeModal: null, keyMigrationStatus: 'idle' }),
+    ClosedModal: ($) =>
+      commit(
+        $,
+        syncCleanDoc({
+          ...$.model,
+          activeModal: null,
+          editorError: null,
+          keyMigrationStatus: 'idle',
+        }),
+      ),
     OpenedKeyMigration: ($) =>
-      commit($, { ...$.model, keyMigrationStatus: 'idle', activeModal: { kind: 'keyMigration' } }),
+      commit(
+        $,
+        syncCleanDoc({
+          ...$.model,
+          editorError: null,
+          keyMigrationStatus: 'idle',
+          activeModal: { kind: 'keyMigration' },
+        }),
+      ),
     SubmittedKeyMigration: ($, { slots }) =>
       cleanDocOp(
         $,
@@ -791,7 +821,11 @@ export const AppView = Html.component({
         { keyMigrationStatus: 'moving' },
       ),
     KeptKeysInFile: ($) => {
-      const closed = { ...$.model, activeModal: null, keyMigrationStatus: 'idle' as const };
+      const closed = syncCleanDoc({
+        ...$.model,
+        activeModal: null,
+        keyMigrationStatus: 'idle' as const,
+      });
       return $.model.busy || derivedOf($).configurationLocked
         ? commit($, closed)
         : launchOp($, closed, GatewayOpActionSchema.DismissKeyReminder());

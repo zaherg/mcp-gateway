@@ -1700,4 +1700,73 @@ describe('AppView Story tests', () => {
     assert.strictEqual(story.model.dismissedOpErrorId, 'op-config-1');
     assert.isNull(computeDerivedState(story.model).operationalError);
   });
+
+  it('sends expectedRevision from model.doc on external snapshot race, routes StaleRevision into editorError, and resyncs on ClosedModal (V-01)', () => {
+    const rev1Text = JSON.stringify({
+      gateway: { host: '127.0.0.1', port: 8787, token: 'a'.repeat(32) },
+      mcpServers: { bear: { command: '/usr/bin/bear', args: ['mcp'] } },
+    });
+    const rev2Text = JSON.stringify({
+      gateway: { host: '127.0.0.1', port: 8787, token: 'a'.repeat(32) },
+      mcpServers: {
+        bear: { command: '/usr/bin/bear', args: ['mcp'] },
+        external: { command: '/usr/bin/external', args: [] },
+      },
+    });
+    const story = startLoadedStory(makeSnapshot({ configText: rev1Text, revision: 'rev-1' }));
+
+    story.send(AppMessage.OpenedServerEditor({ name: null, bearPreset: false }));
+    assert.strictEqual(story.model.activeModal?.kind, 'serverEditor');
+
+    story.send(
+      AppMessage.SnapshotReceived({
+        snapshot: makeSnapshot({ configText: rev2Text, revision: 'rev-2' }),
+      }),
+    );
+    assert.strictEqual(story.model.snapshot?.gateway.revision, 'rev-2');
+    assert.strictEqual(story.model.doc?.revision, 'rev-1');
+
+    story.send(
+      AppMessage.ChangedServerEditor({
+        editor: { ...emptyEditor(), name: 'local', command: '/usr/bin/local' },
+      }),
+    );
+    story.send(AppMessage.SubmittedServerEditor());
+    assert.isTrue(story.model.busy);
+
+    const saveOp = pendingByName(story, 'mcp-gateway/app/RunGatewayOperation')[0];
+    assert.isDefined(saveOp);
+    const saveAction = saveOp.args.action as {
+      _tag: string;
+      expectedRevision: string;
+      closeEditorOnSuccess: boolean;
+    };
+    assert.strictEqual(saveAction._tag, 'SaveConfig');
+    assert.strictEqual(saveAction.expectedRevision, 'rev-1');
+    assert.isTrue(saveAction.closeEditorOnSuccess);
+
+    story.resolve(
+      RunGatewayOperation,
+      AppMessage.GatewayOpFinished({
+        saved: true,
+        draft: true,
+        startedEditSeq: story.model.editSequence,
+        submittedText: story.model.doc?.text ?? null,
+        snapshot: null,
+        closeEditorOnSuccess: true,
+        keyMigrationOp: false,
+        error: { kind: 'rpc', message: 'StaleRevision: config changed on disk' },
+      }),
+    );
+    assert.isFalse(story.model.busy);
+    assert.strictEqual(story.model.activeModal?.kind, 'serverEditor');
+    assert.isNull(story.model.error);
+    assert.include(story.model.editorError ?? '', 'StaleRevision');
+
+    story.send(AppMessage.ClosedModal());
+    assert.isNull(story.model.activeModal);
+    assert.isNull(story.model.editorError);
+    assert.strictEqual(story.model.doc?.revision, 'rev-2');
+    assert.isFalse(story.model.doc?.dirty);
+  });
 });

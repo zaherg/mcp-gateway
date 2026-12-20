@@ -45,6 +45,14 @@ export const cleanDocFromSnapshot = (snapshot: AppSnapshotRedacted): DocumentRed
   dirty: false,
 });
 
+export const syncCleanDoc = (model: AppModelValue): AppModelValue =>
+  !model.busy &&
+  !model.doc?.dirty &&
+  model.snapshot !== null &&
+  model.activeModal?.kind !== 'serverEditor'
+    ? { ...model, doc: cleanDocFromSnapshot(model.snapshot) }
+    : model;
+
 export const applyIncomingSnapshot = (
   model: AppModelValue,
   nextSnapshot: AppSnapshotRedacted,
@@ -146,7 +154,8 @@ export const buildCommitPayload = (
 ): CommitPayloadResult => {
   if (!model.doc) return null;
   const gateway = model.snapshot?.gateway;
-  const baseText = Redacted.value(gateway ? gateway.configText : model.doc.text);
+  const useDoc = !model.doc.dirty || !gateway;
+  const baseText = Redacted.value(useDoc ? model.doc.text : gateway.configText);
   try {
     const nextText = editConfigDocument(
       baseText,
@@ -157,7 +166,7 @@ export const buildCommitPayload = (
     return {
       ok: true,
       text: Redacted.make(nextText),
-      expectedRevision: gateway?.revision ?? model.doc.revision,
+      expectedRevision: useDoc ? model.doc.revision : gateway.revision,
     };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
