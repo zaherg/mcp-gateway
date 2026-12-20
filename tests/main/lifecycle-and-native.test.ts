@@ -788,6 +788,47 @@ describe('InteractiveQuitGate', () => {
     expect(quitCalls).toBe(1);
     expect(lifecycle.status().phase).toBe('pending');
   });
+
+  test('does not call quit() when approveUpdateRestart() completes while discard prompt or unsaved check is open', async () => {
+    // Case 1: Discard confirmation dialog is open when update restart is approved.
+    const confirmDeferred = deferred<boolean>();
+    let quitCalls = 0;
+    const { lifecycle, gate } = makeQuitGate({
+      hasUnsavedRawConfig: () => Promise.resolve(true),
+      confirmDiscardQuit: () => confirmDeferred.promise,
+      quit: () => {
+        quitCalls++;
+      },
+    });
+
+    gate.handle(() => {});
+    await flushMicrotasks();
+
+    expect(await lifecycle.beginUpdateRestart()).toBe(true);
+    lifecycle.approveUpdateRestart();
+
+    confirmDeferred.resolve(true);
+    await flushMicrotasks();
+    expect(quitCalls).toBe(0);
+
+    // Case 2: Unsaved check resolves false after update restart is approved.
+    const unsavedDeferred = deferred<boolean>();
+    let quitCalls2 = 0;
+    const { lifecycle: lifecycle2, gate: gate2 } = makeQuitGate({
+      hasUnsavedRawConfig: () => unsavedDeferred.promise,
+      quit: () => {
+        quitCalls2++;
+      },
+    });
+
+    gate2.handle(() => {});
+    expect(await lifecycle2.beginUpdateRestart()).toBe(true);
+    lifecycle2.approveUpdateRestart();
+
+    unsavedDeferred.resolve(false);
+    await flushMicrotasks();
+    expect(quitCalls2).toBe(0);
+  });
 });
 
 describe('native helpers & FFI bindings', () => {

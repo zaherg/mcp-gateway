@@ -136,8 +136,7 @@ export class InteractiveQuitGate {
     this.pending = Promise.resolve()
       .then(async () => {
         if (!(await unsavedCheck.catch(() => false)) || (await this.confirmDiscardQuit())) {
-          this.lifecycle.armQuit();
-          this.quit();
+          if (this.lifecycle.armQuit()) this.quit();
         }
       })
       .finally(() => {
