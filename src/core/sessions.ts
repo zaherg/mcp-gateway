@@ -147,6 +147,7 @@ class SessionLivenessProbe {
   private nextId = 0;
   private timer?: ReturnType<typeof setTimeout>;
   private active = false;
+  private streams = 0;
   private closed = false;
   private revision = 0;
   private missed = 0;
@@ -161,24 +162,34 @@ class SessionLivenessProbe {
     private readonly logger: GatewayLogger,
   ) {}
 
-  start() {
-    if (this.active || this.closed) return false;
-    this.active = true;
-    this.missed = 0;
-    this.firstProbe = true;
-    this.lastActivity = Date.now();
-    if (!this.activeRequests) this.schedule();
-    return true;
+  attachStream() {
+    if (this.closed) return () => {};
+    let released = false;
+    this.streams++;
+    if (this.streams === 1) {
+      this.active = true;
+      this.missed = 0;
+      this.firstProbe = true;
+      this.lastActivity = Date.now();
+      if (!this.activeRequests) this.schedule();
+    }
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.streams > 0) this.streams--;
+      if (this.streams === 0) this.deactivate();
+    };
   }
 
-  stop() {
+  private deactivate() {
     this.active = false;
     this.resetTimer();
   }
 
   close() {
     this.closed = true;
-    this.stop();
+    this.streams = 0;
+    this.deactivate();
   }
 
   private resetTimer() {
@@ -252,11 +263,11 @@ class SessionLivenessProbe {
       this.logger.info(
         'Client has not answered liveness pings; preserving session for compatibility',
       );
-      return this.stop();
+      return this.deactivate();
     }
     if (Date.now() - this.lastActivity < SESSION_IDLE_MS) return this.schedule();
     this.logger.info('Closing session after two unanswered liveness pings');
-    this.stop();
+    this.deactivate();
     this.stale();
   }
 }
@@ -556,11 +567,8 @@ export const createSessions = (options: {
       const session = sessions.get(sessionId);
       if (!session) return writeText(res, 404, 'Session not found');
       session.inc();
-      if (req.method === 'GET' && session.probe.start()) {
-        const stop = () => session.probe.stop();
-        res.once('finish', stop).once('close', stop);
-      }
-      session.watch(res);
+      const onDone = req.method === 'GET' ? session.probe.attachStream() : undefined;
+      session.watch(res, onDone);
       await session.transport.handleRequest(req, res);
     },
   };

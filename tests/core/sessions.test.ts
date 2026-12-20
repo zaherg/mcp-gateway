@@ -2123,4 +2123,108 @@ describe('src/core/sessions.ts — Step 3: helpers, liveness probe, routing, and
         .entries.some((e) => e.text.includes('Child process failure:')),
     ).toBe(true);
   });
+
+  test('SessionLivenessProbe keeps probing while a second GET SSE stream stays open after the first closes', async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const scaled = ms === 5_000 ? 20 : ms === 30_000 ? 25 : ms === 60_000 ? 40 : ms;
+      return realSetTimeout(fn, scaled, ...args);
+    }) as typeof setTimeout);
+
+    const pings: string[] = [];
+    const origSend = StreamableHTTPServerTransport.prototype.send;
+    const sendSpy = spyOn(StreamableHTTPServerTransport.prototype, 'send').mockImplementation(
+      function (this: StreamableHTTPServerTransport, message, options) {
+        if (
+          'method' in message &&
+          message.method === 'ping' &&
+          'id' in message &&
+          typeof message.id === 'string' &&
+          message.id.startsWith('mcp-gateway-ping:')
+        ) {
+          pings.push(message.id);
+          return Promise.resolve();
+        }
+        return origSend.call(this, message, options);
+      },
+    );
+
+    const origHandleRequest = StreamableHTTPServerTransport.prototype.handleRequest;
+    const heldGets: ServerResponse[] = [];
+    const handleSpy = spyOn(
+      StreamableHTTPServerTransport.prototype,
+      'handleRequest',
+    ).mockImplementation(async function (this: StreamableHTTPServerTransport, req, res, body) {
+      if (req.method === 'GET') {
+        heldGets.push(res);
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.flushHeaders();
+        return;
+      }
+      return origHandleRequest.call(this, req, res, body);
+    });
+
+    const get1Abort = new AbortController();
+    const get2Abort = new AbortController();
+    try {
+      const harness = await createMountHarness({
+        server: {
+          command: process.execPath,
+          args: ['-e', STDIO_FIXTURE_SCRIPT],
+          legacyProtocol: true,
+        },
+      });
+
+      const initResponse = await postJson(harness.url, initializeBody(1));
+      expect(initResponse.status).toBe(200);
+      const sessionId = initResponse.headers.get('mcp-session-id') as string;
+      expect(sessionId).toBeTruthy();
+      await parseResponseMessages(initResponse);
+
+      const getHeaders = {
+        accept: 'text/event-stream',
+        'mcp-session-id': sessionId,
+        'mcp-protocol-version': PROTOCOL_VERSION,
+      };
+      const [get1Res, get2Res] = await Promise.all([
+        fetch(harness.url, { method: 'GET', signal: get1Abort.signal, headers: getHeaders }),
+        fetch(harness.url, { method: 'GET', signal: get2Abort.signal, headers: getHeaders }),
+      ]);
+      expect(get1Res.status).toBe(200);
+      expect(get2Res.status).toBe(200);
+      expect(heldGets).toHaveLength(2);
+
+      // Wait for at least one ping while both are open, then close GET #1 while GET #2 stays open.
+      await waitFor(() => pings.length >= 1, 'initial liveness ping with both GET streams open');
+      heldGets[0]?.end();
+      get1Abort.abort();
+
+      // After GET #1 closes, GET #2 is still open so liveness pings must continue.
+      const countAfterGet1Closed = pings.length;
+      await waitFor(
+        () => pings.length > countAfterGet1Closed,
+        'continued liveness ping while GET #2 stays open',
+      );
+
+      // Close GET #2; refcount drops to 0 and no further liveness pings are emitted.
+      heldGets[1]?.end();
+      get2Abort.abort();
+      const countAfterGet2Closed = pings.length;
+      await Bun.sleep(100);
+      expect(pings.length).toBe(countAfterGet2Closed);
+    } finally {
+      get1Abort.abort();
+      get2Abort.abort();
+      for (const res of heldGets) {
+        if (!res.writableEnded) res.end();
+      }
+      handleSpy.mockRestore();
+      sendSpy.mockRestore();
+      timeoutSpy.mockRestore();
+    }
+  });
 });
