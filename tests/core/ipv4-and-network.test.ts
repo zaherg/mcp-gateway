@@ -385,5 +385,17 @@ describe('src/core/network', () => {
     expect(validateOriginHeader('null', '127.0.0.1', 8787)).toBe(false);
     expect(validateOriginHeader('https://127.0.0.1:8787', '127.0.0.1', 8787)).toBe(false);
     expect(validateOriginHeader('http://127.0.0.1:8788', '127.0.0.1', 8787)).toBe(false);
+
+    // IPv6 listeners require RFC 3986 brackets and compare hex digits case-insensitively.
+    expect(validateOriginHeader('http://[::1]:8787', '::1', 8787)).toBe(true);
+    expect(validateOriginHeader('http://[::1]:8787', '[::1]', 8787)).toBe(true);
+    expect(validateOriginHeader('http://[::1]', '::1', 80)).toBe(true);
+    expect(validateOriginHeader('http://[FE80::AB]:8787', 'fe80::ab', 8787)).toBe(true);
+
+    expect(validateOriginHeader('http://::1:8787', '::1', 8787)).toBe(false);
+    expect(validateOriginHeader('http://::1', '::1', 80)).toBe(false);
+    expect(validateOriginHeader('http://[::1]:80', '::1', 80)).toBe(false);
+    expect(validateOriginHeader('HTTP://[::1]:8787', '::1', 8787)).toBe(false);
+    expect(validateOriginHeader('https://[::1]:8787', '::1', 8787)).toBe(false);
   });
 });

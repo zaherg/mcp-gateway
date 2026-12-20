@@ -70,14 +70,16 @@ export const peerAllowed = (
   );
 };
 
+const authorityHost = (listenHost: string) =>
+  listenHost.includes(':') && !listenHost.startsWith('[') ? `[${listenHost}]` : listenHost;
+
 export const validateHostHeader = (
   hostHeader: string | undefined,
   listenHost: string,
   listenPort: number,
 ) => {
   if (!hostHeader) return false;
-  const bracketed =
-    listenHost.includes(':') && !listenHost.startsWith('[') ? `[${listenHost}]` : listenHost;
+  const bracketed = authorityHost(listenHost);
   const withPort = `${bracketed}:${listenPort}`;
   if (bracketed.startsWith('[')) {
     const lower = hostHeader.toLowerCase();
@@ -92,7 +94,13 @@ export const validateOriginHeader = (
   originHeader: string | undefined,
   listenHost: string,
   listenPort: number,
-) =>
-  originHeader === undefined ||
-  originHeader ===
-    (listenPort === 80 ? `http://${listenHost}` : `http://${listenHost}:${listenPort}`);
+) => {
+  if (originHeader === undefined) return true;
+  if (!originHeader.startsWith('http://')) return false;
+  const bracketed = authorityHost(listenHost);
+  const hostPart = originHeader.slice('http://'.length);
+  const expectedHost = listenPort === 80 ? bracketed : `${bracketed}:${listenPort}`;
+  return bracketed.startsWith('[')
+    ? hostPart.toLowerCase() === expectedHost.toLowerCase()
+    : hostPart === expectedHost;
+};
