@@ -605,7 +605,7 @@ describe('effect-app logic', () => {
     assert.isNotNull(missingRenameResult);
     assert.isFalse(missingRenameResult?.ok);
     if (missingRenameResult && !missingRenameResult.ok) {
-      assert.isTrue(missingRenameResult.error.length > 0);
+      assert.strictEqual(missingRenameResult.error, 'Save or discard the unsaved changes first.');
     }
 
     // Custom dirtyError overrides the default message for gateway settings edits

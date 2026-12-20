@@ -240,10 +240,15 @@ export const OverviewView = Html.component({
     DismissedKeyReminder: ($) => $.emit(OverviewEvent.DismissedKeyReminder()),
     ClickedReviewKeys: ($) => emitUnlocked($, OverviewEvent.RequestedOpenKeyMigration()),
     ClickedAddServer: ($) =>
-      emitUnlocked($, OverviewEvent.RequestedOpenServerEditor({ name: null }), !$.props.hasConfig),
+      emitUnlocked(
+        $,
+        OverviewEvent.RequestedOpenServerEditor({ name: null }),
+        !$.props.hasConfig || $.props.dirty,
+      ),
     ClickedEditServer: ($, { name }) =>
-      emitUnlocked($, OverviewEvent.RequestedOpenServerEditor({ name })),
-    ClickedBearPreset: ($) => emitUnlocked($, OverviewEvent.RequestedOpenBearPreset()),
+      emitUnlocked($, OverviewEvent.RequestedOpenServerEditor({ name }), $.props.dirty),
+    ClickedBearPreset: ($) =>
+      emitUnlocked($, OverviewEvent.RequestedOpenBearPreset(), $.props.dirty),
     ToggledServer: ($, { name, enabled }) =>
       emitUnlocked(
         $,
@@ -251,7 +256,7 @@ export const OverviewView = Html.component({
         !$.props.running || $.props.dirty || $.props.hasConfigError,
       ),
     ClickedDeleteServer: ($, { name }) =>
-      emitUnlocked($, OverviewEvent.RequestedDeleteServer({ name })),
+      emitUnlocked($, OverviewEvent.RequestedDeleteServer({ name }), $.props.dirty),
     ClickedCopyClientConfig: ($, { name }) =>
       $.props.dirty ? $.model : $.run(CopyClientConfig.make({ name })),
     CopyClientConfigCompleted: ($, { name, copied, errorKind, errorMessage }) =>
@@ -295,6 +300,7 @@ export const OverviewView = Html.component({
     const props = h.props;
     const t = translator(props.locale);
     const locked = props.configurationLocked;
+    const dirtyReason = !locked && props.dirty ? t('toggle.saveFirst') : undefined;
     const serverCount = props.servers.length;
     const testing = model.test?.state === 'testing';
     const testingServerName = testing ? (model.test?.name ?? null) : null;
@@ -441,7 +447,11 @@ export const OverviewView = Html.component({
                   clientCopied ? 'check' : 'copy',
                   OverviewMessage.ClickedCopyClientConfig({ name: server.name }),
                   {
-                    title: clientCopied ? 'Copied' : t('overview.copyClientConfig'),
+                    title: clientCopied
+                      ? 'Copied'
+                      : !locked && server.hasLive && props.dirty
+                        ? t('toggle.saveFirst')
+                        : t('overview.copyClientConfig'),
                     disabled: !server.hasLive || props.dirty,
                   },
                 ),
@@ -449,13 +459,19 @@ export const OverviewView = Html.component({
                   t('common.editServer'),
                   'pencil',
                   OverviewMessage.ClickedEditServer({ name: server.name }),
-                  { disabled: locked },
+                  {
+                    title: dirtyReason ?? t('common.editServer'),
+                    disabled: locked || props.dirty,
+                  },
                 ),
                 iconAction(
                   t('overview.delete', { name: server.name }),
                   'trash',
                   OverviewMessage.ClickedDeleteServer({ name: server.name }),
-                  { disabled: locked },
+                  {
+                    title: dirtyReason ?? t('overview.delete', { name: server.name }),
+                    disabled: locked || props.dirty,
+                  },
                 ),
               ),
             ),
@@ -516,7 +532,11 @@ export const OverviewView = Html.component({
               ),
           ),
           button(h, 'secondary', 'lg')
-            .disabled(locked || !props.hasConfig)
+            .attr(
+              'title',
+              !locked && props.hasConfig && props.dirty ? t('toggle.saveFirst') : undefined,
+            )
+            .disabled(locked || !props.hasConfig || props.dirty)
             .on('click', OverviewMessage.ClickedAddServer())
             .children(icon(h, 'plus', 'size-3.5'), t('overview.addServer')),
         ),
@@ -534,7 +554,8 @@ export const OverviewView = Html.component({
               .class('text-[13px] leading-[1.6] text-mac-label-secondary')
               .children(t('overview.emptyLine1'), h.br, t('overview.emptyLine2')),
             button(h, 'secondary', 'xl')
-              .disabled(locked)
+              .attr('title', dirtyReason)
+              .disabled(locked || props.dirty)
               .on('click', OverviewMessage.ClickedBearPreset())
               .children(t('overview.bearPreset')),
             h.small.class('text-[11px] text-mac-label-secondary').children(t('overview.bearNote')),

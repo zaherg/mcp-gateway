@@ -1770,7 +1770,7 @@ describe('AppView Story tests', () => {
     assert.isFalse(story.model.doc?.dirty);
   });
 
-  it('blocks direct structured commits on valid dirty Raw Config drafts (V-02)', () => {
+  it('blocks direct structured commits and rename errors on valid dirty Raw Config drafts (V-02 and V-03)', () => {
     const story = startLoadedStory(makeSnapshot({ revision: 'rev-1' }));
     const draftText = JSON.stringify({
       gateway: { host: '127.0.0.1', port: 8787, token: 'a'.repeat(32) },
@@ -1800,5 +1800,29 @@ describe('AppView Story tests', () => {
     story.send(AppMessage.RequestedDeleteServer({ name: 'notes' }));
     assert.strictEqual(story.model.error, t('toggle.saveFirst'));
     assert.lengthOf(pendingByName(story, 'mcp-gateway/app/RunRpcQuery'), 0);
+
+    // Menu server:add while dirty
+    const currentModal = () => story.model.activeModal;
+    story.send(AppMessage.DismissedError());
+    story.send(AppMessage.MenuCommandReceived({ command: 'server:add' }));
+    assert.strictEqual(story.model.error, t('toggle.saveFirst'));
+    assert.isNull(currentModal());
+
+    // Rename of draft-only server (V-03) via direct OpenedServerEditor + SubmittedServerEditor
+    story.send(AppMessage.DismissedError());
+    story.send(AppMessage.OpenedServerEditor({ name: 'notes', bearPreset: false }));
+    const openedModal = currentModal();
+    assert.strictEqual(openedModal?.kind, 'serverEditor');
+    if (openedModal?.kind === 'serverEditor') {
+      story.send(
+        AppMessage.ChangedServerEditor({
+          editor: { ...openedModal.editor, name: 'notes-v2' },
+        }),
+      );
+    }
+    story.send(AppMessage.SubmittedServerEditor());
+    assert.strictEqual(currentModal()?.kind, 'serverEditor');
+    assert.strictEqual(story.model.editorError, t('toggle.saveFirst'));
+    assert.lengthOf(pendingByName(story, 'mcp-gateway/app/RunGatewayOperation'), 0);
   });
 });

@@ -236,10 +236,19 @@ describe('OverviewView Story tests', () => {
 
     const dirtyStory = Story.start(OverviewView, { ...defaultProps, dirty: true });
     dirtyStory
+      .send(OverviewMessage.ClickedAddServer())
+      .expectNone()
+      .send(OverviewMessage.ClickedEditServer({ name: 'bear' }))
+      .expectNone()
+      .send(OverviewMessage.ClickedBearPreset())
+      .expectNone()
       .send(OverviewMessage.ToggledServer({ name: 'bear', enabled: false }))
+      .expectNone()
+      .send(OverviewMessage.ClickedDeleteServer({ name: 'bear' }))
       .expectNone()
       .send(OverviewMessage.ClickedCopyClientConfig({ name: 'bear' }))
       .expectNone();
+    assert.deepStrictEqual(dirtyStory.current.emitted, []);
 
     const configErrorStory = Story.start(OverviewView, {
       ...defaultProps,

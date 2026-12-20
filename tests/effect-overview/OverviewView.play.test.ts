@@ -616,6 +616,31 @@ describe('OverviewView Play tests', () => {
           OverviewEvent.RequestedToggleServer({ name: 'bear', disabled: true }),
           OverviewEvent.RequestedToggleServer({ name: 'muted-srv', disabled: false }),
         ]);
+
+        // Dirty draft disables server mutation actions and surfaces toggle.saveFirst tooltips.
+        const dirtyPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          dirty: true,
+        });
+        for (const name of [
+          t('overview.addServer'),
+          t('common.editServer'),
+          t('overview.delete', { name: 'bear' }),
+          t('overview.copyClientConfig'),
+        ]) {
+          const btn = HtmlLocator.role('button', { name });
+          yield* dirtyPlay.expect(btn).toHaveAttribute('disabled');
+          yield* dirtyPlay.expect(btn).toHaveAttribute('title', t('toggle.saveFirst'));
+        }
+
+        const dirtyEmptyPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          dirty: true,
+          servers: [],
+        });
+        const presetBtn = HtmlLocator.role('button', { name: t('overview.bearPreset') });
+        yield* dirtyEmptyPlay.expect(presetBtn).toHaveAttribute('disabled');
+        yield* dirtyEmptyPlay.expect(presetBtn).toHaveAttribute('title', t('toggle.saveFirst'));
       }).pipe(Effect.provide(env));
     },
   );

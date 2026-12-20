@@ -636,9 +636,9 @@ export const AppView = Html.component({
       if (tabTarget) return switchTab($, tabTarget.tab, tabTarget);
       if (command === 'server:add') {
         const d = derivedOf($);
-        return !d.config || d.configurationLocked
-          ? $.model
-          : openEditorModal($, emptyEditor(), 'overview');
+        if (!d.config || d.configurationLocked) return $.model;
+        if (d.dirty) return $.evolve({ error: translator($.model.locale)('toggle.saveFirst') });
+        return openEditorModal($, emptyEditor(), 'overview');
       }
       if (command === 'updates:open') return openUpdatesSection($);
       return runQuery(
