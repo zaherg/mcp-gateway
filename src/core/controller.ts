@@ -445,6 +445,14 @@ export class McpGatewayController implements GatewayController {
         throw failure('InvalidConfig', 'Keys can move to Keychain only in the signed app.');
       if (expectedRevision !== this.document.revision)
         throw failure('StaleRevision', 'Configuration changed on disk; review the keys again.');
+      const current = await this.store.read().catch(async (error) => {
+        await this.refresh(signal);
+        throw error;
+      });
+      if (current.revision !== expectedRevision) {
+        await this.refresh(signal);
+        throw failure('StaleRevision', 'Configuration changed on disk; review the keys again.');
+      }
       const eligible = this.keyMigration();
       if (
         (!slots.gateway && slots.servers.length === 0) ||

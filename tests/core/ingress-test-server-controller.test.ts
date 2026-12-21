@@ -1410,6 +1410,48 @@ describe('McpGatewayController lifecycle and invariants', () => {
     expect(onDisk.mcpServers.openai.args).toEqual(['--api-key=secret-arg-value']);
   });
 
+  test('migrateKeys checks disk revision before writing Keychain items on external config edits', async () => {
+    const port = await reservePort();
+    const configPath = await createTempConfigPath();
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          gateway: { host: '127.0.0.1', port, token: GLOBAL_TOKEN },
+          mcpServers: {},
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    const { store, entries } = createMemoryKeyStore();
+    const controller = await McpGatewayController.open(configPath, undefined, store, port);
+    activeControllers.push(controller);
+
+    const snap = controller.snapshot();
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          gateway: { host: '127.0.0.1', port, autoStart: true, token: GLOBAL_TOKEN },
+          mcpServers: {},
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    await expectAsyncGatewayError(
+      () => controller.migrateKeys({ gateway: true, servers: [] }, snap.revision),
+      'StaleRevision',
+    );
+    expect(entries.size).toBe(0);
+    expect(controller.snapshot().revision).not.toBe(snap.revision);
+  });
+
   test('live ConfigDirectoryWatch hot-reloads valid external config edits and stops listener on invalid external config', async () => {
     const port = await reservePort();
     const configPath = await createTempConfigPath();
