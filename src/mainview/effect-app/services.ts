@@ -20,8 +20,7 @@ export type RpcError = {
 };
 
 export type RpcOutcome<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: RpcError };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: RpcError };
 
 export const formatRpcError = (error: RpcError): string =>
   error.kind === 'rpc' ? `${error.code}: ${error.message}` : error.message;

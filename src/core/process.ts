@@ -117,8 +117,7 @@ export const runCommand = createCommandRunner();
 
 type GroupMember = { pid: number; start: string };
 type BackendGroup =
-  | { status: 'absent' | 'unknown' }
-  | { status: 'present'; members: GroupMember[] };
+  { status: 'absent' | 'unknown' } | { status: 'present'; members: GroupMember[] };
 
 const runInspection = createCommandRunner({ defaultTimeoutMs: 2_000, maxOutputBytes: 16 * 1024 });
 const UNKNOWN_GROUP: BackendGroup = { status: 'unknown' };

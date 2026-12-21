@@ -14,9 +14,7 @@ import { type AppearancePreference, parseAppearancePreference } from '@mcp-gatew
 const MAX_PREFERENCE_BYTES = 64 * 1024;
 
 export type PreferenceReadResult<T> =
-  | { status: 'ok'; value: T }
-  | { status: 'missing' }
-  | { status: 'invalid' };
+  { status: 'ok'; value: T } | { status: 'missing' } | { status: 'invalid' };
 
 export const readPrivateJson = async <T>(
   path: string,
