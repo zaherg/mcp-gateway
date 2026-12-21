@@ -7,7 +7,31 @@ Release dates are the dates each section was stamped for release.
 
 ## [Unreleased]
 
-Changes after `1.3.1`.
+### Added
+
+- Redesign sidebar footer card with labeled links and version
+
+### Changed
+
+- Update libraries
+- Replace Mounted server status wording with Active
+- Update the docs
+
+### Fixed
+
+- Isolate auth throttling and harden migration, updater, and release checks
+- Preserve doc revision for server editor commits on external disk edits
+- Reject direct structured config commits while raw config is dirty
+- Disable server editor actions while raw config draft is dirty
+- Prevent stale update apply failure from overriding ready signal quit
+- Respect armQuit refusal during approved update restart in InteractiveQuitGate
+- Normalize IPv6 brackets and case in validateOriginHeader
+- Preserve pending request tracking when rejecting duplicate JSON-RPC IDs
+- Refcount GET SSE streams in SessionLivenessProbe
+- Hand off retained child directly to queued take waiter on release
+- Keep debounced config watcher reloads active across gateway stop
+- Decode base64 mcp-protocol-version header before routing inbound messages
+- Check on-disk config revision before Keychain writes in migrateKeys
 
 ## [1.3.1] - 2026-12-05
 
