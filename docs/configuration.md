@@ -122,7 +122,8 @@ The app writes `tokenRef` values itself.
 It accesses the macOS login Keychain directly through `Security.framework` (storing newly created items with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `kSecAttrSynchronizable` set to `@NO`), falling back to `Bun.secrets` only when the native library is absent.
 It creates and replaces Keychain items but never deletes one.
 In Keychain Access, look for the service `MCP Gateway APP` (`MCP Gateway APP Test` for signed test builds) and match the **Account** to the `tokenRef` UUID.
-If storing or reading back a key fails, or the file changed in the meantime, the file is left unchanged and any item already created stays unused in Keychain; remove it in Keychain Access if you want.
+Before writing to Keychain, the app checks that the file on disk has not changed; an earlier edit aborts the move without creating Keychain items.
+If storing or reading back a key fails, or the file changes during the write, the file stays unchanged and any item already created remains unused in Keychain; remove it in Keychain Access if you want.
 
 The move cannot be undone in the app.
 To go back by hand, find the matching service and account in Keychain Access, copy the item's password, and replace `"tokenRef": "…"` with `"token": "<the copied key>"` in the file.

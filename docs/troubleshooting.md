@@ -27,7 +27,7 @@ MCP Gateway does not log refused requests, so read the code in the client's own 
 | `400` | Protocol mismatch: an older protocol version or the `initialize` handshake on a stateless endpoint, mismatched `_meta` or `mcp-*` headers, an expired continuation handle, a body on a non-`POST` request, or a request body read that exceeded 30 seconds. |
 | `413` | Request body over 4 MiB. |
 | `415` | Compressed request body, or a `Content-Type` other than `application/json` on a stateless (`2026-07-28`) request. |
-| `429` | More than 32 requests at once, more than 240 per minute, or a session limit. |
+| `429` | More than 32 requests at once, more than 240 per minute, 60 failed authentication attempts per minute from the same client IP, or a session limit. |
 | `504` | No reply within 30 seconds. |
 | `502` | The backend failed. The details are in **Logs**. |
 

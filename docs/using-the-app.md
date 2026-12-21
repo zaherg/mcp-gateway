@@ -18,7 +18,8 @@ Structured edits save immediately:
 - Text fields in **Settings** (**Interface / address**, **Port**, **Allowed client ranges**, and **Global bearer token**) save when you leave the field or press `Return`.
 
 Draft mode applies only to **Config** (**Authoritative configuration**).
-While you have unsaved edits there, **Start gateway**, **Copy client configuration**, server **Start** and **Stop** buttons, and **Test connection** stay disabled until you save or reset your changes.
+While you have unsaved edits there, **Add server**, **Use macOS Bear preset**, server edit and delete buttons, **Start gateway**, **Copy client configuration**, server **Start** and **Stop** buttons, and **Test connection** stay disabled until you save or reset your changes.
+Direct structured saves from **Settings** or `Cmd+N` are also refused until you save or reset your changes.
 When a configuration error occurs, or when the configuration file changes on disk while you have unsaved edits on **Config**, a red blocker bar appears above the workspace with a button to open **Authoritative configuration** or **Reset**.
 When macOS login registration does not match the saved setting, **Retry login registration** appears under **Settings → Preferences → General**.
 

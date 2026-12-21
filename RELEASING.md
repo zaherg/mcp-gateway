@@ -18,7 +18,7 @@ Run every command from the repository root.
 - Optional `APPLE_KEYCHAIN_PROFILE` is a `notarytool` Keychain profile name.
   `scripts/verify-release.ts` uses it to query notarization history without putting `APPLE_APP_PASSWORD` on the command line.
 
-Set the three values as environment variables or in a private `.env` file; exported variables win.
+Set these values as environment variables or in a private `.env` file; exported variables win.
 This command creates `.env` from the example and never overwrites an existing file:
 
 ```sh

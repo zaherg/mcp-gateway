@@ -94,6 +94,7 @@ The delete button asks **Delete server?** in a native macOS dialog and saves the
 
 **Copy client configuration** works while the gateway is stopped, and is disabled while **Config** has unsaved edits or when the server configuration is not loaded.
 **Start**, **Stop**, and **Test connection** are disabled while **Config** has unsaved edits or there is a configuration error.
+**Add server**, **Use macOS Bear preset**, edit, and delete actions are also disabled while **Config** has unsaved edits.
 
 ## The Bear preset
 
