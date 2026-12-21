@@ -15,6 +15,8 @@ Run every command from the repository root.
   - `APPLE_ID`: the Apple Account email.
   - `APPLE_TEAM_ID`: the 10-character team ID.
   - `APPLE_APP_PASSWORD`: an app-specific password for that account.
+- Optional `APPLE_KEYCHAIN_PROFILE` is a `notarytool` Keychain profile name.
+  `scripts/verify-release.ts` uses it to query notarization history without putting `APPLE_APP_PASSWORD` on the command line.
 
 Set the three values as environment variables or in a private `.env` file; exported variables win.
 This command creates `.env` from the example and never overwrites an existing file:
@@ -47,6 +49,9 @@ It stops at the first failure, and nothing is uploaded before verification passe
 2. **Build** with `bun run release`, which signs, notarizes and enables delta update patch generation (`generatePatch: true`) into `build/v<version>/` and `artifacts/v<version>/`.
 3. **Verify** with `bun scripts/verify-release.ts`: signatures, notarization tickets, Gatekeeper, embedded metadata (`identifier`, `channel`, `hash`, `version`, `baseUrl`) across wrapper, DMG app and payload, manifests, archive and DMG.
    The verifier refuses `SIGN_VERIFY_SKIP`, requires all 11 production signature, ticket and Gatekeeper checks to pass with exit code `0`, and fails if Apple notarization credentials are only partially configured.
+   It queries `notarytool history` only when `APPLE_KEYCHAIN_PROFILE` is set.
+   Without `APPLE_KEYCHAIN_PROFILE`, it prints a skip notice and writes `notarizationHistorySkipped` to `release-verification.json`.
+   All 11 signature, ticket, and Gatekeeper checks still run in both cases.
 4. **Publish** with `gh release create`, adding `SHA256SUMS` to the release artifacts.
    It first checks again that the working tree is clean and `HEAD` is still the preflight commit, and refuses to publish otherwise; an edit made and undone during the build is not detected.
    The release targets the built commit, so the tag lands there, and its notes are the version's `CHANGELOG.md` section.

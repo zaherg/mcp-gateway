@@ -279,6 +279,7 @@ try {
     accountPasswordMatches: 0,
     publicSigningCertificateMetadataExcluded: true,
   };
+  let notarizationHistorySkipped: string | undefined;
   if (!testBuild) {
     const required = ['wrapper', 'DMG', 'DMG app', 'payload'].flatMap((s) => [
       `${s} signature`,
@@ -324,14 +325,15 @@ try {
         .slice(0, 3)
         .map(({ id, name, status, createdDate }) => ({ id, name, status, createdDate }));
     } else {
-      evidence.notarizationHistorySkipped =
+      notarizationHistorySkipped =
         'Set APPLE_KEYCHAIN_PROFILE to query notarytool history without passing passwords on the command line.';
+      evidence.notarizationHistorySkipped = notarizationHistorySkipped;
     }
   }
   cancellation.signal.throwIfAborted();
   evidence.ok = true;
   console.log(
-    `Verified app, DMG and signed payload signatures${testBuild ? '; test build, notarization and Gatekeeper not checked' : ', tickets and Gatekeeper acceptance'}.\nSigned runtime: ${payload}`,
+    `Verified app, DMG and signed payload signatures${testBuild ? '; test build, notarization and Gatekeeper not checked' : ', tickets and Gatekeeper acceptance'}.\nSigned runtime: ${payload}${notarizationHistorySkipped ? `\nNotarization history skipped: ${notarizationHistorySkipped}` : ''}`,
   );
 } catch (error) {
   evidence.ok = false;

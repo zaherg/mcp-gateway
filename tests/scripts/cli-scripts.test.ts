@@ -1158,6 +1158,7 @@ process.exit(1);
     const cleanRes = await runCli('scripts/verify-release.ts', [], { preload, env: baseEnv });
     expect(cleanRes.exitCode).toBe(0);
     expect(cleanRes.stdout).toContain('Verified app, DMG and signed payload signatures');
+    expect(cleanRes.stdout).toContain('Notarization history skipped: Set APPLE_KEYCHAIN_PROFILE');
 
     const cleanStat = await stat(verificationFile);
     expect(cleanStat.mode & 0o777).toBe(0o600);
@@ -1197,6 +1198,7 @@ process.exit(1);
       env: { ...baseEnv, APPLE_KEYCHAIN_PROFILE: 'notary-test-profile' },
     });
     expect(profileRes.exitCode).toBe(0);
+    expect(profileRes.stdout).not.toContain('Notarization history skipped');
     const profileEvidence = JSON.parse(await readFile(verificationFile, 'utf8')) as {
       notarization: Array<{ id: string; name: string; status: string }>;
     };
