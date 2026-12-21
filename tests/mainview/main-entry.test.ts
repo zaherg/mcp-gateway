@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
+import { join } from 'node:path';
 
 import { BrowserHost, Html } from '@effect/ui/html';
 import { Effect, Fiber, Layer, Schema as S } from 'effect';
@@ -9,17 +10,17 @@ import { cleanupDom, installDomEnvironment, mountEffectView } from '../helpers/d
 import { createMockAppClient, makeSnapshot } from '../helpers/mainview';
 
 const mainResolvedPath = Bun.resolveSync('../../src/mainview/main.ts', import.meta.dir);
+const bootstrapResolvedPath = join(import.meta.dir, '../../src/mainview/bootstrap.ts');
 const rpcResolvedPath = Bun.resolveSync('@mcp-gateway/mainview/rpc', import.meta.dir);
 
 const savedEnv = {
   VITE_APP_NAME: process.env.VITE_APP_NAME,
-  DEV: process.env.DEV,
 };
 
 let startWindowDragMock = mock(() => {});
 const activeFibers: Array<Fiber.Fiber<unknown, unknown>> = [];
 
-const restoreEnvVar = (key: 'VITE_APP_NAME' | 'DEV', value: string | undefined) => {
+const restoreEnvVar = (key: 'VITE_APP_NAME', value: string | undefined) => {
   if (value === undefined) {
     delete process.env[key];
   } else {
@@ -61,7 +62,7 @@ type MountOptions = {
   readonly fallback?: (failure: unknown, h: Html.H<never>) => unknown;
 };
 
-const bootMainWithStubbedMount = async () => {
+const stubMountAndRun = async (run: () => Promise<void>) => {
   let capturedArgs: {
     component: unknown;
     props: unknown;
@@ -89,9 +90,7 @@ const bootMainWithStubbedMount = async () => {
   }) as unknown as typeof Effect.runFork);
 
   try {
-    delete require.cache[rpcResolvedPath];
-    delete require.cache[mainResolvedPath];
-    await import(mainResolvedPath);
+    await run();
   } finally {
     mountSpy.mockRestore();
     runForkSpy.mockRestore();
@@ -105,12 +104,29 @@ const bootMainWithStubbedMount = async () => {
   } | null;
 };
 
+const bootMainWithStubbedMount = () =>
+  stubMountAndRun(async () => {
+    delete require.cache[rpcResolvedPath];
+    delete require.cache[bootstrapResolvedPath];
+    delete require.cache[mainResolvedPath];
+    await import(mainResolvedPath);
+  });
+
+const bootRendererWithStubbedMount = (env: { appName?: string; dev: boolean }) =>
+  stubMountAndRun(async () => {
+    delete require.cache[rpcResolvedPath];
+    delete require.cache[bootstrapResolvedPath];
+    const { bootstrapRenderer } = (await import(bootstrapResolvedPath)) as {
+      bootstrapRenderer: (options: { appName?: string; dev: boolean }) => void;
+    };
+    bootstrapRenderer(env);
+  });
+
 describe('renderer entry bootstrap (src/mainview/main.ts)', () => {
   beforeEach(() => {
     installDomEnvironment();
     setupElectroviewMock();
     delete process.env.VITE_APP_NAME;
-    delete process.env.DEV;
     document.title = 'Initial Title';
   });
 
@@ -123,7 +139,7 @@ describe('renderer entry bootstrap (src/mainview/main.ts)', () => {
     }
     await cleanupDom();
     restoreEnvVar('VITE_APP_NAME', savedEnv.VITE_APP_NAME);
-    restoreEnvVar('DEV', savedEnv.DEV);
+    delete require.cache[bootstrapResolvedPath];
     delete require.cache[mainResolvedPath];
   });
 
@@ -143,9 +159,9 @@ describe('renderer entry bootstrap (src/mainview/main.ts)', () => {
     expect(document.title).toBe('MCP Gateway Dev');
   });
 
-  test('suppresses contextmenu in capture phase when !import.meta.env.DEV and skips suppression in DEV', async () => {
+  test('suppresses contextmenu in capture phase when dev is false and skips suppression when dev is true', async () => {
     createRootElement();
-    await bootMainWithStubbedMount();
+    await bootRendererWithStubbedMount({ dev: false });
 
     const child = document.createElement('div');
     document.body.appendChild(child);
@@ -161,11 +177,10 @@ describe('renderer entry bootstrap (src/mainview/main.ts)', () => {
     expect(prodEvent.defaultPrevented).toBe(true);
     expect(defaultPreventedAtTarget).toBe(true);
 
-    // When DEV is truthy, contextmenu is NOT suppressed.
+    // When dev is true, contextmenu is NOT suppressed.
     installDomEnvironment();
     createRootElement();
-    process.env.DEV = 'true';
-    await bootMainWithStubbedMount();
+    await bootRendererWithStubbedMount({ dev: true });
 
     const devChild = document.createElement('div');
     document.body.appendChild(devChild);
@@ -260,6 +275,7 @@ describe('renderer entry bootstrap (src/mainview/main.ts)', () => {
 
   test('throws Missing application root. when #root is absent', async () => {
     delete require.cache[rpcResolvedPath];
+    delete require.cache[bootstrapResolvedPath];
     delete require.cache[mainResolvedPath];
 
     await expect(import(mainResolvedPath)).rejects.toThrow('Missing application root.');
