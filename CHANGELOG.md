@@ -7,6 +7,10 @@ Release dates are the dates each section was stamped for release.
 
 ## [Unreleased]
 
+Changes after `1.3.2`.
+
+## [1.3.2] - 2026-12-22
+
 ### Added
 
 - Redesign sidebar footer card with labeled links and version
@@ -598,7 +602,8 @@ The first release.
 - In-memory logs, launch at login, and an optional gateway start when the app opens.
 - Experimental Linux and Windows packaging.
 
-[Unreleased]: https://github.com/zaherg/mcp-gateway/compare/1.3.1...HEAD
+[Unreleased]: https://github.com/zaherg/mcp-gateway/compare/1.3.2...HEAD
+[1.3.2]: https://github.com/zaherg/mcp-gateway/compare/1.3.1...1.3.2
 [1.3.1]: https://github.com/zaherg/mcp-gateway/compare/1.3.0...1.3.1
 [1.3.0]: https://github.com/zaherg/mcp-gateway/compare/1.2.0...1.3.0
 [1.2.0]: https://github.com/zaherg/mcp-gateway/compare/1.1.0...1.2.0
