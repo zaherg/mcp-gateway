@@ -22,6 +22,7 @@ const defaultProps: typeof OverviewProps.Type = {
   running: true,
   revision: 'rev-1',
   listenerAddress: '127.0.0.1:8787',
+  network: 'loopback',
   configurationLocked: false,
   hasConfigError: false,
   configErrorCode: null,
@@ -215,6 +216,10 @@ describe('OverviewView Story tests', () => {
       configurationLocked: true,
     });
     lockedStory
+      .send(OverviewMessage.ClickedStartGateway())
+      .expectNone()
+      .send(OverviewMessage.ClickedStopGateway())
+      .expectNone()
       .send(OverviewMessage.ClickedReviewKeys())
       .expectNone()
       .send(OverviewMessage.ClickedAddServer())
@@ -271,6 +276,10 @@ describe('OverviewView Story tests', () => {
 
     const unlockedStory = Story.start(OverviewView, defaultProps);
     unlockedStory
+      .send(OverviewMessage.ClickedStartGateway())
+      .emitted(OverviewEvent.RequestedStartGateway())
+      .send(OverviewMessage.ClickedStopGateway())
+      .emitted(OverviewEvent.RequestedStopGateway())
       .send(OverviewMessage.ClickedReviewKeys())
       .emitted(OverviewEvent.RequestedOpenKeyMigration())
       .send(OverviewMessage.ClickedAddServer())

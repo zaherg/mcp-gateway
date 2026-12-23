@@ -20,8 +20,6 @@
     "shell.network.tunneledDetail": "Authentifiziert, getunnelt",
     "shell.network.unavailable": "Netzwerk nicht verfügbar",
     "shell.network.unavailableDetail": "Keine Adresse zugewiesen",
-    "shell.network.loading": "Netzwerk",
-    "shell.network.loadingDetail": "Konfiguration wird gelesen",
     "shell.mainNavigation": "Hauptnavigation",
     "shell.tab.overview": "Übersicht",
     "shell.tab.settings": "Einstellungen",

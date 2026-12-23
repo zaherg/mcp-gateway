@@ -4,6 +4,7 @@ import { assert, describe, it } from '@effect/vitest';
 import { Deferred, Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
 
+import { NETWORK_SCOPE } from '@mcp-gateway/mainview/effect-app/chrome';
 import { GatewayRpc, type RpcOutcome } from '@mcp-gateway/mainview/effect-app/services';
 import {
   OverviewCommandLayers,
@@ -31,6 +32,7 @@ const baseProps: typeof OverviewProps.Type = {
   running: true,
   revision: 'rev-1',
   listenerAddress: '127.0.0.1:8787',
+  network: 'loopback',
   configurationLocked: false,
   hasConfigError: false,
   configErrorCode: null,
@@ -237,9 +239,12 @@ describe('OverviewView Play tests', () => {
           name: t('overview.testConnectionFor', { name: 'notes' }),
         });
 
+        const bearArticle = () =>
+          play.root.all(Locator.tag('article'))[0] ?? assert.fail('expected bear article');
+
         // 1. Testing state renders loader badge and marks the other server as testBusy.
         yield* play.click(bearTestBtn);
-        const testingStatus = play.root.get(HtmlLocator.role('status'));
+        const testingStatus = Locator.get(bearArticle(), HtmlLocator.role('status'));
         assert.strictEqual(testingStatus.attrs?.title, t('overview.testing'));
         assert.isTrue(hasClass(testingStatus, 'text-mac-label-secondary'));
         const testingSrOnly = Locator.get(testingStatus, Locator.attr('class', 'sr-only'));
@@ -263,7 +268,7 @@ describe('OverviewView Play tests', () => {
         });
         yield* TestHost.settle;
 
-        const unavailableStatus = play.root.get(HtmlLocator.role('status'));
+        const unavailableStatus = Locator.get(bearArticle(), HtmlLocator.role('status'));
         assert.strictEqual(unavailableStatus.attrs?.title, t('overview.testUnavailable'));
         assert.isTrue(hasClass(unavailableStatus, 'text-mac-red-ink'));
         assert.strictEqual(
@@ -278,7 +283,7 @@ describe('OverviewView Play tests', () => {
           error: { kind: 'rpc', code: 'Cancelled', message: 'Test cancelled by stop' },
         });
         yield* play.click(bearTestBtn);
-        const cancelledStatus = play.root.get(HtmlLocator.role('status'));
+        const cancelledStatus = Locator.get(bearArticle(), HtmlLocator.role('status'));
         assert.strictEqual(cancelledStatus.attrs?.title, 'Test cancelled by stop');
         assert.isTrue(hasClass(cancelledStatus, 'text-mac-label-secondary'));
         assert.strictEqual(
@@ -293,7 +298,7 @@ describe('OverviewView Play tests', () => {
           error: { kind: 'rpc', code: 'UpstreamError', message: 'Handshake refused' },
         });
         yield* play.click(bearTestBtn);
-        const failedStatus = play.root.get(HtmlLocator.role('status'));
+        const failedStatus = Locator.get(bearArticle(), HtmlLocator.role('status'));
         assert.strictEqual(failedStatus.attrs?.title, 'Handshake refused');
         assert.isTrue(hasClass(failedStatus, 'text-mac-red-ink'));
         assert.strictEqual(
@@ -342,39 +347,44 @@ describe('OverviewView Play tests', () => {
           name: t('overview.testConnectionFor', { name: 'bear' }),
         });
 
+        const bearStatusCount = () =>
+          Locator.all(play.root.get(Locator.tag('article')), HtmlLocator.role('status')).length;
+
         // Pass test -> badge rendered.
         yield* play.click(testBtn);
         yield* play
           .expect(Locator.text(t('overview.testPassed', { version: '2025-11-25' })))
           .toExist();
+        assert.strictEqual(bearStatusCount(), 1);
 
         // Stopping gateway triggers subscription and clears outdated result.
         play.root.setProps({ ...baseProps, running: false });
         yield* TestHost.settle;
-        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+        assert.strictEqual(bearStatusCount(), 0);
 
         // Restarting gateway does not resurrect cleared test result.
         play.root.setProps({ ...baseProps, running: true });
         yield* TestHost.settle;
-        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+        assert.strictEqual(bearStatusCount(), 0);
 
         // Run test again, then change server status from mounted -> error.
         yield* play.click(testBtn);
         yield* play
           .expect(Locator.text(t('overview.testPassed', { version: '2025-11-25' })))
           .toExist();
+        assert.strictEqual(bearStatusCount(), 1);
 
         play.root.setProps({
           ...baseProps,
           servers: [{ ...bearServer, status: 'error', liveError: 'Crashed' }],
         });
         yield* TestHost.settle;
-        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+        assert.strictEqual(bearStatusCount(), 0);
 
         // Returning to mounted does not resurrect cleared test result.
         play.root.setProps(baseProps);
         yield* TestHost.settle;
-        yield* play.expect(HtmlLocator.role('status')).toBeAbsent();
+        assert.strictEqual(bearStatusCount(), 0);
       }).pipe(Effect.provide(env));
     },
   );
@@ -641,6 +651,248 @@ describe('OverviewView Play tests', () => {
         const presetBtn = HtmlLocator.role('button', { name: t('overview.bearPreset') });
         yield* dirtyEmptyPlay.expect(presetBtn).toHaveAttribute('disabled');
         yield* dirtyEmptyPlay.expect(presetBtn).toHaveAttribute('title', t('toggle.saveFirst'));
+      }).pipe(Effect.provide(env));
+    },
+  );
+
+  it.effect(
+    'renders consolidated gateway card with single LED, all five NETWORK_SCOPE states, Start/Stop emits, and blocking guards',
+    () => {
+      const env = Layer.mergeAll(
+        TestHost.layer(),
+        OverviewCommandLayers.pipe(Layer.provide(GatewayRpc.test())),
+      );
+
+      return Effect.gen(function* () {
+        // 1. Running state: single .led.on in gateway card, address shown, Servers header has no duplicate gateway pill.
+        const runningPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: true,
+          network: 'loopback',
+          servers: [],
+        });
+        const runningCard = runningPlay.root.get(Locator.attr('data-gateway-card', 'true'));
+        const runningLeds = Locator.all(runningCard, Locator.tag('span')).filter((s) =>
+          hasClass(s, 'led'),
+        );
+        assert.strictEqual(runningLeds.length, 1);
+        const runningLed = runningLeds[0];
+        if (!runningLed) assert.fail('expected gateway LED');
+        assert.isTrue(hasClass(runningLed, 'on'));
+        assert.include(Locator.textOf(runningCard), t('common.gatewayRunning'));
+        assert.include(Locator.textOf(runningCard), '127.0.0.1:8787');
+
+        const serversSection = runningPlay.root.get(
+          Locator.attr('aria-labelledby', 'servers-heading'),
+        );
+        assert.notInclude(Locator.textOf(serversSection), t('common.gatewayRunning'));
+        assert.notInclude(Locator.textOf(serversSection), t('common.gatewayStopped'));
+        assert.notInclude(Locator.textOf(serversSection), '127.0.0.1:8787');
+        assert.strictEqual(
+          Locator.all(serversSection, Locator.tag('span')).filter((s) => hasClass(s, 'led')).length,
+          0,
+        );
+
+        yield* runningPlay.click(HtmlLocator.role('button', { name: t('common.stopGateway') }));
+        assert.deepStrictEqual(runningPlay.root.emitted, [OverviewEvent.RequestedStopGateway()]);
+
+        // 2. Stopped state: single .led without .on; clicking Start gateway emits RequestedStartGateway.
+        const stoppedPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: false,
+          network: 'loopback',
+        });
+        const stoppedCard = stoppedPlay.root.get(Locator.attr('data-gateway-card', 'true'));
+        const stoppedLeds = Locator.all(stoppedCard, Locator.tag('span')).filter((s) =>
+          hasClass(s, 'led'),
+        );
+        assert.strictEqual(stoppedLeds.length, 1);
+        const stoppedLed = stoppedLeds[0];
+        if (!stoppedLed) assert.fail('expected stopped gateway LED');
+        assert.isFalse(hasClass(stoppedLed, 'on'));
+        assert.include(Locator.textOf(stoppedCard), t('common.gatewayStopped'));
+
+        yield* stoppedPlay.click(HtmlLocator.role('button', { name: t('common.startGateway') }));
+        assert.deepStrictEqual(stoppedPlay.root.emitted, [OverviewEvent.RequestedStartGateway()]);
+
+        // 3. All five NETWORK_SCOPE states and zero .led in the network scope row.
+        const scopeCases = [
+          { network: 'loopback' as const, key: 'loopback' as const },
+          { network: 'lan' as const, key: 'lan' as const },
+          { network: 'tailscale' as const, key: 'tailscale' as const },
+          { network: 'tunnel' as const, key: 'tunnel' as const },
+          { network: null, key: 'unavailable' as const },
+        ];
+        for (const c of scopeCases) {
+          const scope = NETWORK_SCOPE[c.key];
+          const play = yield* HtmlPlay.make(OverviewView, {
+            ...baseProps,
+            network: c.network,
+          });
+          const card = play.root.get(Locator.attr('data-gateway-card', 'true'));
+          const cardText = Locator.textOf(card);
+          assert.include(cardText, t(scope.titleKey));
+          assert.include(cardText, t(scope.detailKey));
+
+          const scopeRow = Locator.all(card, Locator.tag('div')).find(
+            (div) =>
+              Locator.textOf(div).includes(t(scope.titleKey)) &&
+              !Locator.textOf(div).includes(t('common.gatewayRunning')),
+          );
+          if (!scopeRow) assert.fail(`expected scope row for ${c.key}`);
+          assert.strictEqual(
+            Locator.all(scopeRow, Locator.tag('span')).filter((s) => hasClass(s, 'led')).length,
+            0,
+          );
+          const scopeSvg = Locator.get(scopeRow, Locator.tag('svg'));
+          if (c.key === 'unavailable') {
+            assert.isTrue(hasClass(scopeSvg, 'text-mac-red-ink'));
+          } else {
+            assert.isTrue(hasClass(scopeSvg, 'text-mac-label-secondary'));
+            assert.isFalse(hasClass(scopeSvg, 'text-mac-red-ink'));
+          }
+        }
+
+        // 4. Blocking states on Start/Stop gateway toggle inside the gateway card.
+        const dirtyPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: false,
+          dirty: true,
+        });
+        const dirtyCard = dirtyPlay.root.get(Locator.attr('data-gateway-card', 'true'));
+        const dirtyBtn = HtmlLocator.role('button', { name: t('common.startGateway') });
+        yield* dirtyPlay.expect(dirtyBtn).toHaveAttribute('disabled');
+        const dirtyWrapper = Locator.all(dirtyCard, Locator.tag('span')).find((s) =>
+          hasClass(s, 'inline-flex'),
+        );
+        assert.strictEqual(dirtyWrapper?.attrs?.title, t('toggle.saveFirst'));
+
+        const invalidCfgPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: false,
+          hasConfigError: true,
+          configErrorCode: 'InvalidConfig',
+        });
+        const invalidCard = invalidCfgPlay.root.get(Locator.attr('data-gateway-card', 'true'));
+        yield* invalidCfgPlay
+          .expect(HtmlLocator.role('button', { name: t('common.startGateway') }))
+          .toHaveAttribute('disabled');
+        const invalidWrapper = Locator.all(invalidCard, Locator.tag('span')).find((s) =>
+          hasClass(s, 'inline-flex'),
+        );
+        assert.strictEqual(invalidWrapper?.attrs?.title, t('toggle.repairFirst'));
+
+        const keyUnavailPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: false,
+          hasConfigError: true,
+          configErrorCode: 'KeyUnavailable',
+        });
+        const keyUnavailCard = keyUnavailPlay.root.get(Locator.attr('data-gateway-card', 'true'));
+        const keyUnavailWrapper = Locator.all(keyUnavailCard, Locator.tag('span')).find((s) =>
+          hasClass(s, 'inline-flex'),
+        );
+        assert.isUndefined(keyUnavailWrapper?.attrs?.title);
+        yield* keyUnavailPlay.click(HtmlLocator.role('button', { name: t('common.startGateway') }));
+        assert.deepStrictEqual(keyUnavailPlay.root.emitted, [
+          OverviewEvent.RequestedStartGateway(),
+        ]);
+
+        const lockedPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: false,
+          dirty: true,
+          configurationLocked: true,
+        });
+        const lockedCard = lockedPlay.root.get(Locator.attr('data-gateway-card', 'true'));
+        yield* lockedPlay
+          .expect(HtmlLocator.role('button', { name: t('common.startGateway') }))
+          .toHaveAttribute('disabled');
+        const lockedWrapper = Locator.all(lockedCard, Locator.tag('span')).find((s) =>
+          hasClass(s, 'inline-flex'),
+        );
+        assert.isUndefined(lockedWrapper?.attrs?.title);
+
+        const runningBlockedPlay = yield* HtmlPlay.make(OverviewView, {
+          ...baseProps,
+          running: true,
+          dirty: true,
+          hasConfigError: true,
+          configErrorCode: 'InvalidConfig',
+        });
+        yield* runningBlockedPlay.click(
+          HtmlLocator.role('button', { name: t('common.stopGateway') }),
+        );
+        assert.deepStrictEqual(runningBlockedPlay.root.emitted, [
+          OverviewEvent.RequestedStopGateway(),
+        ]);
+      }).pipe(Effect.provide(env));
+    },
+  );
+
+  it.effect(
+    'renders unified Servers card with shaded top header bar and conditional bottom border',
+    () => {
+      const env = Layer.mergeAll(
+        TestHost.layer(),
+        OverviewCommandLayers.pipe(Layer.provide(GatewayRpc.test())),
+      );
+
+      return Effect.gen(function* () {
+        const cases: ReadonlyArray<{
+          readonly label: string;
+          readonly props: typeof OverviewProps.Type;
+          readonly expectBorder: boolean;
+        }> = [
+          { label: 'servers list', props: baseProps, expectBorder: true },
+          { label: 'empty state', props: { ...baseProps, servers: [] }, expectBorder: true },
+          {
+            label: 'repair state',
+            props: {
+              ...baseProps,
+              hasConfig: false,
+              configErrorCode: 'ConfigReadFailed',
+              servers: [],
+            },
+            expectBorder: true,
+          },
+          {
+            label: 'KeySetupFailed without body',
+            props: {
+              ...baseProps,
+              hasConfig: false,
+              configErrorCode: 'KeySetupFailed',
+              servers: [],
+            },
+            expectBorder: false,
+          },
+        ];
+
+        for (const testCase of cases) {
+          const play = yield* HtmlPlay.make(OverviewView, testCase.props);
+          const serversSection = play.root.get(Locator.attr('aria-labelledby', 'servers-heading'));
+          assert.isTrue(hasClass(serversSection, 'rounded-mac-group'), testCase.label);
+          assert.isTrue(hasClass(serversSection, 'border'), testCase.label);
+          assert.isTrue(hasClass(serversSection, 'bg-mac-content'), testCase.label);
+          assert.isTrue(hasClass(serversSection, 'overflow-hidden'), testCase.label);
+
+          const header = Locator.get(serversSection, Locator.attr('data-servers-header', 'true'));
+          assert.isTrue(hasClass(header, 'bg-mac-fill-tertiary'), testCase.label);
+          assert.strictEqual(hasClass(header, 'border-b'), testCase.expectBorder, testCase.label);
+          assert.strictEqual(
+            hasClass(header, 'border-mac-separator'),
+            testCase.expectBorder,
+            testCase.label,
+          );
+
+          Locator.get(header, Locator.attr('id', 'servers-heading'));
+          Locator.get(header, HtmlLocator.role('button', { name: t('overview.addServer') }));
+
+          const nestedCardBorders = Locator.all(serversSection, Locator.tag('div')).filter((div) =>
+            hasClass(div, 'rounded-mac-group'),
+          );
+          assert.strictEqual(nestedCardBorders.length, 0, testCase.label);
+        }
       }).pipe(Effect.provide(env));
     },
   );

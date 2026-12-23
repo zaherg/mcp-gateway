@@ -357,7 +357,6 @@ describe('AppView DOM shell, native <dialog> focus restoration, and modal arbitr
     const view = await mountApp(mockBundle.client);
 
     expect(view.getByText(t('app.connecting'))).toBeTruthy();
-    expect(view.getByText(t('shell.network.loading'))).toBeTruthy();
 
     pendingSnapshot.resolve({
       ok: true,

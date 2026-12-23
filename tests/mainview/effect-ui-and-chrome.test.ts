@@ -33,7 +33,7 @@ import {
   renderToggleRow,
 } from '@mcp-gateway/mainview/effect-ui';
 import { translator } from '@mcp-gateway/shared/i18n';
-import { type NetworkKind, UPDATE_PHASES } from '@mcp-gateway/shared/types';
+import { UPDATE_PHASES } from '@mcp-gateway/shared/types';
 import {
   cleanupDom,
   fireEvent,
@@ -1165,11 +1165,36 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     await b4.view.unmount();
   });
 
-  test('renderShell displays NETWORK_NOTICES for loading/unavailable/lan/tailscale/tunnel, .led.on state, flex-col on logs/config tabs, tab selection, social links, app version, and the unsaved dot', async () => {
+  test('renderShell renders sidebar footer links and version without network notice or .led, flex-col on logs/config tabs, tab selection, social links, and the unsaved dot', async () => {
     const Msg = UiSchema.TaggedEnum({
       SelectTab: { tab: S.String },
       OpenSocialLink: { target: S.String },
     });
+
+    const networkKeys = [
+      'shell.network.loopback',
+      'shell.network.loopbackDetail',
+      'shell.network.lan',
+      'shell.network.lanDetail',
+      'shell.network.tailscale',
+      'shell.network.tunnel',
+      'shell.network.tunneledDetail',
+      'shell.network.unavailable',
+      'shell.network.unavailableDetail',
+    ] as const;
+
+    const expectNoNetworkNotice = (container: HTMLElement) => {
+      const footerCard = must(
+        container.querySelector('.sidebar-footer-card'),
+        '.sidebar-footer-card',
+      );
+      expect(container.querySelector('.led')).toBeNull();
+      expect(footerCard.querySelector('.led')).toBeNull();
+      expect(footerCard.querySelectorAll('button')).toHaveLength(4);
+      for (const key of networkKeys) {
+        expect(container.textContent).not.toContain(t(key));
+      }
+    };
 
     const renderShellCase = (
       tab: Tab,
@@ -1201,18 +1226,14 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       ).then((view) => ({ view, selected, socialLinks }));
     };
 
-    // Loading (snapshot === null) and unavailable (network === null)
-    const loadingRes = await renderShellCase('overview', null);
-    expect(loadingRes.view.getByText(t('shell.network.loading'))).toBeTruthy();
-    expect(loadingRes.view.getByText(t('shell.network.loadingDetail'))).toBeTruthy();
-    expect(loadingRes.view.queryByText(/^v\d+\.\d+\.\d+$/)).toBeNull();
-    expect(must(loadingRes.view.container.querySelector('.led')).classList.contains('on')).toBe(
-      false,
-    );
-    fireEvent.click(loadingRes.view.getByRole('button', { name: t('shell.tab.logs') }));
+    // Snapshot null -> footer renders only the 4 project links, no version, no .led, no network strings
+    const nullSnapRes = await renderShellCase('overview', null);
+    expectNoNetworkNotice(nullSnapRes.view.container);
+    expect(nullSnapRes.view.queryByText(/^v\d+\.\d+\.\d+$/)).toBeNull();
+    fireEvent.click(nullSnapRes.view.getByRole('button', { name: t('shell.tab.logs') }));
     await flushDom();
-    expect(loadingRes.selected).toEqual(['logs']);
-    await loadingRes.view.unmount();
+    expect(nullSnapRes.selected).toEqual(['logs']);
+    await nullSnapRes.view.unmount();
 
     const unavailRes = await renderShellCase(
       'overview',
@@ -1224,8 +1245,7 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       ),
       true,
     );
-    expect(unavailRes.view.getByText(t('shell.network.unavailable'))).toBeTruthy();
-    expect(unavailRes.view.getByText(t('shell.network.unavailableDetail'))).toBeTruthy();
+    expectNoNetworkNotice(unavailRes.view.container);
     expect(unavailRes.view.queryByText(/^v\d+\.\d+\.\d+$/)).toBeNull();
     const disabledGroup = unavailRes.view.getByRole('group', { name: t('shell.projectLinks') });
     expect(disabledGroup.getAttribute('data-window-no-drag')).toBe('true');
@@ -1248,11 +1268,13 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       socialRes.view.container.querySelector('.sidebar-footer-card'),
       '.sidebar-footer-card',
     );
+    expectNoNetworkNotice(socialRes.view.container);
     const versionEl = socialRes.view.getByText('v1.2.3');
     expect(socialCard.contains(versionEl)).toBe(true);
     expect(
       must(socialCard.querySelector('.sidebar-social-links')?.parentElement).contains(versionEl),
     ).toBe(true);
+    expect(must(socialCard.querySelector('.sidebar-social-links')).contains(versionEl)).toBe(false);
     for (const [labelKey, titleKey, expected] of [
       ['shell.linkLabel.docs', 'shell.link.docs', 'docs'],
       ['shell.linkLabel.github', 'shell.link.github', 'github'],
@@ -1268,47 +1290,20 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
     expect(socialRes.socialLinks).toEqual(['docs', 'github', 'x', 'issues']);
     await socialRes.view.unmount();
 
-    const networkCases: Array<{
-      kind: NetworkKind;
-      titleKey: Parameters<typeof t>[0];
-      detailKey: Parameters<typeof t>[0];
-      running: boolean;
-      tab: Tab;
-    }> = [
-      {
-        kind: 'lan',
-        titleKey: 'shell.network.lan',
-        detailKey: 'shell.network.lanDetail',
-        running: true,
-        tab: 'overview',
-      },
-      {
-        kind: 'tailscale',
-        titleKey: 'shell.network.tailscale',
-        detailKey: 'shell.network.tunneledDetail',
-        running: false,
-        tab: 'logs',
-      },
-      {
-        kind: 'tunnel',
-        titleKey: 'shell.network.tunnel',
-        detailKey: 'shell.network.tunneledDetail',
-        running: true,
-        tab: 'settings',
-      },
-    ];
+    const tabCases: Array<{ tab: Tab; network: 'lan' | 'tailscale' | 'tunnel'; running: boolean }> =
+      [
+        { tab: 'overview', network: 'lan', running: true },
+        { tab: 'logs', network: 'tailscale', running: false },
+        { tab: 'settings', network: 'tunnel', running: true },
+      ];
 
-    for (const c of networkCases) {
+    for (const c of tabCases) {
       const snap = toRedactedSnapshot(
-        makeSnapshot({ gateway: { network: c.kind, running: c.running } }),
+        makeSnapshot({ gateway: { network: c.network, running: c.running } }),
       );
       const { view } = await renderShellCase(c.tab, snap);
 
-      expect(view.getByText(t(c.titleKey))).toBeTruthy();
-      expect(view.getByText(t(c.detailKey))).toBeTruthy();
-
-      const led = must(view.container.querySelector('.led'));
-      expect(led.classList.contains('on')).toBe(c.running);
+      expectNoNetworkNotice(view.container);
 
       const main = must(view.container.querySelector('main'));
       expect(main.getAttribute('data-tab')).toBe(c.tab);
@@ -1432,14 +1427,22 @@ describe('chrome helpers (src/mainview/effect-app/chrome.ts)', () => {
       view.container.querySelector('.sidebar-footer-card'),
       '.sidebar-footer-card',
     );
-    const networkHeading = must(footerCard.firstElementChild, 'network heading');
-    expect(isWindowDragTarget(networkHeading)).toBe(true);
+    expect(footerCard.querySelector('.led')).toBeNull();
+    const footerInner = must(footerCard.firstElementChild, 'footer inner wrapper');
+    expect(isWindowDragTarget(footerCard)).toBe(true);
+    expect(isWindowDragTarget(footerInner)).toBe(true);
+
+    const versionLabel = view.getByText('v0.9.0');
+    const versionRow = must(versionLabel.parentElement, 'version row');
+    expect(isWindowDragTarget(versionRow)).toBe(true);
+    expect(isWindowDragTarget(versionLabel)).toBe(true);
 
     const socialGroup = must(
       footerCard.querySelector('.sidebar-social-links'),
       '.sidebar-social-links',
     );
     expect(isWindowDragTarget(socialGroup)).toBe(false);
+    expect(socialGroup.contains(versionRow)).toBe(false);
 
     const socialButtons = Array.from(socialGroup.querySelectorAll('button'));
     expect(socialButtons).toHaveLength(4);

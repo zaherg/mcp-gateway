@@ -23,11 +23,37 @@ export const isWindowDragTarget = (target: EventTarget | null): boolean => {
   return Boolean(region && !region.hasAttribute('data-window-no-drag'));
 };
 
-const NETWORK_NOTICES: Record<NetworkKind, readonly [MessageKey, MessageKey]> = {
-  loopback: ['shell.network.loopback', 'shell.network.loopbackDetail'],
-  lan: ['shell.network.lan', 'shell.network.lanDetail'],
-  tailscale: ['shell.network.tailscale', 'shell.network.tunneledDetail'],
-  tunnel: ['shell.network.tunnel', 'shell.network.tunneledDetail'],
+export type NetworkScopeKey = NetworkKind | 'unavailable';
+
+export const NETWORK_SCOPE: Record<
+  NetworkScopeKey,
+  { readonly titleKey: MessageKey; readonly detailKey: MessageKey; readonly icon: IconName }
+> = {
+  loopback: {
+    titleKey: 'shell.network.loopback',
+    detailKey: 'shell.network.loopbackDetail',
+    icon: 'lock',
+  },
+  lan: {
+    titleKey: 'shell.network.lan',
+    detailKey: 'shell.network.lanDetail',
+    icon: 'network',
+  },
+  tailscale: {
+    titleKey: 'shell.network.tailscale',
+    detailKey: 'shell.network.tunneledDetail',
+    icon: 'lock',
+  },
+  tunnel: {
+    titleKey: 'shell.network.tunnel',
+    detailKey: 'shell.network.tunneledDetail',
+    icon: 'lock',
+  },
+  unavailable: {
+    titleKey: 'shell.network.unavailable',
+    detailKey: 'shell.network.unavailableDetail',
+    icon: 'alertTriangle',
+  },
 };
 const UPDATE_DOT: Partial<
   Record<UpdateStatusValue['phase'], { readonly color: string; readonly labelKey: MessageKey }>
@@ -125,7 +151,11 @@ export const renderUpdatesAction = <M>(
 export const renderGatewayToggle = <M>(
   h: Html.H<M>,
   opts: {
-    readonly gateway: GatewaySnapshotRedacted | undefined;
+    readonly gateway:
+      | (Pick<GatewaySnapshotRedacted, 'running'> & {
+          readonly configError?: { readonly code: string } | null;
+        })
+      | undefined;
     readonly dirty: boolean;
     readonly configurationLocked: boolean;
     readonly locale: Locale;
@@ -234,9 +264,9 @@ const SOCIAL_LINKS: readonly {
   },
 ];
 const NAV_ITEM_BASE =
-  'flex w-full cursor-pointer items-center gap-2 rounded-mac-item border border-transparent px-3 py-2 text-left text-[13px] font-medium select-none transition-[background-color,color] duration-120 focus-visible:mac-focus-ring active:bg-mac-control-pressed';
+  'flex w-full cursor-pointer items-center gap-2.5 rounded-mac-item border border-transparent px-3 py-2 text-left text-[13px] font-medium select-none transition-[background-color,color] duration-120 focus-visible:mac-focus-ring active:bg-mac-control-pressed';
 const FOOTER_LINK_BASE =
-  'flex w-full cursor-pointer items-center gap-2.5 rounded-mac-control border border-transparent px-2 py-1.5 text-left text-[12px] font-medium text-mac-label-secondary select-none transition-[background-color,color] duration-120 hover:bg-mac-fill-tertiary hover:text-mac-label focus-visible:mac-focus-ring active:bg-mac-control-pressed disabled:pointer-events-none disabled:opacity-50';
+  'flex w-full cursor-pointer items-center gap-2.5 rounded-mac-control px-2 py-1.5 text-left text-[12px] font-medium text-mac-label-secondary select-none transition-[background-color,color] duration-120 hover:bg-mac-fill-tertiary hover:text-mac-label focus-visible:mac-focus-ring active:bg-mac-control-pressed disabled:pointer-events-none disabled:opacity-50';
 
 export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
   h: Html.H<M>,
@@ -258,11 +288,6 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
   const t = translator(opts.locale);
   const installedVersion = snapshot?.update.installedVersion ?? null;
   const updateDot = snapshot?.update.supported ? UPDATE_DOT[snapshot.update.phase] : undefined;
-  const [networkTitle, networkDetail]: readonly [MessageKey, MessageKey] = !snapshot
-    ? ['shell.network.loading', 'shell.network.loadingDetail']
-    : snapshot.gateway.network
-      ? NETWORK_NOTICES[snapshot.gateway.network]
-      : ['shell.network.unavailable', 'shell.network.unavailableDetail'];
 
   return h.div.class('flex h-screen').children(
     h.div
@@ -272,12 +297,12 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
       .attrs({ 'data-window-drag': 'true', 'aria-hidden': 'true' }),
     h.aside
       .class(
-        'sidebar fixed top-0 bottom-0 left-0 flex w-[248px] shrink-0 flex-col border-r border-mac-border bg-mac-sidebar px-5 pt-[calc(var(--window-titlebar-height)+10px)] pb-5 select-none',
+        'sidebar fixed top-0 bottom-0 left-0 flex w-[248px] shrink-0 flex-col border-r border-mac-border bg-mac-sidebar px-4 pt-[calc(var(--window-titlebar-height)+12px)] pb-4 select-none',
       )
       .attr('data-window-drag', 'true')
       .children(
         h.div
-          .class('brand flex items-center gap-2 px-1 text-[15px] font-semibold whitespace-nowrap')
+          .class('brand flex items-center gap-2 text-[15px] font-semibold whitespace-nowrap')
           .children(
             h.span
               .class('grid size-8 place-items-center rounded-lg bg-mac-accent text-white')
@@ -332,22 +357,7 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
               'sidebar-footer-card rounded-mac-group border border-mac-border bg-mac-fill-quaternary',
             )
             .children(
-              h.div
-                .class(
-                  'flex items-start gap-2 border-b border-mac-separator px-3.5 py-2.5 text-[11px] leading-[1.4] text-mac-label-secondary',
-                )
-                .children(
-                  h.span.class(`led mt-[5px] ${snapshot?.gateway.running ? 'on' : ''}`),
-                  h.span
-                    .class('min-w-0')
-                    .children(
-                      h.span.class('block font-medium text-mac-label').children(t(networkTitle)),
-                      h.small
-                        .class('mt-0.5 block text-[11px] text-mac-label-secondary')
-                        .children(t(networkDetail)),
-                    ),
-                ),
-              h.div.class('grid gap-0.5 p-1.5').children(
+              h.div.class('grid gap-0.5 p-1').children(
                 h.div
                   .class('sidebar-social-links grid gap-0.5')
                   .attrs({
@@ -390,13 +400,13 @@ export const renderShell = <M, R1 = never, R2 = never, R3 = never>(
       ),
     h.main
       .class(
-        'mt-[var(--window-titlebar-height)] ml-[248px] h-[calc(100vh-var(--window-titlebar-height))] min-w-0 flex-1 overflow-y-auto px-8 pt-4 pb-6',
+        'mt-[var(--window-titlebar-height)] ml-[248px] h-[calc(100vh-var(--window-titlebar-height))] min-w-0 flex-1 overflow-y-auto px-7 pt-6 pb-6',
         (tab === 'logs' || tab === 'config') && 'flex flex-col',
       )
       .attr('data-tab', tab)
       .children(
         h.header
-          .class('mb-6 flex items-start justify-between gap-4')
+          .class('mb-6 flex items-center justify-between gap-4')
           .children(
             h.div
               .class('min-w-0')

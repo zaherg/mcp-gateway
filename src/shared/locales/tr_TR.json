@@ -20,8 +20,6 @@
     "shell.network.tunneledDetail": "Kimliği doğrulanmış, tünelli",
     "shell.network.unavailable": "Ağ kullanılamıyor",
     "shell.network.unavailableDetail": "Adres atanmadı",
-    "shell.network.loading": "Ağ",
-    "shell.network.loadingDetail": "Yapılandırma okunuyor",
     "shell.mainNavigation": "Ana gezinme",
     "shell.tab.overview": "Genel Bakış",
     "shell.tab.settings": "Ayarlar",

@@ -2,7 +2,12 @@ import { Command, type Component, Subscription, UiSchema, type View } from '@eff
 import { Html } from '@effect/ui/html';
 import { Effect, Layer, Schema, Stream } from 'effect';
 
-import { LocaleSchema, OperationalErrorSchema } from '@mcp-gateway/mainview/effect-app/schemas';
+import { NETWORK_SCOPE, renderGatewayToggle } from '@mcp-gateway/mainview/effect-app/chrome';
+import {
+  LocaleSchema,
+  NetworkKindSchema,
+  OperationalErrorSchema,
+} from '@mcp-gateway/mainview/effect-app/schemas';
 import {
   formatRpcError,
   GatewayRpc,
@@ -74,6 +79,7 @@ export const OverviewProps = S.Struct({
   running: S.Boolean,
   revision: S.NullOr(S.String),
   listenerAddress: S.NullOr(S.String),
+  network: S.NullOr(NetworkKindSchema),
   configurationLocked: S.Boolean,
   hasConfigError: S.Boolean,
   configErrorCode: S.NullOr(S.String),
@@ -92,6 +98,8 @@ export const OverviewMessage = UiSchema.TaggedEnum({
   DismissedError: {},
   DismissedOperationalError: {},
   DismissedKeyReminder: {},
+  ClickedStartGateway: {},
+  ClickedStopGateway: {},
   ClickedReviewKeys: {},
   ClickedAddServer: {},
   ClickedEditServer: { name: S.String },
@@ -115,6 +123,8 @@ export const OverviewEvent = UiSchema.TaggedEnum({
   DismissedError: {},
   DismissedOperationalError: {},
   DismissedKeyReminder: {},
+  RequestedStartGateway: {},
+  RequestedStopGateway: {},
   RequestedOpenKeyMigration: {},
   RequestedOpenServerEditor: { name: S.NullOr(S.String) },
   RequestedOpenBearPreset: {},
@@ -238,6 +248,8 @@ export const OverviewView = Html.component({
     DismissedError: ($) => $.emit(OverviewEvent.DismissedError()),
     DismissedOperationalError: ($) => $.emit(OverviewEvent.DismissedOperationalError()),
     DismissedKeyReminder: ($) => $.emit(OverviewEvent.DismissedKeyReminder()),
+    ClickedStartGateway: ($) => emitUnlocked($, OverviewEvent.RequestedStartGateway()),
+    ClickedStopGateway: ($) => emitUnlocked($, OverviewEvent.RequestedStopGateway()),
     ClickedReviewKeys: ($) => emitUnlocked($, OverviewEvent.RequestedOpenKeyMigration()),
     ClickedAddServer: ($) =>
       emitUnlocked(
@@ -333,7 +345,7 @@ export const OverviewView = Html.component({
     ) =>
       h.div
         .class(
-          `${PANEL_CLASSES} flex flex-col items-center gap-3 px-6 py-10 text-center [&>svg]:text-mac-label-secondary`,
+          'flex flex-col items-center gap-3 px-6 py-10 text-center [&>svg]:text-mac-label-secondary',
         )
         .children(icon(h, glyph), h.h3.children(t(titleKey)), ...body);
 
@@ -420,7 +432,7 @@ export const OverviewView = Html.component({
                     .attr('title', server.target)
                     .children(server.target),
                 ),
-              h.div.class('flex flex-nowrap items-center justify-end gap-1').children(
+              h.div.class('-mr-1 flex flex-nowrap items-center justify-end gap-1').children(
                 iconAction(
                   toggleLabel,
                   isActive ? 'square' : 'play',
@@ -482,6 +494,9 @@ export const OverviewView = Html.component({
         );
     };
 
+    const scope = NETWORK_SCOPE[props.network ?? 'unavailable'];
+    const hasServersBody = props.hasConfig || props.configErrorCode !== 'KeySetupFailed';
+
     return h.div.class('grid gap-5').children(
       errorAlert(props.error, OverviewMessage.DismissedError()),
       errorAlert(
@@ -503,73 +518,120 @@ export const OverviewView = Html.component({
               .children(t('keys.review')),
           ],
         }),
-      h.section.attr('aria-labelledby', 'servers-heading').children(
-        h.div.class('mb-3 flex items-center justify-between gap-4').children(
-          h.div.class('flex flex-wrap items-center gap-3').children(
-            h.h2
-              .attr('id', 'servers-heading')
-              .class('flex items-center gap-1.5')
-              .children(
-                t('overview.servers'),
-                props.hasConfig &&
-                  h.span
-                    .class('ml-1 text-[13px] font-normal text-mac-label-secondary tabular-nums')
-                    .children(String(serverCount)),
-              ),
-            h.span
-              .class(
-                'inline-flex items-center gap-2 rounded-full border border-mac-border bg-mac-group px-2.5 py-1 text-[12px] text-mac-label',
-              )
-              .children(
-                h.span.class('led', props.running && 'on'),
-                h.span.children(
-                  t(props.running ? 'common.gatewayRunning' : 'common.gatewayStopped'),
-                ),
-                props.listenerAddress !== null &&
-                  h.span
-                    .class('font-mono text-mac-label-secondary tabular-nums select-text')
-                    .children(props.listenerAddress),
-              ),
-          ),
-          button(h, 'secondary', 'lg')
-            .attr(
-              'title',
-              !locked && props.hasConfig && props.dirty ? t('toggle.saveFirst') : undefined,
-            )
-            .disabled(locked || !props.hasConfig || props.dirty)
-            .on('click', OverviewMessage.ClickedAddServer())
-            .children(icon(h, 'plus', 'size-3.5'), t('overview.addServer')),
-        ),
-        props.hasConfig &&
-          serverCount > 0 &&
+      h.section
+        .attr('data-gateway-card', 'true')
+        .class(`${PANEL_CLASSES} flex flex-wrap items-center justify-between gap-4 px-3.5 py-3`)
+        .children(
           h.div
-            .class(`${PANEL_CLASSES} flex flex-col overflow-hidden`)
-            .children(...props.servers.map(renderRow)),
-        props.hasConfig &&
-          serverCount === 0 &&
-          emptyPanel(
-            'server',
-            'overview.emptyTitle',
-            h.p
-              .class('text-[13px] leading-[1.6] text-mac-label-secondary')
-              .children(t('overview.emptyLine1'), h.br, t('overview.emptyLine2')),
-            button(h, 'secondary', 'xl')
-              .attr('title', dirtyReason)
-              .disabled(locked || props.dirty)
-              .on('click', OverviewMessage.ClickedBearPreset())
-              .children(t('overview.bearPreset')),
-            h.small.class('text-[11px] text-mac-label-secondary').children(t('overview.bearNote')),
+            .class('flex min-w-0 flex-col gap-1')
+            .children(
+              h.div
+                .class('flex flex-wrap items-center gap-2')
+                .children(
+                  h.span.class('led', props.running && 'on'),
+                  h.strong
+                    .class('text-[13px] font-semibold text-mac-label')
+                    .children(t(props.running ? 'common.gatewayRunning' : 'common.gatewayStopped')),
+                  props.listenerAddress !== null &&
+                    h.span
+                      .class(
+                        'font-mono text-[12px] text-mac-label-secondary tabular-nums select-text',
+                      )
+                      .children(props.listenerAddress),
+                ),
+              h.div
+                .class(
+                  'flex flex-wrap items-center gap-1.5 pl-3.5 text-[12px] leading-[1.4] text-mac-label-secondary',
+                )
+                .children(
+                  icon(
+                    h,
+                    scope.icon,
+                    scope.icon === 'alertTriangle'
+                      ? 'size-3.5 shrink-0 text-mac-red-ink'
+                      : 'size-3.5 shrink-0 text-mac-label-secondary',
+                  ),
+                  h.span.class('font-medium text-mac-label').children(t(scope.titleKey)),
+                  h.span.attr('aria-hidden', 'true').children('·'),
+                  h.span.children(t(scope.detailKey)),
+                ),
+            ),
+          h.div.class('flex shrink-0 items-center').children(
+            renderGatewayToggle(h, {
+              gateway: {
+                running: props.running,
+                configError: props.hasConfigError
+                  ? { code: props.configErrorCode ?? 'InvalidConfig' }
+                  : null,
+              },
+              dirty: props.dirty,
+              configurationLocked: locked,
+              locale: props.locale,
+              onStart: OverviewMessage.ClickedStartGateway(),
+              onStop: OverviewMessage.ClickedStopGateway(),
+            }),
           ),
-        !props.hasConfig &&
-          props.configErrorCode !== 'KeySetupFailed' &&
-          emptyPanel(
-            'code2',
-            'overview.repairTitle',
-            h.p
-              .class('text-[13px] leading-[1.6] text-mac-label-secondary')
-              .children(t('overview.repairBody')),
-          ),
-      ),
+        ),
+      h.section
+        .attr('aria-labelledby', 'servers-heading')
+        .class(`${PANEL_CLASSES} flex flex-col overflow-hidden`)
+        .children(
+          h.div
+            .attr('data-servers-header', 'true')
+            .class(
+              'flex items-center justify-between gap-4 bg-mac-fill-tertiary px-3.5 py-2.5',
+              hasServersBody && 'border-b border-mac-separator',
+            )
+            .children(
+              h.h2
+                .attr('id', 'servers-heading')
+                .class('flex items-center gap-1.5')
+                .children(
+                  t('overview.servers'),
+                  props.hasConfig &&
+                    h.span
+                      .class('ml-1 text-[13px] font-normal text-mac-label-secondary tabular-nums')
+                      .children(String(serverCount)),
+                ),
+              button(h, 'secondary', 'lg')
+                .attr(
+                  'title',
+                  !locked && props.hasConfig && props.dirty ? t('toggle.saveFirst') : undefined,
+                )
+                .disabled(locked || !props.hasConfig || props.dirty)
+                .on('click', OverviewMessage.ClickedAddServer())
+                .children(icon(h, 'plus', 'size-3.5'), t('overview.addServer')),
+            ),
+          props.hasConfig &&
+            serverCount > 0 &&
+            h.div.class('flex flex-col').children(...props.servers.map(renderRow)),
+          props.hasConfig &&
+            serverCount === 0 &&
+            emptyPanel(
+              'server',
+              'overview.emptyTitle',
+              h.p
+                .class('text-[13px] leading-[1.6] text-mac-label-secondary')
+                .children(t('overview.emptyLine1'), h.br, t('overview.emptyLine2')),
+              button(h, 'secondary', 'xl')
+                .attr('title', dirtyReason)
+                .disabled(locked || props.dirty)
+                .on('click', OverviewMessage.ClickedBearPreset())
+                .children(t('overview.bearPreset')),
+              h.small
+                .class('text-[11px] text-mac-label-secondary')
+                .children(t('overview.bearNote')),
+            ),
+          !props.hasConfig &&
+            props.configErrorCode !== 'KeySetupFailed' &&
+            emptyPanel(
+              'code2',
+              'overview.repairTitle',
+              h.p
+                .class('text-[13px] leading-[1.6] text-mac-label-secondary')
+                .children(t('overview.repairBody')),
+            ),
+        ),
     );
   },
 });

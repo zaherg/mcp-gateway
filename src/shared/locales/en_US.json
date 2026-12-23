@@ -20,8 +20,6 @@
     "shell.network.tunneledDetail": "Authenticated, tunneled",
     "shell.network.unavailable": "Network unavailable",
     "shell.network.unavailableDetail": "Address is not assigned",
-    "shell.network.loading": "Network",
-    "shell.network.loadingDetail": "Reading configuration",
     "shell.mainNavigation": "Main navigation",
     "shell.tab.overview": "Overview",
     "shell.tab.settings": "Settings",

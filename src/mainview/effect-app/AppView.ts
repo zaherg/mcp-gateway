@@ -4,7 +4,6 @@ import { Effect, Layer, Redacted, Schema as S, Stream } from 'effect';
 
 import {
   renderConfigBlockerBar,
-  renderGatewayToggle,
   renderShell,
   renderUpdatesAction,
 } from '@mcp-gateway/mainview/effect-app/chrome';
@@ -953,6 +952,7 @@ export const AppView = Html.component({
                 running: Boolean(gateway?.running),
                 revision: gateway?.revision ?? null,
                 listenerAddress: gw ? `${gw.host}:${gw.port}` : null,
+                network: gateway?.network ?? null,
                 configurationLocked,
                 hasConfigError: Boolean(gateway?.configError),
                 configErrorCode: gateway?.configError?.code ?? null,
@@ -975,6 +975,8 @@ export const AppView = Html.component({
               },
               onEmit: {
                 ...sharedAlertEmits,
+                RequestedStartGateway: on(AppMessage.RequestedStartGateway),
+                RequestedStopGateway: on(AppMessage.RequestedStopGateway),
                 DismissedKeyReminder: on(AppMessage.RequestedDismissKeyReminder),
                 RequestedOpenServerEditor: ({ name }) =>
                   AppMessage.OpenedServerEditor({ name, bearPreset: false }),
@@ -1123,26 +1125,17 @@ export const AppView = Html.component({
       onSelectTab: (next) => AppMessage.SelectedTab({ tab: next }),
       onOpenSocialLink: (target) => AppMessage.RequestedOpenSocialLink({ target }),
       gatewayToggle:
-        tab === 'overview' && snapshot && doc
-          ? renderGatewayToggle(h, {
-              gateway,
-              dirty,
-              configurationLocked: configurationLocked || busy,
+        tab === 'updates' && snapshot
+          ? renderUpdatesAction(h, {
+              updateState,
+              disabled: busy || model.updateBusy || configurationLocked,
+              showUpToDate: model.showUpToDateNote,
               locale,
-              onStart: AppMessage.RequestedStartGateway(),
-              onStop: AppMessage.RequestedStopGateway(),
+              onCheck: onUpdateOp(UpdateOpActionSchema.Check()),
+              onDownload: onUpdateOp(UpdateOpActionSchema.Install()),
+              onRelaunch: AppMessage.RequestedUpdateRestart(),
             })
-          : tab === 'updates' && snapshot
-            ? renderUpdatesAction(h, {
-                updateState,
-                disabled: busy || model.updateBusy || configurationLocked,
-                showUpToDate: model.showUpToDateNote,
-                locale,
-                onCheck: onUpdateOp(UpdateOpActionSchema.Check()),
-                onDownload: onUpdateOp(UpdateOpActionSchema.Install()),
-                onRelaunch: AppMessage.RequestedUpdateRestart(),
-              })
-            : null,
+          : null,
       dialogs: activeDialog,
       children: [
         renderConfigBlockerBar(h, {
