@@ -7,7 +7,37 @@ Release dates are the dates each section was stamped for release.
 
 ## [Unreleased]
 
-Changes after `1.3.2`.
+Changes after `1.3.3`.
+
+## [1.3.3] - 2026-12-24
+
+### Added
+
+- Redesign sidebar footer card with labeled links and version
+
+### Changed
+
+- Update libraries
+- Replace Mounted server status wording with Active
+- Update the docs
+- Update changelog
+
+### Fixed
+
+- Isolate auth throttling and harden migration, updater, and release checks
+- Preserve doc revision for server editor commits on external disk edits
+- Reject direct structured config commits while raw config is dirty
+- Disable server editor actions while raw config draft is dirty
+- Prevent stale update apply failure from overriding ready signal quit
+- Respect armQuit refusal during approved update restart in InteractiveQuitGate
+- Normalize IPv6 brackets and case in validateOriginHeader
+- Preserve pending request tracking when rejecting duplicate JSON-RPC IDs
+- Refcount GET SSE streams in SessionLivenessProbe
+- Hand off retained child directly to queued take waiter on release
+- Keep debounced config watcher reloads active across gateway stop
+- Decode base64 mcp-protocol-version header before routing inbound messages
+- Check on-disk config revision before Keychain writes in migrateKeys
+- Consolidate gateway card, shade servers header, and align shell rails
 
 ## [1.3.2] - 2026-12-22
 
@@ -602,7 +632,8 @@ The first release.
 - In-memory logs, launch at login, and an optional gateway start when the app opens.
 - Experimental Linux and Windows packaging.
 
-[Unreleased]: https://github.com/zaherg/mcp-gateway/compare/1.3.2...HEAD
+[Unreleased]: https://github.com/zaherg/mcp-gateway/compare/1.3.3...HEAD
+[1.3.3]: https://github.com/zaherg/mcp-gateway/compare/1.3.2...1.3.3
 [1.3.2]: https://github.com/zaherg/mcp-gateway/compare/1.3.1...1.3.2
 [1.3.1]: https://github.com/zaherg/mcp-gateway/compare/1.3.0...1.3.1
 [1.3.0]: https://github.com/zaherg/mcp-gateway/compare/1.2.0...1.3.0
